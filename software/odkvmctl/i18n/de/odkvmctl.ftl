@@ -1293,3 +1293,76 @@ cli-adopting = Die Platine am Anschluss { $port } wird das { -wireless(case: "pr
 cli-adopt-busy = dieser KVM hat schon ein { -wireless(case: "prefix") }-Modul
 cli-adopt-empty = am Anschluss { $port } ist nichts
 cli-adopt-not-taken = die Platine am Anschluss { $port } ist nicht das { -wireless(case: "prefix") }-Modul geworden ({ $state })
+
+## Sicherungen der Einstellungen des KVM (software.md §9)
+cli-backup = Die Einstellungen des KVM sichern: kvm-settings.json neben den Einstellungen der App und eine datierte Kopie in ihrem Ordner backups
+cli-backup-folder = Nur die datierte Kopie schreiben, in diesen Ordner
+cli-backup-sim = Der simulierte KVM: { $settings } Einstellungen, { $devices } Geräte mit Kalibrierung. Nichts wird geschrieben; --folder schreibt es dorthin.
+cli-restore = Die Einstellungen des KVM aus einer Sicherung wiederherstellen
+cli-restore-file = Die Sicherungsdatei; ohne sie eine aus dem Sicherungsordner wählen
+cli-restore-unreadable = { $file } ist keine Sicherung der Einstellungen des KVM, oder sie ist beschädigt
+cli-restore-confirm = Auf diesem KVM wiederherstellen? [j/N]
+cli-restore-cancelled = Abgebrochen.
+cli-restore-none = Noch keine Sicherungen: odkvmctl backup macht eine.
+cli-restore-pick = Sicherungen, die neueste zuerst:
+cli-restore-choose = Welche?
+cli-update-backup = Die Einstellungen vor dem Update: { $file }
+cli-update-no-backup = Keine Kopie der Einstellungen vor dem Update: { $reason }
+backup-title = Sicherungen der Einstellungen des KVM
+backup-note = Eine lesbare Kopie von allem, was der KVM speichert: Profile, Hotkeys, Belegungen und Makros, Bildschirmwechsel, die Kalibrierung der Geräte. Bewahren Sie eine auf, um nach einem Zurücksetzen oder auf einer anderen Platine alles zurückzuholen. Bluetooth-Kopplungen sind nicht darin. Vor jedem Firmware-Update und jeder Wiederherstellung wird ebenfalls eine Kopie gemacht.
+backup-now = Jetzt sichern
+backup-to-folder = In einen Ordner sichern…
+backup-sim-not-written = Der simulierte KVM: nichts geschrieben. In einen Ordner sichern, um seine Einstellungen zu behalten.
+backup-written = Geschrieben: { $files }
+backup-not-written = Die Sicherung konnte nicht geschrieben werden: { $reason }
+backup-restore = Wiederherstellen
+backup-none = Noch keine Sicherungen.
+backup-open = Sicherung öffnen…
+backup-unreadable = Diese Datei ist keine Sicherung der Einstellungen des KVM, oder sie ist beschädigt.
+backup-format = Diese Sicherung hat das Format { $format }, das diese Version nicht lesen kann. Nichts wurde wiederhergestellt.
+backup-no-kvm = Diese Sicherung sagt nicht, von welchem KVM sie stammt. Nichts wurde wiederhergestellt.
+backup-made = Erstellt { $date }, Firmware { $fw } auf Hardware { $board }
+backup-made-why = { $reason }, auf dem Computer { $computer }
+backup-reason-manual = Auf Wunsch
+backup-reason-before-restore = Vor einer Wiederherstellung
+backup-reason-before-flash = Vor einem Firmware-Update
+backup-other-kvm = Sie stammt von einem anderen KVM (Seriennummer { $serial }): nach einem Platinenwechsel in Ordnung, aber erst bestätigen.
+backup-confirm = Sie ist für diesen KVM
+backup-nothing = Sie wiederherzustellen würde nichts ändern.
+backup-diff = { $count ->
+    [one] Die Wiederherstellung ändert eine Sache:
+   *[other] Die Wiederherstellung ändert { $count } Dinge:
+}
+backup-diff-line = { $what }: { $backup } (jetzt { $now })
+backup-diff-short = { $what }: { $backup }
+backup-diff-absent = keine
+backup-diff-screens = „{ $name }“, { $count ->
+    [one] ein Bildschirm
+   *[other] { $count } Bildschirme
+}
+backup-diff-keys = { $count ->
+    [one] eine Taste weicht ab
+   *[other] { $count } Tasten weichen ab
+}
+backup-diff-rules = { $count ->
+    [one] eine Achsenregel
+   *[other] { $count } Achsenregeln
+}
+backup-diff-bytes = { $count } Bytes
+backup-diff-entries = { $count } belegt
+backup-diff-device = { $axes } kalibrierte Achsen, { $overrides } umdefinierte Felder
+backup-diff-other-device = ein anderes Gerät oder keines
+backup-locked = Die Konfiguration per Software ist aus: oben wieder einschalten, um wiederherzustellen.
+backup-restore-it = Diese Sicherung wiederherstellen
+backup-restoring = Wird wiederhergestellt…
+backup-waiting = Der KVM wartet auf seine Taste: zum Bestätigen drücken.
+backup-restored = Wiederhergestellt: { $count } geändert, { $skipped } ausgelassen.
+backup-before = Die Einstellungen vor der Wiederherstellung: { $file }
+backup-skipped = { $what }: { $why }
+backup-restore-failed = Die Wiederherstellung ist fehlgeschlagen: { $reason }
+backup-skip-refused = der KVM hat es abgelehnt: { $error }
+backup-skip-unknown-setting = eine Einstellung, die diese Version nicht kennt
+backup-skip-not-in-backup = nicht in der Sicherung
+backup-skip-damaged = in der Sicherung beschädigt
+backup-skip-device-absent = das Gerät ist nicht angeschlossen
+backup-skip-other-device = dort ist jetzt ein anderes Gerät angeschlossen

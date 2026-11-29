@@ -1299,3 +1299,76 @@ cli-adopting = La carte sur le port { $port } devient le module { -wireless(case
 cli-adopt-busy = ce KVM a déjà un module { -wireless(case: "lower") }
 cli-adopt-empty = rien sur le port { $port }
 cli-adopt-not-taken = la carte sur le port { $port } n'est pas devenue le module { -wireless(case: "lower") } ({ $state })
+
+## Sauvegardes des réglages du KVM (software.md §9)
+cli-backup = Sauvegarder les réglages du KVM : kvm-settings.json à côté des réglages de l'application, et une copie datée dans son dossier backups
+cli-backup-folder = N'écrire que la copie datée, dans ce dossier
+cli-backup-sim = Le KVM simulé : { $settings } réglages, { $devices } appareils avec étalonnage. Rien n'est écrit ; --folder l'écrit dans ce dossier.
+cli-restore = Restaurer les réglages du KVM depuis une sauvegarde
+cli-restore-file = Le fichier de sauvegarde ; sans fichier, en choisir une dans le dossier des sauvegardes
+cli-restore-unreadable = { $file } n'est pas une sauvegarde des réglages du KVM, ou il est endommagé
+cli-restore-confirm = La restaurer sur ce KVM ? [o/N]
+cli-restore-cancelled = Annulé.
+cli-restore-none = Pas encore de sauvegarde : odkvmctl backup en fait une.
+cli-restore-pick = Sauvegardes, de la plus récente à la plus ancienne :
+cli-restore-choose = Laquelle ?
+cli-update-backup = Les réglages d'avant la mise à jour : { $file }
+cli-update-no-backup = Pas de copie des réglages avant la mise à jour : { $reason }
+backup-title = Sauvegardes des réglages du KVM
+backup-note = Une copie lisible de tout ce que garde le KVM : profils, raccourcis, dispositions et macros, saut d'écran, étalonnages des appareils. Gardez-en une pour tout retrouver après une réinitialisation ou sur une autre carte. Les appairages Bluetooth n'y sont pas. Une copie est aussi faite avant chaque mise à jour du firmware et chaque restauration.
+backup-now = Sauvegarder maintenant
+backup-to-folder = Sauvegarder dans un dossier…
+backup-sim-not-written = Le KVM simulé : rien n'est écrit. Sauvegardez dans un dossier pour garder ses réglages.
+backup-written = Écrit : { $files }
+backup-not-written = La sauvegarde n'a pas pu être écrite : { $reason }
+backup-restore = Restaurer
+backup-none = Pas encore de sauvegarde.
+backup-open = Ouvrir une sauvegarde…
+backup-unreadable = Ce fichier n'est pas une sauvegarde des réglages du KVM, ou il est endommagé.
+backup-format = Cette sauvegarde est au format { $format }, que cette version ne sait pas lire. Rien n'a été restauré.
+backup-no-kvm = Cette sauvegarde ne dit pas de quel KVM elle vient. Rien n'a été restauré.
+backup-made = Faite le { $date }, firmware { $fw } sur le matériel { $board }
+backup-made-why = { $reason }, sur l'ordinateur { $computer }
+backup-reason-manual = Sur demande
+backup-reason-before-restore = Avant une restauration
+backup-reason-before-flash = Avant une mise à jour du firmware
+backup-other-kvm = Elle vient d'un autre KVM (numéro de série { $serial }) : c'est normal après un changement de carte, mais confirmez d'abord.
+backup-confirm = Elle est pour ce KVM
+backup-nothing = La restaurer ne changerait rien.
+backup-diff = { $count ->
+    [one] La restaurer change une chose :
+   *[other] La restaurer change { $count } choses :
+}
+backup-diff-line = { $what } : { $backup } (actuellement { $now })
+backup-diff-short = { $what } : { $backup }
+backup-diff-absent = aucun
+backup-diff-screens = « { $name } », { $count ->
+    [one] un écran
+   *[other] { $count } écrans
+}
+backup-diff-keys = { $count ->
+    [one] une touche diffère
+   *[other] { $count } touches diffèrent
+}
+backup-diff-rules = { $count ->
+    [one] une règle d'axe
+   *[other] { $count } règles d'axe
+}
+backup-diff-bytes = { $count } octets
+backup-diff-entries = { $count } utilisées
+backup-diff-device = { $axes } axes étalonnés, { $overrides } champs redéfinis
+backup-diff-other-device = un autre appareil, ou aucun
+backup-locked = La configuration par logiciel est désactivée : réactivez-la plus haut pour restaurer.
+backup-restore-it = Restaurer cette sauvegarde
+backup-restoring = Restauration…
+backup-waiting = Le KVM attend sa touche : appuyez dessus pour confirmer.
+backup-restored = Restauré : { $count } changé(s), { $skipped } laissé(s) de côté.
+backup-before = Les réglages d'avant la restauration : { $file }
+backup-skipped = { $what } : { $why }
+backup-restore-failed = La restauration a échoué : { $reason }
+backup-skip-refused = le KVM l'a refusé : { $error }
+backup-skip-unknown-setting = un réglage que cette version ne connaît pas
+backup-skip-not-in-backup = absent de la sauvegarde
+backup-skip-damaged = endommagé dans la sauvegarde
+backup-skip-device-absent = l'appareil n'est pas branché
+backup-skip-other-device = un autre appareil y est branché maintenant

@@ -16,6 +16,8 @@ use odkvmctl::{autostart, fl, i18n, local, names};
 
 use crate::look::{self, BAD, GOOD, WARN, card, chip, ink, note};
 use crate::worker::UiCmd;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::worker::{MirrorInfo, MirrorPick};
 use crate::{App, accent_of, config, pc_colors, switch_target};
 
 /// How often the Firmware page reads the diagnostics while it is shown.
@@ -1138,6 +1140,170 @@ impl App {
                     note(ui, fl!("unsaved-changes"));
                 }
             });
+        });
+        // The browser build keeps no files, so no backups.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.add_space(8.0);
+            self.backup_card(ui, s, locked);
+        }
+    }
+
+    /// Backups of the KVM's settings (software.md §9): make one, or restore one from the backups folder or a file.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_card(&mut self, ui: &mut Ui, s: &Snapshot, locked: bool) {
+        let (exported, info, report, picking, picked, busy, waiting) = {
+            let mut sh = self.shared.lock().unwrap();
+            let picked = sh.mirror_picked.take();
+            (
+                sh.mirror_export.clone(),
+                sh.mirror_info.clone(),
+                sh.mirror_report.clone(),
+                sh.mirror_picking,
+                picked,
+                sh.mirror_busy,
+                sh.mirror_waiting,
+            )
+        };
+        match picked {
+            Some(MirrorPick::Folder(f)) => self.send(UiCmd::MirrorExport(Some(f))),
+            Some(MirrorPick::Backup(f)) => self.pick_backup(f),
+            None => {}
+        }
+        let simulated = s.info.caps & caps::SIMULATED != 0;
+        card(ui, &fl!("backup-title"), |ui| {
+            note(ui, fl!("backup-note"));
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!busy, egui::Button::new(fl!("backup-now"))).clicked() {
+                    self.send(UiCmd::MirrorExport(None));
+                }
+                if ui.add_enabled(!busy && !picking, egui::Button::new(fl!("backup-to-folder"))).clicked() {
+                    self.backup_dialog(false);
+                }
+            });
+            match &exported {
+                Some(Ok(files)) if files.is_empty() && simulated => note(ui, fl!("backup-sim-not-written")),
+                Some(Ok(files)) => {
+                    let files = files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n");
+                    note(ui, fl!("backup-written", files = files));
+                }
+                Some(Err(why)) => {
+                    ui.label(RichText::new(why).color(ink(ui, BAD)));
+                }
+                None => {}
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(fl!("backup-restore")).strong());
+            let backups = odkvmctl::mirror::list_backups();
+            if backups.is_empty() {
+                note(ui, fl!("backup-none"));
+            }
+            ui.horizontal_wrapped(|ui| {
+                for b in &backups {
+                    let name = b.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if ui.selectable_label(self.mirror_backup.as_ref() == Some(b), name).clicked() {
+                        self.pick_backup(b.clone());
+                    }
+                }
+                if ui.add_enabled(!busy && !picking, egui::Button::new(fl!("backup-open"))).clicked() {
+                    self.backup_dialog(true);
+                }
+            });
+            self.backup_picked(ui, info.as_ref(), locked, busy);
+            if waiting {
+                note(ui, fl!("backup-waiting"));
+            } else if busy {
+                note(ui, fl!("backup-restoring"));
+            }
+            match &report {
+                Some(Ok(r)) => {
+                    let (n, skipped) = (r.restored.len(), r.skipped.len());
+                    ui.label(RichText::new(fl!("backup-restored", count = n, skipped = skipped)).strong());
+                    if let Some(p) = &r.before {
+                        note(ui, fl!("backup-before", file = p.display().to_string()));
+                    }
+                    for (what, why) in &r.skipped {
+                        note(ui, fl!("backup-skipped", what = what.as_str(), why = why.as_str()));
+                    }
+                }
+                Some(Err(why)) => {
+                    ui.label(RichText::new(fl!("backup-restore-failed", reason = why.as_str())).color(ink(ui, BAD)));
+                }
+                None => {}
+            }
+        });
+    }
+
+    /// A backup picked: the worker reads it and compares it with the KVM.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pick_backup(&mut self, path: std::path::PathBuf) {
+        self.mirror_backup = Some(path.clone());
+        self.mirror_confirmed = false;
+        self.send(UiCmd::MirrorInfo(path));
+    }
+
+    /// What the picked backup is, what restoring it changes, and the button.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_picked(&mut self, ui: &mut Ui, info: Option<&Result<MirrorInfo, String>>, locked: bool, busy: bool) {
+        let info = match info {
+            Some(Ok(info)) if self.mirror_backup.as_ref() == Some(&info.path) => info,
+            Some(Err(why)) => {
+                ui.label(RichText::new(why).color(ink(ui, BAD)));
+                return;
+            }
+            _ => return,
+        };
+        let b = &info.backup;
+        for line in b.described() {
+            note(ui, line);
+        }
+        if info.other_kvm {
+            ui.label(RichText::new(fl!("backup-other-kvm", serial = b.kvm.serial.as_str())).color(ink(ui, WARN)));
+        }
+        if info.diff.is_empty() {
+            note(ui, fl!("backup-nothing"));
+            return;
+        }
+        ui.label(RichText::new(fl!("backup-diff", count = info.diff.len())).strong());
+        for d in &info.diff {
+            note(ui, d.line());
+        }
+        if locked {
+            note(ui, fl!("backup-locked"));
+            return;
+        }
+        ui.horizontal(|ui| {
+            if info.other_kvm && !self.mirror_confirmed && ui.button(fl!("backup-confirm")).clicked() {
+                self.mirror_confirmed = true;
+            }
+            let ready = !busy && (!info.other_kvm || self.mirror_confirmed);
+            if ui.add_enabled(ready, egui::Button::new(fl!("backup-restore-it"))).clicked() {
+                self.mirror_confirmed = false;
+                self.send(UiCmd::MirrorRestore(info.path.clone()));
+            }
+        });
+    }
+
+    /// The file dialog: a folder to back up into, or a backup to restore.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_dialog(&mut self, restore: bool) {
+        self.shared.lock().unwrap().mirror_picking = true;
+        let (shared, wake) = (self.shared.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(dir) = odkvmctl::mirror::dir() {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = if restore {
+                dialog.set_title(fl!("backup-open")).add_filter("JSON", &["json"]).pick_file().map(MirrorPick::Backup)
+            } else {
+                dialog.set_title(fl!("backup-to-folder")).pick_folder().map(MirrorPick::Folder)
+            };
+            let mut sh = shared.lock().unwrap();
+            sh.mirror_picking = false;
+            sh.mirror_picked = picked;
+            drop(sh);
+            wake();
         });
     }
 

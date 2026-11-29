@@ -19,7 +19,7 @@ use odkvmctl::bootsel::{self, Board};
 use odkvmctl::client::{BtHostView, DeviceSlot, HopView, ProfileView, Snapshot};
 use odkvmctl::ddc::{self, mccs};
 use odkvmctl::transport::Link;
-use odkvmctl::{Client, firmware, fl, image, keycodes, local, names};
+use odkvmctl::{Client, firmware, fl, image, keycodes, local, mirror, names};
 
 #[derive(Parser)]
 #[command(name = "odkvmctl", version, about = fl!("cli-about"))]
@@ -148,6 +148,19 @@ enum Cmd {
         arrangement: Option<String>,
         #[command(subcommand)]
         action: Option<ScreensAction>,
+    },
+    /// A backup of the KVM's settings (software.md §9): `kvm-settings.json` next to the app's settings and a dated
+    /// copy in its `backups` folder, or only the dated copy in `--folder`.
+    #[command(about = fl!("cli-backup"))]
+    Backup {
+        #[arg(long, help = fl!("cli-backup-folder"))]
+        folder: Option<PathBuf>,
+    },
+    /// Restore a backup of the KVM's settings: a file, or one picked from the backups folder.
+    #[command(about = fl!("cli-restore"))]
+    Restore {
+        #[arg(help = fl!("cli-restore-file"))]
+        file: Option<PathBuf>,
     },
 }
 
@@ -1880,6 +1893,13 @@ fn update(sim: bool, file: Option<PathBuf>, module_only: bool) -> Result<()> {
     }
     println!("{}", f.file.display());
     println!("{}", fl!("cli-firmware-for", version = names::version(f.version), major = u32::from(f.hw_major)));
+    // A copy of the settings first, in case the update loses them (the window makes one too). Only a real KVM on
+    // this protocol: another firmware's settings can't be read.
+    match mirror::before_flash(&mut c, mirror::Source::Cli) {
+        Some(Ok(p)) => println!("{}", fl!("cli-update-backup", file = p.display().to_string())),
+        Some(Err(why)) => println!("{}", fl!("cli-update-no-backup", reason = why)),
+        None => {}
+    }
     let mut last = None;
     c.update_firmware(&f.data, |state, done, total| {
         if state == FwState::Receiving {
@@ -1993,6 +2013,12 @@ fn main() -> Result<()> {
     if let Some(Cmd::Update { file, module }) = &cli.cmd {
         return update(cli.sim, file.clone(), *module);
     }
+    if let Some(Cmd::Backup { folder }) = &cli.cmd {
+        return backup(cli.sim, folder.clone());
+    }
+    if let Some(Cmd::Restore { file }) = &cli.cmd {
+        return restore(cli.sim, file.clone());
+    }
     let mut c = Client::connect(cli.sim).context(fl!("cli-connecting"))?;
     // Every command but `update` needs firmware that speaks this program's protocol.
     c.info_checked()?;
@@ -2002,7 +2028,9 @@ fn main() -> Result<()> {
             let s = c.snapshot()?;
             print_status(&c, &s);
         }
-        Cmd::List | Cmd::Display { .. } | Cmd::Update { .. } => unreachable!(),
+        Cmd::List | Cmd::Display { .. } | Cmd::Update { .. } | Cmd::Backup { .. } | Cmd::Restore { .. } => {
+            unreachable!()
+        }
         Cmd::Screens { arrangement, action } => {
             let s = c.snapshot()?;
             let hop = s.hop();
@@ -2407,4 +2435,105 @@ fn main() -> Result<()> {
         })?,
     }
     Ok(())
+}
+
+// ── backups of the KVM's settings (software.md §9) ──────────────────────────────────────────────────────────────
+
+/// `odkvmctl backup`. The simulated KVM's settings are shown, not written, unless a folder is given.
+fn backup(sim: bool, folder: Option<PathBuf>) -> Result<()> {
+    let mut c = Client::connect(sim).context(fl!("cli-connecting"))?;
+    c.info_checked()?;
+    if sim && folder.is_none() {
+        let env = mirror::capture(&mut c, mirror::Source::Cli, mirror::Reason::Manual)?;
+        let (settings, devices) = (env.settings.config.len(), env.settings.devices.len());
+        println!("{}", fl!("cli-backup-sim", settings = settings, devices = devices));
+        return Ok(());
+    }
+    for f in mirror::export(&mut c, mirror::Source::Cli, folder)? {
+        println!("{}", f.display());
+    }
+    Ok(())
+}
+
+/// `odkvmctl restore`: says where the backup comes from and what it changes, asks before taking one from another KVM,
+/// then restores it (with a copy of the settings before).
+fn restore(sim: bool, file: Option<PathBuf>) -> Result<()> {
+    use std::io::IsTerminal as _;
+    let mut c = Client::connect(sim).context(fl!("cli-connecting"))?;
+    let info = c.info_checked()?;
+    let path = match file {
+        Some(p) => p,
+        None => pick_backup()?,
+    };
+    let backup = mirror::load_from(&path).context(fl!("cli-restore-unreadable", file = path.display().to_string()))?;
+    if !backup.format_known() {
+        bail!(fl!("backup-format", format = backup.format));
+    }
+    if !backup.kvm.is_present() {
+        bail!(fl!("backup-no-kvm"));
+    }
+    let [made, why] = backup.described();
+    println!("{made}\n  {why}");
+    if backup.kvm.serial != mirror::serial(&info) {
+        println!("{}", fl!("backup-other-kvm", serial = backup.kvm.serial.as_str()));
+        if std::io::stdin().is_terminal() {
+            eprint!("{} ", fl!("cli-restore-confirm"));
+            if !yes()? {
+                bail!(fl!("cli-restore-cancelled"));
+            }
+        }
+    }
+    let live = mirror::capture(&mut c, mirror::Source::Cli, mirror::Reason::Manual)?;
+    let diff = mirror::diff(&backup, &live);
+    if diff.is_empty() {
+        println!("{}", fl!("backup-nothing"));
+        return Ok(());
+    }
+    println!("{}", fl!("backup-diff", count = diff.len()));
+    for d in &diff {
+        println!("  {}", d.line());
+    }
+    let waiting = || {
+        let seconds = kvm_core::engine::UNLOCK_WAIT_MS / 1000;
+        println!("{}", fl!("cli-press-key-within", seconds = seconds));
+    };
+    // The simulated KVM's settings are not worth a copy.
+    let before = if sim { mirror::Before::Skip } else { mirror::Before::Backups };
+    let r = mirror::restore(&mut c, &backup, mirror::Source::Cli, before, waiting)?;
+    for line in &r.restored {
+        println!("+ {line}");
+    }
+    for (what, why) in &r.skipped {
+        println!("! {what}: {why}");
+    }
+    if let Some(p) = &r.before {
+        println!("{}", fl!("backup-before", file = p.display().to_string()));
+    }
+    Ok(())
+}
+
+/// The backup to restore when none is given: asked from the list on a terminal, else the newest.
+fn pick_backup() -> Result<PathBuf> {
+    use std::io::IsTerminal as _;
+    let backups = mirror::list_backups();
+    if backups.is_empty() {
+        bail!(fl!("cli-restore-none"));
+    }
+    if !std::io::stdin().is_terminal() {
+        return Ok(backups[0].clone());
+    }
+    println!("{}", fl!("cli-restore-pick"));
+    for (i, b) in backups.iter().enumerate() {
+        println!("  {:2}  {}", i + 1, b.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+    }
+    eprint!("{} [1] ", fl!("cli-restore-choose"));
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    let n = match answer.trim() {
+        "" => 1,
+        a => {
+            a.parse::<usize>().ok().filter(|n| (1..=backups.len()).contains(n)).context(fl!("cli-restore-cancelled"))?
+        }
+    };
+    Ok(backups[n - 1].clone())
 }

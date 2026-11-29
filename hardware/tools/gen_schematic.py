@@ -49,12 +49,13 @@ HRO = 'CustomFootprints:USB_C_Receptacle_HRO_TYPE-C-31-M-12_Edge'
 RES = {
     '27R': ('C25100', '0402WGF270JTCE'),       # Extended
     '33R': ('C25105', '0402WGF330JTCE'),
-    '1k': ('C11702', '0402WGF1001TCE'), '4.7k': ('C25900', '0402WGF4701TCE'),
+    '1k': ('C11702', '0402WGF1001TCE'), '2.2k': ('C25879', '0402WGF2201TCE'),
+    '4.7k': ('C25900', '0402WGF4701TCE'),
     '5.1k': ('C25905', '0402WGF5101TCE'), '10k': ('C25744', '0402WGF1002TCE'),
     '12k': ('C25752', '0402WGF1202TCE'), '22k': ('C25768', '0402WGF2202TCE'),
     '33k': ('C25779', '0402WGF3302TCE'),
     '47k': ('C25792', '0402WGF4702TCE'), '100k': ('C25741', '0402WGF1003TCE'),
-    '100R': ('C25076', '0402WGF1000TCE'), '200k': ('C25764', '0402WGF2003TCE'),   # 0.19.0, block 18 (checked 2026-11-25)
+    '100R': ('C25076', '0402WGF1000TCE'),
 }
 CAP = {
     '15pF': ('C1548', '0402CG150J500NT', C0402),
@@ -278,10 +279,9 @@ GPIO = {
     # crystal's B.Cu run, and re-laying the south row's lines with it (UART, OT_EN, RUN, SWD, six orders and worker
     # counts) always left one of them unrouted (2026-11-14).
     9: 'ESP_RST',
-    # 0.19.0: the last five free pins that route (GPIO4/5/7/8/10, together at the top of the west side; GPIO30/31 by the
-    # UART never route, see above).  GPIO4/5 are I2C0's SDA/SCL (also UART1 TX/RX, PWM2 A/B, any PIO) for the rear
-    # extension connector (block 18), GPIO7 switches its 3.3 V; GPIO8/10 are the Aux 1 port's power switch (block 17).
-    4: 'EXT_SDA_RP', 5: 'EXT_SCL_RP', 7: 'EXT_EN', 8: 'A1_EN', 10: 'A1_FLT',
+    # 0.20.0: GPIO4/5 are UART1 TX/RX for the rear USB-C LINK connector (block 18): through the THVD1406 the D pin
+    # drives the RS-485 bus and the receiver follows it, so no direction GPIO is needed.  GPIO7 (pin 4) is left unused.
+    4: 'LINK_TX', 5: 'LINK_RX', 8: 'A1_EN', 10: 'A1_FLT',
 }
 rp = {'81': 'GND'}
 rp_pins = {  # QFN-80 pin -> GPIO number
@@ -548,34 +548,31 @@ R('10k', '+3V3', 'A1_FLT')
 R('100k', 'A1_EN', 'GND')                             # port unpowered until firmware enables it
 CP('VBUS_A1')                                         # >= 120 uF per port (USB 2.0 7.2.4.1), 10 V polymer
 
-# ══ 18. Rear extension connector (0.19.0): JST SH 4-pin, Qwiic / STEMMA QT pinout ═════════════════════════════════
+# ══ 18. Rear USB-C LINK (0.20.0): RS-485 bus + 5 V feed to the extension boxes ══════════════════════════════════
 block(18)
-# GND, 3.3 V, SDA, SCL in SparkFun's Qwiic order.  The two lines are the RP2354B's GPIO4/5: I2C0 in hardware, and also
-# UART1, PWM or PIO, so the one connector takes I2C boards (buttons, joysticks, keypads, small displays; an RS-232 level
-# shifter for a video matrix on a PIO UART) or two plain inputs (assistive switches through a two-jack adapter).
-# Its 3.3 V comes through a current-limited switch, off until the firmware turns it on (GPIO7): a short on the connector
-# cannot pull down the 3.3 V rail every MCU runs from, and the firmware can power-cycle a hung I2C device.  R_ILIM 200 k:
-# 23950 / 200^0.977 = 136 mA nominal (TPS2553 datasheet, current-limit equations; 210 k is specified at 110-150 mA).
-# The pull-ups sit on that switched 3.3 V, so an accessory that is off is not fed through its I/O lines; ESD on both
-# lines and on the supply at the connector, 100 R in series towards the RP2354B's pins.
-part('J', 'Connector_Generic_MountingPin:Conn_01x04_MountingPin', 'EXT',
-     'Connector_JST:JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal',
-     {'1': 'GND', '2': 'EXT_3V3', '3': 'EXT_SDA', '4': 'EXT_SCL', 'MP': 'GND'},
-     lcsc='C160404', mpn='SM04B-SRSS-TB(LF)(SN)')
-part('U', 'KVM:TPS2553DBV', 'TPS2553', SOT236,
-     {'1': '+3V3', '3': 'EXT_EN', '6': 'EXT_3V3', '4': None, '5': 'EXT_ILIM', '2': 'GND'},
-     lcsc='C55266', mpn='TPS2553DBVR')
-C('1uF', '+3V3')
-R('200k', 'EXT_ILIM', 'GND')
-R('100k', 'EXT_EN', 'GND')                            # off until the firmware turns it on
-C('1uF', 'EXT_3V3')
-usblc6('EXT_SCL', 'EXT_SDA', 'EXT_3V3')               # SCL on channel 1 (west), SDA on channel 2, as the pins come
-R('4.7k', 'EXT_3V3', 'EXT_SDA')
-R('4.7k', 'EXT_3V3', 'EXT_SCL')
-R('100R', 'EXT_SDA_RP', 'EXT_SDA')
-R('100R', 'EXT_SCL_RP', 'EXT_SCL')
-
-# power flags: rails fed through passives (inductor, resistor) or from connectors
+# The desk KVM's one LINK port, next to PC1: a standard USB-C receptacle carrying the RS-485 bus and the 5 V feed to
+# the extension boxes (extensions_plan.md §2).  D+ (A6/B6) is RS-485 A and D- (A7/B7) is RS-485 B, both shorted across
+# the A/B rows for cable reversibility.  CC1/CC2 are left floating, so a USB-C charger never negotiates 9-20 V; VBUS
+# is fed forward through an LM66100 ideal diode (CE tied to VOUT, so reverse current from a charger at the end of the
+# chain is blocked; ST left floating like the LM66200) and is the one port that stays on without a firmware-controlled switch - the extension boxes power
+# their own 3.3 V locally.  The A/B lines run through a THVD1406 auto-direction transceiver (RE/SHDN tied high): the
+# D input drives both the bus and the receiver, so the bus needs one GPIO pair (GPIO4/5, UART1 TX/RX) and no DE GPIO.
+# The transceiver's built-in ±16 V bus-fault tolerance and ±12 kV IEC contact ESD protection mean no TVS/ESD on the
+# cable side.  A mild 2.2 kΩ bias pair (A to +3V3, B to GND) holds the bus at a defined state at the desk KVM; no
+# 120 ohm terminator - the link is short and unidirectional and the extension boxes have their own LDO.
+usb_c('LINK_5V', None, None, 'LINK_A', 'LINK_B')
+part('U', 'KVM:THVD1406', 'THVD1406', 'Package_SO:SOIC-8_3.9x4.9mm_P1.27mm',
+     {'1': 'LINK_RX', '2': 'LINK_RESHDN', '3': 'LINK_RESHDN', '4': 'LINK_TX', '5': 'GND',
+      '6': 'LINK_A', '7': 'LINK_B', '8': '+3V3'}, lcsc='C5215918', mpn='THVD1406DR')
+part('U', 'KVM:LM66100', 'LM66100', 'Package_TO_SOT_SMD:SOT-363_SC-70-6',
+     {'1': '+5V', '2': 'GND', '3': 'LINK_5V', '4': None, '5': None, '6': 'LINK_5V'},
+     lcsc='C2869734', mpn='LM66100DCKR')
+R('10k', 'LINK_RESHDN', '+3V3')                      # RE/SHDN to logic high: auto-direction mode
+R('2.2k', 'LINK_A', '+3V3')                          # mild bias (no 120 ohm terminator): A pulled up to 3.3 V
+R('2.2k', 'LINK_B', 'GND')                           # mild bias: B pulled down to GND
+C('100nF', '+3V3')                                   # decoupling at the THVD1406 VCC
+C('1uF', '+5V')                                      # decoupling at the LM66100 input
+CP('LINK_5V')                                        # >= 120 uF per port (USB 2.0 7.2.4.1), 10 V polymer
 FLAGS = ['GND', '+3V3', 'RP_VREG', 'VBUS_PC1', 'VBUS_PC2', 'VBUS_PWR']
 
 BLOCK_TITLES = {
@@ -589,7 +586,7 @@ BLOCK_TITLES = {
     15: '15. MX key + under-key LED (hand-assembled), status LEDs, mounting holes',
     16: '16. Bluetooth coprocessor ESP32-MINI-1 (fitted on the BT variant only, Fit = BT)',
     17: '17. Front port: Aux 1 (Hub-0 port 4, normalized / mirrored only)',
-    18: '18. Rear extension connector (JST SH, Qwiic pinout)',
+    18: '18. Rear USB-C LINK (RS-485 bus + 5 V feed to the extension boxes)',
 }
 # block -> (column x, top y) on the A0 sheet; blocks flow downward within a column
 LAYOUT = {1: (20, 30), 2: (20, 120), 3: (20, 210), 4: (20, 300),

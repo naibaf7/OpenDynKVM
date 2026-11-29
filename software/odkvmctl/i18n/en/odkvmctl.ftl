@@ -1295,3 +1295,76 @@ cli-adopting = The board on the { $port } port becomes the { -wireless(case: "lo
 cli-adopt-busy = this KVM has a { -wireless(case: "lower") } module already
 cli-adopt-empty = nothing on the { $port } port
 cli-adopt-not-taken = the board on the { $port } port didn't become the { -wireless(case: "lower") } module ({ $state })
+
+## Backups of the KVM's settings (software.md §9)
+cli-backup = Back up the KVM's settings: kvm-settings.json next to the app's settings, and a dated copy in its backups folder
+cli-backup-folder = Write only the dated copy, into this folder
+cli-backup-sim = The simulated KVM: { $settings } settings, { $devices } devices with calibrations. Nothing is written; --folder writes it there.
+cli-restore = Restore the KVM's settings from a backup
+cli-restore-file = The backup file; without one, pick one from the backups folder
+cli-restore-unreadable = { $file } is not a backup of the KVM's settings, or it is damaged
+cli-restore-confirm = Restore it on this KVM? [y/N]
+cli-restore-cancelled = Cancelled.
+cli-restore-none = No backups yet: odkvmctl backup makes one.
+cli-restore-pick = Backups, newest first:
+cli-restore-choose = Which one?
+cli-update-backup = The settings before the update: { $file }
+cli-update-no-backup = No copy of the settings before the update: { $reason }
+backup-title = Backups of the KVM's settings
+backup-note = A readable copy of everything the KVM keeps: profiles, hotkeys, keymaps and macros, screen hop, the devices' calibrations. Keep one to bring it all back after a reset or onto another board. Bluetooth pairings are not in it. A copy is also made before every firmware update and every restore.
+backup-now = Back up now
+backup-to-folder = Back up to a folder…
+backup-sim-not-written = The simulated KVM: nothing written. Back up to a folder to keep its settings.
+backup-written = Written: { $files }
+backup-not-written = The backup couldn't be written: { $reason }
+backup-restore = Restore
+backup-none = No backups yet.
+backup-open = Open a backup…
+backup-unreadable = This file is not a backup of the KVM's settings, or it is damaged.
+backup-format = This backup is in format { $format }, which this version can't read. Nothing was restored.
+backup-no-kvm = This backup doesn't say which KVM it was made from. Nothing was restored.
+backup-made = Made { $date }, firmware { $fw } on hardware { $board }
+backup-made-why = { $reason }, on the computer { $computer }
+backup-reason-manual = On request
+backup-reason-before-restore = Before a restore
+backup-reason-before-flash = Before a firmware update
+backup-other-kvm = It comes from another KVM (serial number { $serial }): fine after a board change, but confirm first.
+backup-confirm = It's for this KVM
+backup-nothing = Restoring it would change nothing.
+backup-diff = { $count ->
+    [one] Restoring it changes one thing:
+   *[other] Restoring it changes { $count } things:
+}
+backup-diff-line = { $what }: { $backup } (now { $now })
+backup-diff-short = { $what }: { $backup }
+backup-diff-absent = none
+backup-diff-screens = “{ $name }”, { $count ->
+    [one] one screen
+   *[other] { $count } screens
+}
+backup-diff-keys = { $count ->
+    [one] one key differs
+   *[other] { $count } keys differ
+}
+backup-diff-rules = { $count ->
+    [one] one axis rule
+   *[other] { $count } axis rules
+}
+backup-diff-bytes = { $count } bytes
+backup-diff-entries = { $count } in use
+backup-diff-device = { $axes } calibrated axes, { $overrides } field overrides
+backup-diff-other-device = another device, or none
+backup-locked = Configuration from software is off: turn it back on above to restore.
+backup-restore-it = Restore this backup
+backup-restoring = Restoring…
+backup-waiting = The KVM waits for its key: tap it to confirm.
+backup-restored = Restored: { $count } changed, { $skipped } left out.
+backup-before = The settings before the restore: { $file }
+backup-skipped = { $what }: { $why }
+backup-restore-failed = The restore failed: { $reason }
+backup-skip-refused = the KVM refused it: { $error }
+backup-skip-unknown-setting = a setting this version doesn't know
+backup-skip-not-in-backup = not in the backup
+backup-skip-damaged = damaged in the backup
+backup-skip-device-absent = the device isn't connected
+backup-skip-other-device = another device is connected there now

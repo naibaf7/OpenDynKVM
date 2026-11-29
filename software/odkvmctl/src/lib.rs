@@ -12,6 +12,7 @@ pub mod icon;
 pub mod image;
 pub mod keycodes;
 pub mod local;
+pub mod mirror;
 pub mod names;
 pub mod placer;
 pub mod screens;

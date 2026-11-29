@@ -21,7 +21,7 @@ use kvm_proto::link::bt::Chip;
 use odkvmctl::bootsel::{self, BootDevice};
 use odkvmctl::client::{DeviceSlot, Snapshot};
 use odkvmctl::ddc::KvmState;
-use odkvmctl::{Client, Error, firmware, fl, image, names};
+use odkvmctl::{Client, Error, firmware, fl, image, mirror, names};
 
 pub enum UiCmd {
     /// From a computer that reaches the KVM over its wireless module: ask to control it (a tap on the KVM's key).
@@ -88,6 +88,12 @@ pub enum UiCmd {
     SetOverride(kvm_proto::ctrl::Device, u8, Option<kvm_proto::ctrl::FieldOverride>),
     /// What each host is offered and took (`Shared::outputs`).
     LoadOutputs,
+    /// Back up the KVM's settings (`kvm-settings.json` and a dated copy, or only a dated copy in the given folder).
+    MirrorExport(Option<PathBuf>),
+    /// Read the backup at this path, and what restoring it would change (`Shared::mirror_info`).
+    MirrorInfo(PathBuf),
+    /// Restore the backup at this path.
+    MirrorRestore(PathBuf),
 }
 
 /// The keymaps' shared parts as the editor shows them.
@@ -230,6 +236,38 @@ pub struct Shared {
     /// Over the wireless module, this computer may not control the KVM yet: Some(true) while the KVM waits for its
     /// key after it asked.
     pub not_allowed: Option<bool>,
+    /// Backups of the KVM's settings (Settings page): the files the last backup wrote (none for the simulated KVM),
+    /// or why it failed.
+    pub mirror_export: Option<Result<Vec<PathBuf>, String>>,
+    /// The backup picked to restore: what it is and what restoring it would change.
+    pub mirror_info: Option<Result<MirrorInfo, String>>,
+    /// The last restore: what it did, or why it failed.
+    pub mirror_report: Option<Result<odkvmctl::mirror::RestoreReport, String>>,
+    /// A file dialog is open; what it returned (a folder to back up into, or a backup to restore), until the window
+    /// takes it.
+    pub mirror_picking: bool,
+    pub mirror_picked: Option<MirrorPick>,
+    /// A restore is under way, and whether the KVM waits for its key in it.
+    pub mirror_busy: bool,
+    pub mirror_waiting: bool,
+}
+
+/// What a file dialog of the backup card returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirrorPick {
+    Folder(PathBuf),
+    Backup(PathBuf),
+}
+
+/// A backup picked to restore.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirrorInfo {
+    pub path: PathBuf,
+    pub backup: odkvmctl::mirror::Envelope,
+    /// What restoring it would change.
+    pub diff: Vec<odkvmctl::mirror::DiffEntry>,
+    /// It comes from another KVM (another serial number).
+    pub other_kvm: bool,
 }
 
 /// What a completed update looks like.
@@ -286,6 +324,23 @@ impl CursorSync {
             let _ = c.pointer_at(p.map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16)).await;
         }
     }
+}
+
+/// A backup picked to restore: read, checked, and compared with the KVM.
+#[maybe_async::maybe_async]
+async fn mirror_info(c: &mut Client, path: &std::path::Path) -> Result<MirrorInfo, String> {
+    let backup = mirror::load_from(path).ok_or_else(|| fl!("backup-unreadable"))?;
+    if !backup.format_known() {
+        return Err(fl!("backup-format", format = backup.format));
+    }
+    if !backup.kvm.is_present() {
+        return Err(fl!("backup-no-kvm"));
+    }
+    let live = mirror::capture(c, mirror::Source::Window, mirror::Reason::Manual).await.map_err(|e| e.to_string())?;
+    let diff = mirror::diff(&backup, &live);
+    let info = c.info().await.map_err(|e| e.to_string())?;
+    let other_kvm = backup.kvm.serial != mirror::serial(&info);
+    Ok(MirrorInfo { path: path.to_path_buf(), backup, diff, other_kvm })
 }
 
 /// An event as the Overview's list shows it; None for the Bluetooth events, which [`bt_changes`] tells with names.
@@ -493,6 +548,9 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
             });
             let r = match chosen {
                 Ok((f, module)) => {
+                    // A copy of the settings first, in case the update loses them: best effort, from a real KVM on
+                    // this protocol only (`mirror::before_flash`).
+                    let _ = mirror::before_flash(c, mirror::Source::Window).await;
                     let r = c.update_firmware(&f.data, |state, done, total| {
                         shared.lock().unwrap().update = Some((state, done, total));
                         wake();
@@ -658,6 +716,51 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
             {
                 *slot = back;
             }
+            Ok(())
+        }
+        UiCmd::MirrorExport(folder) => {
+            // The simulated KVM's settings go only into a folder picked for them, never among the real backups.
+            let simulated = c.info().await?.caps & kvm_proto::ctrl::caps::SIMULATED != 0;
+            let r = if simulated && folder.is_none() {
+                Ok(Vec::new())
+            } else {
+                mirror::export(c, mirror::Source::Window, folder).await.map_err(|e| e.to_string())
+            };
+            shared.lock().unwrap().mirror_export = Some(r);
+            wake();
+            Ok(())
+        }
+        UiCmd::MirrorInfo(path) => {
+            let r = mirror_info(c, &path).await;
+            let mut s = shared.lock().unwrap();
+            s.mirror_report = None;
+            s.mirror_info = Some(r);
+            wake();
+            Ok(())
+        }
+        UiCmd::MirrorRestore(path) => {
+            shared.lock().unwrap().mirror_busy = true;
+            wake();
+            let r = match mirror::load_from(&path) {
+                None => Err(fl!("backup-unreadable")),
+                Some(backup) => {
+                    let simulated = c.info().await?.caps & kvm_proto::ctrl::caps::SIMULATED != 0;
+                    let before = if simulated { mirror::Before::Skip } else { mirror::Before::Backups };
+                    let waiting = || {
+                        shared.lock().unwrap().mirror_waiting = true;
+                        wake();
+                    };
+                    mirror::restore(c, &backup, mirror::Source::Window, before, waiting)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            };
+            let mut s = shared.lock().unwrap();
+            s.mirror_busy = false;
+            s.mirror_waiting = false;
+            s.mirror_info = None;
+            s.mirror_report = Some(r);
+            wake();
             Ok(())
         }
         UiCmd::LoadOutputs => {

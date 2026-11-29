@@ -173,6 +173,10 @@ Windows needs no drivers.
   the same time. Bluetooth Classic devices can't pair: the module is Bluetooth LE only.
 - **Settings:** `odkvmctl config get`, `odkvmctl config set <name> <value>`, `odkvmctl config save` (they are also saved 5 s
   after the last change), `odkvmctl config reset`. The GUI has the same on its settings page.
+- **Backups of the settings:** `odkvmctl backup` writes a human-readable mirror of everything the KVM keeps — the
+  companion `kvm-settings.json` next to `settings.json`, and a timestamped copy in its `backups/` folder (the newest ten
+  are kept). `odkvmctl restore [<backup>]` reads the backup, shows what it would change, and applies it again — with an
+  automatic pre-restore backup first. Bluetooth pairings are never part of this: only the KVM's own configuration.
 - **Software control:** switching and configuration from software can be turned off, from either PC
   (`odkvmctl config set software-switching|software-config off`, or Settings → Software control, after an "are you
   sure"). Turning one back on needs the key on the KVM: ask for it (`… on`, or tick it in the GUI), then tap the key

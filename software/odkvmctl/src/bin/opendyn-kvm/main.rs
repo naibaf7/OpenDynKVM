@@ -123,6 +123,10 @@ struct App {
     bt_erase_armed: bool,
     /// The port whose ESP32 board is about to be made the wireless module (its button pressed once).
     adopt_armed: Option<kvm_proto::ctrl::Port>,
+    /// The backup card (Settings): the backup picked to restore, and whether restoring one from another KVM is
+    /// confirmed.
+    mirror_backup: Option<std::path::PathBuf>,
+    mirror_confirmed: bool,
     /// A wireless host's "may control the KVM" just turned on here: the KVM waits for its key until then.
     bt_allow_asked: Option<(u8, odkvmctl::time::Instant)>,
     hotkeys_loaded: bool,
@@ -282,6 +286,8 @@ impl App {
             confirm_lock: None,
             unlock_wait: None,
             unlock_note: None,
+            mirror_backup: None,
+            mirror_confirmed: false,
             fw: install::Files::new(),
             keymaps: keymaps::Editor::default(),
             diag_asked: None,
@@ -873,6 +879,82 @@ mod tests {
             nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(label))?;
         let r = n.bounds()?;
         Some(egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32))
+    }
+
+    /// The backup card (Settings): a backup picked shows what restoring it changes and the restore button, and the
+    /// button stays put for the frames after the worker has answered.
+    #[test]
+    fn the_restore_button_stays_put_after_the_worker_answers() {
+        // A temp settings folder, so the backups folder is this test's own.
+        let dir = std::env::temp_dir().join(format!("opendyn-kvm-test-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+        let backup_path = {
+            let mut c = odkvmctl::Client::new(Box::new(odkvmctl::sim::SimTransport::new()));
+            let env = odkvmctl::mirror::capture(&mut c, odkvmctl::mirror::Source::Cli, odkvmctl::mirror::Reason::Manual)
+                .unwrap();
+            odkvmctl::mirror::save_backup(&env, None).unwrap()
+        };
+        let name = backup_path.file_name().unwrap().to_string_lossy().into_owned();
+        // The live simulator now differs from the backup, so the diff is not empty.
+        let (ctx, mut app, shared) = simulated();
+        app.page = Page::Settings;
+        app.send(UiCmd::Config(ConfigValue::LedBrightness(200)));
+        let deadline = odkvmctl::time::Instant::now() + odkvmctl::time::Duration::from_secs(10);
+        while shared.lock().unwrap().snap.as_ref().is_none_or(|s| {
+            config(s, |v| if let ConfigValue::LedBrightness(b) = v { Some(*b) } else { None }).is_none_or(|b| b != 200)
+        }) {
+            assert!(odkvmctl::time::Instant::now() < deadline, "led-brightness never became 200");
+            std::thread::sleep(odkvmctl::time::Duration::from_millis(50));
+        }
+        ctx.enable_accesskit();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        let mut run = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            app.logic(&ctx, &mut frame);
+            let mut out = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out
+        };
+        // Pick the backup from the list.
+        let at = button_at(&run(&mut app, vec![]), &name).unwrap_or_else(|| panic!("no backup label {name:?}"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+        run(&mut app, vec![button(false)]);
+        // The worker reads the backup and answers with what it would change.
+        let deadline = odkvmctl::time::Instant::now() + odkvmctl::time::Duration::from_secs(10);
+        loop {
+            if shared.lock().unwrap().mirror_info.as_ref().is_some_and(|r| r.is_ok()) {
+                break;
+            }
+            assert!(odkvmctl::time::Instant::now() < deadline, "the worker never answered");
+            std::thread::sleep(odkvmctl::time::Duration::from_millis(20));
+        }
+        // The button must stay put for the frames after the answer.
+        let label = fl!("backup-restore-it");
+        let mut hidden = Vec::new();
+        for f in 0..60 {
+            let out = run(&mut app, vec![]);
+            if button_at(&out, &label).is_none() {
+                hidden.push(f);
+            }
+        }
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(hidden.is_empty(), "the restore button vanished in frames {hidden:?}");
     }
 
     /// Without a KVM the window offers the simulator. Chosen, the worker changes over at once, every page says so at
@@ -1502,4 +1584,98 @@ mod tests {
             std::fs::write(path, data).unwrap();
         }
     }
+    /// The backup card with a backup picked: what restoring it changes and the restore button, rendered to a PNG.
+    #[test]
+    #[ignore = "writes images; run by hand"]
+    fn restore_section_shot() {
+        let dir = std::env::temp_dir().join(format!("opendyn-kvm-test-shot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+        odkvmctl::i18n::init(Some("en"));
+        let backup_path = {
+            let mut c = odkvmctl::Client::new(Box::new(odkvmctl::sim::SimTransport::new()));
+            let env = odkvmctl::mirror::capture(&mut c, odkvmctl::mirror::Source::Cli, odkvmctl::mirror::Reason::Manual)
+                .unwrap();
+            odkvmctl::mirror::save_backup(&env, None).unwrap()
+        };
+        let name = backup_path.file_name().unwrap().to_string_lossy().into_owned();
+        let (ctx, mut app, shared) = simulated();
+        app.page = Page::Settings;
+        app.send(UiCmd::Config(ConfigValue::LedBrightness(200)));
+        ctx.enable_accesskit();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        let (w, h) = (900, 1500);
+        let mut canvas = Canvas::new(w, h);
+        let mut run = |app: &mut App, events: Vec<egui::Event>| {
+            time += 1.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            app.logic(&ctx, &mut frame);
+            ctx.run_ui(input, |ui| app.ui(ui, &mut frame))
+        };
+        let at = {
+            let mut o = run(&mut app, vec![]);
+            if let Some(u) = o.platform_output.accesskit_update.as_ref() {
+                for (_, n) in u.nodes.iter() {
+                    if let Some(l) = n.label() {
+                        if l.contains("json") {
+                            println!("label {l:?} role {:?} bounds {:?}", n.role(), n.bounds());
+                        }
+                    }
+                }
+            }
+            let at = button_at(&o, &name).expect("no backup label");
+            println!("label {name:?} at {at:?}");
+            o.textures_delta.clear();
+            at
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut o = run(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+        o.textures_delta.clear();
+        let mut o = run(&mut app, vec![button(false)]);
+        o.textures_delta.clear();
+        println!("mirror_backup: {:?}", app.mirror_backup);
+        println!("backups: {:?}", odkvmctl::mirror::list_backups());
+        let deadline = odkvmctl::time::Instant::now() + odkvmctl::time::Duration::from_secs(10);
+        loop {
+            if shared.lock().unwrap().mirror_info.as_ref().is_some_and(|r| r.is_ok()) {
+                break;
+            }
+            assert!(odkvmctl::time::Instant::now() < deadline, "the worker never answered: {:?}", shared.lock().unwrap().mirror_info);
+            std::thread::sleep(odkvmctl::time::Duration::from_millis(20));
+        }
+        // Settle the layout, then paint the last frame.
+        let mut out = None;
+        for _ in 0..6 {
+            let mut o = run(&mut app, vec![]);
+            canvas.textures(&o.textures_delta);
+            o.textures_delta.clear();
+            out = Some(o);
+        }
+        let out = out.unwrap();
+        let ppp = out.pixels_per_point;
+        canvas.clear();
+        for p in ctx.tessellate(out.shapes, ppp) {
+            if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                canvas.mesh(p.clip_rect, m, ppp);
+            }
+        }
+        let shots = std::env::var_os("OPENDYN_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("opendyn-kvm-shots"));
+        std::fs::create_dir_all(&shots).unwrap();
+        canvas.save(&shots.join("restore-section.ppm"));
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

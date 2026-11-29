@@ -84,6 +84,24 @@ sym('TPS2553DBV', 'U', 'Package_TO_SOT_SMD:SOT-23-6',
     bottom=[('2', 'GND', 'power_in')],
     width=12.7, lcsc='C55266')
 
+# THVD1406, half-duplex RS-485 transceiver with auto-direction control, 8-pin SOIC (thvd1406.pdf, pin functions)
+sym('THVD1406', 'U', 'Package_SO:SOIC-8_3.9x4.9mm_P1.27mm',
+    'https://www.ti.com/lit/ds/symlink/thvd1406.pdf',
+    'Half-duplex RS-485 transceiver with auto-direction control (up to 500 kbps).  RE/SHDN tied together to logic high: '
+    'the D pin both drives the bus and hands the receiver control to it, so no direction (DE/DIR) GPIO is needed',
+    left=[('1', 'R', 'output'), ('2', 'RE', 'input'), ('3', 'SHDN', 'input'), ('4', 'D', 'input')],
+    right=[('8', 'VCC', 'power_in'), ('7', 'B', 'bidirectional'), ('6', 'A', 'bidirectional'), ('5', 'GND', 'power_in')],
+    width=12.7, lcsc='C5215918')
+
+# LM66100, ideal diode, 6-pin SC-70 (lm66100.pdf pin functions)
+sym('LM66100', 'U', 'Package_TO_SOT_SMD:SOT-363_SC-70-6',
+    'https://www.ti.com/lit/ds/symlink/lm66100.pdf',
+    'Ideal diode: 5.5 V input, forward-only P-channel MOSFET with CE comparator input.  CE tied to VOUT: reverse '
+    'current from a charger at the end of a chain is blocked; MOSFET stays on while CE < VIN',
+    left=[('1', 'VIN', 'power_in'), ('2', 'GND', 'power_in'), ('3', 'CE', 'input')],
+    right=[('6', 'VOUT', 'power_out'), ('5', 'ST', 'open_collector'), ('4', 'N/C', 'no_connect')],
+    width=12.7, lcsc='C2869734')
+
 # SK6812SIDE-A, side-emitting addressable RGB LED (EasyEDA C5378721 pin names)
 sym('SK6812SIDE-A', 'D', 'CustomFootprints:LED_SK6812SIDE-A_4.0x1.6mm',
     'https://www.lcsc.com/datasheet/C5378721.pdf',

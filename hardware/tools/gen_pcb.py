@@ -180,10 +180,10 @@ PLACEMENT = {
     'C519': (RP_X + 22.6, RP_Y + 8.3, 0), 'R505': (RP_X + 24.3, RP_Y + 8.75, 90),
     # top row between the input macros: BOOTSEL; service switch and power path right of PWR/SERVICE, 2 mm further
     # down so the rear USB-C pad rows and their VBUS / CC lines keep the strip along the rear edge
-    # 0.19.0: the extension connector (block 18) takes the OSHW logo's strip next to PC1, BOOTSEL moves 2.4 mm west to
-    # sit beside it and the logo goes east of BOOTSEL.  BOOTSEL cannot move towards the service USB-C instead: its
-    # pinhole in the lid must keep 2.5 mm from the lid's 36 mm logo, which starts at x 142 (case/gen_case.py)
-    'SW501': (135.6, 105.5, 0), 'U601': (140.0, 114.0, 90),    # the service switch (TS3USB3031, rev 8)
+    # 0.20.0: the SW501 (BOOTSEL pinhole button) moves east to the midpoint between the new USB-C LINK connector (x
+    # 137.5) and the Service/power USB-C (x 160.0) - 148.75 - to clear the LINK block.  The LINK block sits below the
+    # new connector; SW501 stays on the rear strip between the two USB-C's.
+    'SW501': (148.75, 105.5, 0), 'U601': (144.5, 114.0, 90),    # the service switch (TS3USB3031, rev 8) moved 4.5 mm east
     # The service switch sits in the open strip west of Hub-0 and north of the RP2354B (moved there 2026-10-25:
     # 15 mm left, 5 mm up, and rotated).  At 90 its two channel pairs (USB1 3/4 = Hub-0's upstream, USB2
     # 5/6 = the service connector) face **east**, straight at the service ESD (160,115) and Hub-0's upstream pins
@@ -212,18 +212,26 @@ PLACEMENT = {
     # output pair sit within 3 mm), so the bulk pair goes on the free strip west of the power block - 3.0 x 1.6 mm
     # courtyards, the nearest free spots (measured, rev 9)
     'C407': (170.0, 105.0, 90), 'C408': (170.0, 111.0, 90),
-    # the rear extension connector (block 18, 0.19.0): a JST SH side-entry receptacle, opening north, its face 0.7 mm
-    # inside the rear edge (its mounting pads keep the board's 0.5 mm edge clearance).  x 127.25: its case window
-    # (7.5 mm) keeps a 1.25 mm rib to PC1's USB-C window (14.5 mm round x 115).  Pins (180 degrees): GND 128.75, 3V3
-    # 127.75, SDA 126.75, SCL 125.75.  Behind it the ESD (SCL west, SDA east, its 3V3 pad between them facing the 3V3
-    # pin), the series resistors towards the RP2354B, the pull-ups east; the 3.3 V switch south of BOOTSEL.
-    'J1801': (127.25, 103.32, 180),
-    # (spread out 2026-11-25, user: 1.5 mm between the connector's pads and the ESD's for the lines and their vias)
-    'U1802': (126.25, 110.2, 90),
-    'R1806': (125.3, 113.85, 90), 'R1805': (127.2, 113.85, 90),
-    'R1803': (130.75, 109.0, 90), 'R1804': (129.4, 109.0, 90),
-    'U1801': (133.4, 113.0, 180),                                    # OUT / ILIM / FAULT west, IN / GND / EN east
-    'R1801': (129.9, 113.2, 90), 'C1802': (132.3, 115.65, 0), 'C1801': (134.6, 115.65, 0), 'R1802': (136.4, 111.9, 90),
+    # the rear USB-C LINK connector (block 18, 0.20.0): a standard USB-C receptacle, opening north, its face flush
+    # with the rear edge (USB_C_Y = Y0 + 3.65, the same as the three port connectors).  x 137.5: the midpoint between
+    # PC1's USB-C (x 115.0) and the Service/power USB-C (x 160.0) - SW501 (BOOTSEL) moves east to 148.75 to sit
+    # between the two USB-C's.  Below it: the THVD1406 transceiver (A/B north, D/R south, rot 90), the 2.2k bias
+    # resistors (A to +3V3, B to GND) and the 10k RE/SHDN pull-up to its east, the VCC decoupling, and the LM66100
+    # ideal diode (VIN west, VOUT east, rot 0) near the LINK_5V polymer cap; the 220 uF polymer film sits on
+    # LINK_5V, rot 90, exactly midway between PC1 (x 115.0) and the LINK connector (x 137.5) and at C415's y
+    # (108.65), between the two leftmost USB-C's.
+    # hand-moved in pcbnew 2026-11-28 and backported here, with the 2.2k bias pair's x corrected so the LINK_A /
+    # LINK_B pads sit exactly under U1801's LINK_A / LINK_B pads (135.135 / 133.865); 2026-11-29 hand-moved again
+    # (C1802, and the bias pair re-checked) and backported here
+    'J1801': (137.5, 103.65, 180),
+    'U1801': (134.5, 116.0, 90),                                      # y 115.0 -> 116.0
+    'U1802': (129.6625, 117.85, 0),                                   # (127.5, 116.5, 0) -> (129.6625, 117.85, 0)
+    'R1801': (136.5, 120.5, 0),                                       # y 120.0 -> 120.5
+    'R1802': (135.645, 111.023, 0),                                   # LINK_A pad at x 135.135, under U1801's LINK_A pad (135.135)
+    'R1803': (133.355, 111.008, 180),                                 # LINK_B pad at x 133.865, under U1801's LINK_B pad (133.865)
+    'C1801': (131.000, 113.000, 180),                                 # (130.0, 114.5, 180) -> (131.0, 113.0, 180)
+    'C1802': (126.6839, 117.1736, 180),                               # (143.5, 110.5, 180) -> (128.5, 120.0, -90) -> (126.6839, 117.1736, 180), 2026-11-29 hand-moved in pcbnew (unfortunate placement)
+    'C1803': (126.25, 108.65, 90),
     'C413': (133.8, 127.35, 180),                                    # TLV73311 input 1 uF: beside its +3V3 pins (the auto
     #                                                                  pass anchored it to the buck instead, 45 mm away)
     # the RP2354B's bulk caps keep their rev-8 spots: with the per-pin 100 nF caps gone to B.Cu, the auto pass moved the
@@ -303,12 +311,16 @@ for _ref, _x in (('R703', 164.3), ('R702', 165.5), ('R704', 166.7)):
 # U301 itself now takes the macro spot (0.0, 113.0, 270) like the other two input ESDs - no override needed.
 PLACEMENT['C711'] = (151.6, 117.0, 90)
 # Hub-0's port 4 is the Aux 1 port since 0.19.0: no port-4 pull-ups any more (R707/R708 up to 0.18.0).
-# The SVC_SEL pull-down follows the switch: it is on the net the RP2354B drives into U601.2, and with the switch at
-# (140,114) the auto-placed spot left its served pad *further* from that pin than its GND pad (check_aux: "pad on that
+# The SVC_SEL pull-up follows the switch: it is on the net the RP2354B drives into U601.2, and with the switch at
+# (144.5,114) the auto-placed spot left its served pad *further* from that pin than its GND pad (check_aux: "pad on that
 # net 8.32 mm, other pad 7.32 mm").  It must not sit in the common port's escape ray either - pin 2 is on the switch's
-# east side but the port faces south, and at (140.2,117.2) this resistor blocked the whole RP_DP pair ("no pair path
-# from (0,454,908) to (0,344,800)").  West of the ray, pad 1 (SVC_SEL) north.
-PLACEMENT['R510'] = (135.5, 120.5, 270)
+# east side but the port faces south, and at (144.7,117.2) this resistor blocked the whole RP_DP pair ("no pair path
+# from (0,454,908) to (0,344,800)").  West of the ray, pad 1 (SVC_SEL, 10k to +3V3) north.
+PLACEMENT['R510'] = (140.0, 120.5, 270)
+# +4.5 mm east with the switch: C601 (100 nF, +3V3 -> GND) and R601 (100k, SVC_SEL1 -> GND), still beside the switch,
+# rot 180 / rot 0 respectively so their far pads face the switch's common port side
+PLACEMENT['C601'] = (143.6, 117.5, 180)
+PLACEMENT['R601'] = (146.35, 117.5, 0)
 # Two parts of the RP2354B's decoupling ring move clear of the pairs that have to pass them.  C510 (auto-placed,
 # 143.25-145.16 x 121.44-122.45) sat across the corridor the RP_DP pair needs on its way from the 27R resistors
 # (145.4,122.7) round the chip to the service switch's west-facing common port escape at (136.8,114.0), and C710 (Hub-0's
@@ -373,7 +385,7 @@ KEEP_FREE = [
     # 0.15.0 via, and CC1/CC2_PC1 went unrouted in three runs)
     (ESP_AT[0] - 7.4, ESP_AT[1] - 7.0, 220.0, ESP_AT[1] + 10.2),
     (ESP_AT[0] + 6.3, ESP_AT[1] - 21.8, 220.0, 166.5),
-    (138.3, 112.3, 141.7, 115.7),  # the service switch U601 (rev 8): Hub-0's decoupling ring must place clear of it
+    (142.8, 112.3, 146.2, 115.7),  # the service switch U601 (rev 8): Hub-0's decoupling ring must place clear of it (0.20.0: 4.5 mm east)
 ]
 for _x in REAR_X.values():                    # per input macro
     KEEP_FREE += [(_x - 12.5, 126.0, _x + 3.3, 129.6),   # hub ports leaving the hub
@@ -481,7 +493,7 @@ STACKUP = [   # (layer, type, thickness mm, dielectric Er)
 ]
 
 SILK_TEXT = [
-    ('PC1', (115.0, 110.2), 0), ('PWR / SERVICE', (171.0, 101.2), 0), ('PC2', (197.0, 106.0), 0), ('EXT', (122.6, 103.0), 0),
+    ('PC1', (115.0, 110.2), 0), ('PWR / SERVICE', (171.0, 101.2), 0), ('PC2', (197.0, 106.0), 0), ('LINK', (137.5, 110.1), 0),
     ('KEYBOARD', (PORT_C['KB'] + 4.5, 163.45), 0), ('MOUSE', (PORT_C['MS'] + 4.5, 163.45), 0),
     ('AUX 1', (PORT_C['A1'] + 4.5, 163.45), 0), ('AUX 2', (PORT_C['A2'] + 4.5, 163.45), 0),
 ]
@@ -496,7 +508,7 @@ SILK_TEXT = [
 # through R1605), routed by a seeded run from 0.17.0.  0.19.0 has four front ports (Aux 1, the new one, on Hub-0's port 4
 # without a router), the ESP32-MINI-1 instead of the ESP32-C3-MINI-1 (Bluetooth Classic), the rear extension
 # connector (JST SH, Qwiic pinout) and all six status LEDs on the bottom; routed from scratch.
-HW_VERSION = '0.19.0'
+HW_VERSION = '0.20.0'
 
 # The logos (2026-11-08: reworked for 0.16.0, whose Bluetooth module took the badge's corner).  Before, one badge
 # bottom right (2026-11-03): the OpenDynKVM logo over the open source hardware logo and the version.  The board has no
@@ -507,10 +519,12 @@ HW_VERSION = '0.19.0'
 # Each keeps vias out of its print with a rule area on every copper layer (route.py honours it).  Absolute positions;
 # a keep-out is (x0, y0, x1, y1).
 # 0.19.0: the OpenDynKVM logo moved from behind the OTHER port (now Aux 2's column) to the patch east of the key,
-# above the AUX 1 port (placed by the user in pcbnew, 2026-11-25); the OSHW logo moved east of BOOTSEL (the extension connector
-# took its place).
+# above the AUX 1 port (placed by the user in pcbnew, 2026-11-25); the OSHW logo moved east of BOOTSEL (the extension
+# connector took its place).
+# 0.20.0: the OSHW logo moved to the far corner of the board (placed by the user in pcbnew, 2026-11-27); the LINK
+# connector now sits where it was.
 LOGOS = [('LOGO1', 'CustomFootprints:OpenDynKVM_Logo_14mm_SilkScreen', (182.0, 149.0), (174.3, 142.6, 189.7, 155.4)),
-         ('LOGO2', 'Symbol:OSHW-Logo2_7.3x6mm_SilkScreen', (143.4, 104.5), (139.75, 101.4, 147.05, 110.1))]
+         ('LOGO2', 'Symbol:OSHW-Logo2_7.3x6mm_SilkScreen', (210.0, 137.5), (206.35, 134.40, 213.65, 143.10))]
 VERSION_AT = (143.4, 109.3)
 KEEP_FREE += [box for _, _, _, box in LOGOS]      # no auto-placed part on a logo's print
 

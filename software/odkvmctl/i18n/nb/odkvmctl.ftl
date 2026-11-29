@@ -1301,3 +1301,76 @@ cli-adopting = Kortet på porten { $port } blir { -wireless(case: "prefix") }mod
 cli-adopt-busy = denne KVM-en har allerede en { -wireless(case: "prefix") }modul
 cli-adopt-empty = ingenting på porten { $port }
 cli-adopt-not-taken = kortet på porten { $port } ble ikke { -wireless(case: "prefix") }modulen ({ $state })
+
+## Sikkerhetskopier av innstillingene til KVM-en (software.md §9)
+cli-backup = Ta sikkerhetskopi av innstillingene til KVM-en: kvm-settings.json ved siden av appens innstillinger, og en datert kopi i mappen backups
+cli-backup-folder = Skriv bare den daterte kopien, i denne mappen
+cli-backup-sim = Den simulerte KVM-en: { $settings } innstillinger, { $devices } enheter med kalibrering. Ingenting skrives; --folder skriver den dit.
+cli-restore = Gjenopprett innstillingene til KVM-en fra en sikkerhetskopi
+cli-restore-file = Sikkerhetskopifilen; uten den, velg en fra mappen med sikkerhetskopier
+cli-restore-unreadable = { $file } er ikke en sikkerhetskopi av innstillingene til KVM-en, eller den er skadet
+cli-restore-confirm = Gjenopprette den på denne KVM-en? [j/N]
+cli-restore-cancelled = Avbrutt.
+cli-restore-none = Ingen sikkerhetskopier ennå: odkvmctl backup lager en.
+cli-restore-pick = Sikkerhetskopier, den nyeste først:
+cli-restore-choose = Hvilken?
+cli-update-backup = Innstillingene før oppdateringen: { $file }
+cli-update-no-backup = Ingen kopi av innstillingene før oppdateringen: { $reason }
+backup-title = Sikkerhetskopier av innstillingene til KVM-en
+backup-note = En lesbar kopi av alt KVM-en tar vare på: profiler, hurtigtaster, tastaturoppsett og makroer, skjermhopp, kalibreringen av enhetene. Ta vare på en for å få alt tilbake etter en tilbakestilling eller på et annet kort. Bluetooth-paringer er ikke med. En kopi tas også før hver fastvareoppdatering og hver gjenoppretting.
+backup-now = Ta sikkerhetskopi nå
+backup-to-folder = Ta sikkerhetskopi til en mappe…
+backup-sim-not-written = Den simulerte KVM-en: ingenting skrevet. Ta sikkerhetskopi til en mappe for å beholde innstillingene.
+backup-written = Skrevet: { $files }
+backup-not-written = Sikkerhetskopien kunne ikke skrives: { $reason }
+backup-restore = Gjenopprett
+backup-none = Ingen sikkerhetskopier ennå.
+backup-open = Åpne en sikkerhetskopi…
+backup-unreadable = Denne filen er ikke en sikkerhetskopi av innstillingene til KVM-en, eller den er skadet.
+backup-format = Denne sikkerhetskopien har format { $format }, som denne versjonen ikke kan lese. Ingenting ble gjenopprettet.
+backup-no-kvm = Denne sikkerhetskopien sier ikke hvilken KVM den kommer fra. Ingenting ble gjenopprettet.
+backup-made = Laget { $date }, fastvare { $fw } på maskinvare { $board }
+backup-made-why = { $reason }, på datamaskinen { $computer }
+backup-reason-manual = På forespørsel
+backup-reason-before-restore = Før en gjenoppretting
+backup-reason-before-flash = Før en fastvareoppdatering
+backup-other-kvm = Den kommer fra en annen KVM (serienummer { $serial }): greit etter et kortbytte, men bekreft først.
+backup-confirm = Den er for denne KVM-en
+backup-nothing = Å gjenopprette den ville ikke endre noe.
+backup-diff = { $count ->
+    [one] Å gjenopprette den endrer én ting:
+   *[other] Å gjenopprette den endrer { $count } ting:
+}
+backup-diff-line = { $what }: { $backup } (nå { $now })
+backup-diff-short = { $what }: { $backup }
+backup-diff-absent = ingen
+backup-diff-screens = «{ $name }», { $count ->
+    [one] én skjerm
+   *[other] { $count } skjermer
+}
+backup-diff-keys = { $count ->
+    [one] én tast er ulik
+   *[other] { $count } taster er ulike
+}
+backup-diff-rules = { $count ->
+    [one] én akseregel
+   *[other] { $count } akseregler
+}
+backup-diff-bytes = { $count } byte
+backup-diff-entries = { $count } i bruk
+backup-diff-device = { $axes } kalibrerte akser, { $overrides } overstyrte felt
+backup-diff-other-device = en annen enhet, eller ingen
+backup-locked = Konfigurasjon fra programvare er slått av: slå den på igjen ovenfor for å gjenopprette.
+backup-restore-it = Gjenopprett denne sikkerhetskopien
+backup-restoring = Gjenoppretter…
+backup-waiting = KVM-en venter på knappen sin: trykk på den for å bekrefte.
+backup-restored = Gjenopprettet: { $count } endret, { $skipped } utelatt.
+backup-before = Innstillingene før gjenopprettingen: { $file }
+backup-skipped = { $what }: { $why }
+backup-restore-failed = Gjenopprettingen mislyktes: { $reason }
+backup-skip-refused = KVM-en avviste det: { $error }
+backup-skip-unknown-setting = en innstilling denne versjonen ikke kjenner
+backup-skip-not-in-backup = ikke i sikkerhetskopien
+backup-skip-damaged = skadet i sikkerhetskopien
+backup-skip-device-absent = enheten er ikke koblet til
+backup-skip-other-device = en annen enhet er koblet til der nå

@@ -1741,11 +1741,12 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     `gb`, `de`, …);
   - `odkvmctl calibrate <device> [show]`, `calibrate <device> measure [<seconds>]` (move every stick and trigger to
     its limits, then let go: the range seen and where it rests become the calibration), `calibrate <device> set
-    <axis> <min> <centre> <max> [<deadzone>]`, `calibrate <device> reset`; a device is `keyboard`, `mouse`, `other` or
-    `wireless1`–`4`, the calibration is kept with the device that is there (§4.11);
+    <axis> <min> <centre> <max> [<deadzone>]`, `calibrate <device> reset`; a device is `keyboard`, `mouse`, `aux1`,
+    `aux2` or `wireless1`–`4`, the calibration is kept with the device that is there (§4.11);
   - `odkvmctl config get [<name>]`, `config set <name> <value>`, `config save`, `config reset`. Turning
     `software-switching` or `software-config` off prints what stops working and, on a terminal, asks y/N; turning one
     on asks the KVM and waits for its key (`Client::allow_software`);
+  - `odkvmctl backup [--folder <folder>]`, `odkvmctl restore [<file>]`: backups of the KVM's settings (below);
   - `odkvmctl diag`: the diagnostics, graded (§8.4);
   - `odkvmctl identify [<seconds>]`, `odkvmctl update [<file or folder>] [--module]` (default: the firmware shipped
     with the program; over a PC port to the KVM that answers there, the RP2354B's and then, once the KVM is back and
@@ -1846,7 +1847,7 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     overrides listed with ×) and *Hosts* (each host's keyboard layout and its outputs, what it took in colour; each
     profile's fallback keymap);
   - *Settings*: this computer (start at login, appearance: system / dark / light, language), LEDs, PC side, software control,
-    save and factory reset. Software control stays usable while configuration is locked: turning a lock off goes
+    save and factory reset, backups of the KVM's settings (below). Software control stays usable while configuration is locked: turning a lock off goes
     through an "are you sure" dialog with the warning, turning it on shows a countdown until the key is pressed;
   - *Firmware*: versions (the Bluetooth module's too, or what it is doing instead), the firmware file, update (a bar
     for the RP2354B, then one for the module once the KVM is back; once the KVM answers with the new firmware and its

@@ -139,7 +139,7 @@ def rail_width(i, t, rise=20.0, drop=None):
 POWER_CURRENT = {'+5V': 2.24,                      # TPS2121 output: 3 x 0.5 A port switches + logic and LEDs (2.4 A limit)
                  'VBUS_KB': 2.24, 'VBUS_MS': 2.24, 'VBUS_A2': 2.24,  # TPS2553 -> USB-A VBUS (0.5 A load + inrush)
                  'VBUS_A1': 2.24,                                    # the Aux 1 port (0.19.0), the same switch and limit
-                 'EXT_3V3': 0.2,                                     # the extension connector's switched 3.3 V (136 mA)
+                 'LINK_5V': 2.24,                                    # the LINK connector's ideal-diode 5 V feed: the USB-C plug up to 400 mA with 3 switch boxes; sized like the port rails
                  'VBUS_PC1': 1.96, 'VBUS_PC2': 1.96,                 # PC port -> LM66200: that PC's whole branch
                  'VBUS_PWR': 1.96, 'VBUS_PCS': 1.96,                 # adapter / PC-OR output into the TPS2121
                  'SW_3V3': 1.96,                                     # TLV62569 switch node
@@ -350,7 +350,7 @@ FANOUT_LEN['VSNS_PWR'] = 3.40  # RP pin 49 to R304.1 (divider leg), pad edge to 
 # first, its 5.5 mm link takes that corridor and the two long through-rails go round it - the same rule the signal
 # phase applies with "short local nets before the long ones that pass by".
 POWER_ORDER = ['VBUS_PC1', 'VBUS_PWR', 'VBUS_PC2', 'VBUS_PCS', 'SW_3V3', 'RP_VREG', '+1V1',   # into the power path
-               '+5V', 'VBUS_KB', 'VBUS_MS', 'VBUS_A1', 'VBUS_A2', 'EXT_3V3']                 # then out of it
+               '+5V', 'VBUS_KB', 'VBUS_MS', 'VBUS_A1', 'VBUS_A2', 'LINK_5V']                 # then out of it
 NOROUTE_BODY = {'J101': (0,), 'J201': (0,), 'J301': (0,), 'J1201': (0,), 'J1301': (0,), 'J1401': (0,),
                 'J1701': (0,), 'J1801': (0,), 'SW501': (0,)}
 EP_PADS = {('U501', '81'): 3, ('U701', '37'): 3, ('U801', '37'): 3, ('U901', '37'): 3}   # n x n via arrays
@@ -698,7 +698,7 @@ class Board:
             elif fp.GetFPID().GetLibItemName().wx_str().startswith(('USB_C_', 'JST_SH_')):
                 # body behind the pad row only: the pads must stay reachable from the board side (the JST SH extension
                 # connector, 0.19.0, the same: with its whole courtyard as the box, its SMD signal pads had no way out
-                # and EXT_3V3 / EXT_SDA / EXT_SCL failed at J1801.2-4 in the first full run)
+                # and LINK_5V / LINK_A / LINK_B failed at J1801.2-4 in the first full run)
                 row = [MM(p.GetBoundingBox().GetBottom()) for p in fp.Pads() if p.GetAttribute() == pcbnew.PAD_ATTRIB_SMD]
                 y1 = min(y1, max(row))
             box = (X >= x0) & (X <= x1) & (Y >= y0) & (Y <= y1) & ~inside_any_pad
@@ -3896,7 +3896,12 @@ def route_all(B, names, log, first=(), protect=()):
 
 
 # ── cleanup: trim dangling track ends ────────────────────────────────────────
-def _on_seg(px, py, d, tol=0.01):
+def _on_seg(px, py, d, tol=G):
+    # G, not 0.01: fixed copper (the USB-C row joins, the crystal lanes) sits at exact connector/board coordinates that
+    # are off-grid by up to half a pitch, and a routed path ends on the nearest grid cell - the two sides of a real
+    # junction can be up to a full pitch apart in the coordinates (measured: LINK_A's join bar at y 108.690 vs its
+    # path end at 108.700, tol 0.01 and 0.010000000000005116 mm apart read as disconnected, and the trim deleted the
+    # diagonal the net routed).  The segment's own copper is what connects, not its centre line.
     x1, y1, x2, y2 = d[0], d[1], d[2], d[3]
     dx, dy = x2 - x1, y2 - y1
     L2 = dx * dx + dy * dy
@@ -3913,7 +3918,7 @@ def _end_connected(B, idx, name, L, px, py, shapes, by_net):
         if j == idx or k2 == 'gone':
             continue
         if k2 == 'via':
-            if math.hypot(d2[0] - px, d2[1] - py) <= 0.01:
+            if math.hypot(d2[0] - px, d2[1] - py) <= G:
                 return True
         elif int(d2[5]) == L and _on_seg(px, py, d2)[0]:
             return True
@@ -4900,9 +4905,13 @@ def write_board(B, zones=True):
     if n:
         print(f'layer hops collapsed: {n} (a net that dropped a layer and came straight back for nothing)', flush=True)
     board = B.board
-    for t in list(board.GetTracks()):
+    # The lists are captured before any removal: removing a track invalidates the zone proxies, so the
+    # zone check would hit swig_runtime_data5.SwigPyObject items.
+    tracks = list(board.GetTracks())
+    zones = list(board.Zones())
+    for t in tracks:
         board.Remove(t)
-    for z in list(board.Zones()):
+    for z in zones:
         if not z.GetIsRuleArea():                     # the old pours go; rule areas (the antenna keep-out) stay
             board.Remove(z)
     nets = {n: board.FindNet(n) for n in set(B.netcode)}
@@ -5186,7 +5195,7 @@ LANES = {
                 (118.6, 128.3, 1, W), (117.75, 126.75, 0, N)],
     (2, 'KB'): [(120.9, 150.75, 0, N), (122.4, 150.45, 0, E), (124.0, 150.45, 0, E), (125.5, 151.6, 0, S),
                 (125.5, 154.5, 1, S), (125.5, 161.8, 1, S), (127.0, 163.3, 1, E), (204.75, 163.3, 1, E),
-                (206.25, 161.8, 1, N), (206.25, 139.5, 1, N), (206.25, 136.0, 0, N)],
+                (206.25, 161.8, 1, N), (206.25, 139.5, 1, N), (206.45, 133.5, 0, N)],
     (2, 'MS'): [(146.9, 150.8, 0, N), (149.3, 148.4, 0, NE), (151.6, 146.1, 0, E), (170.0, 146.1, 0, E),
                 (172.0, 148.0, 0, SE), (190.0, 148.0, 0, E), (197.5, 148.0, 0, E), (203.75, 141.75, 0, NE),
                 (207.75, 137.0, 0, N)],
@@ -5287,22 +5296,23 @@ def pair_links(B):
     # so whichever is routed second must thread the first one's reserved corridor.  Routed the other way round, RP_DP
     # could not leave its own fan-out - "(145.40,122.70) blocked by ['#-9', 'RP_DM']", i.e. RP_USB's reservation plus
     # this pair's own N stubs, the same symptom the H0_UP pair once had (see pair_nets below).
-    # The last waypoint sits in the short east leg into the escape (x 137.95), not at the corner: at (137.7, 114.0),
-    # on the north leg's own x, the pair could only be heading east there by jogging west first, and the jog folded the
-    # inner line to 0.063 mm from the outer one (measured with the twist in the run, 2026-11-07: centre ... (137.70,
-    # 114.20) (137.62,114.12) (137.62,114.08) (137.70,114.00) (138.40,114.00)).
+    # The last waypoint sits in the short east leg into the escape, not at the corner: at a waypoint on the north leg's own
+    # x the pair can only be heading east there by jogging west first, and the jog folds the inner line onto the outer one.
     # RP_DP is hand-planned, because the direct line from the resistors to the port is blocked by the chip itself: at rot
-    # 90 the common port faces **west**, so its escape at (138.4,114.0) wants the pair arriving *from the west*, while the
-    # 27R resistors are east of the chip (145.4,122.7).  The pair therefore leaves the resistors northwards, crosses west
-    # south of the chip, comes up its west flank and turns east into the escape - the three waypoints below mark the middle
-    # of each straight leg.  Rev 8 to 0.13 had RP_DP on the port's pin 10 so that it needed no crossover, which the
-    # router could not place here; since 0.14.0 RP_DP is on pin 11, the common D+ (gen_schematic.py block 6), and the
-    # crossover is a twist inside the run (twist_at='run', twist_in_run - 0.14.0 spliced it into 0.12.0's copper
-    # instead).  A zone in front of the switch cannot work here: it would sit on the lane's own last waypoint, measured
-    # "leg 3 -> (136.8, 114.0) on F.Cu | (136.80,114.00) blocked by ['RP_DM']" (unseeded, 2026-11-06).
+    # 90 the common port faces **west**, so its escape wants the pair arriving *from the west*, while the 27R resistors
+    # (144.8/146.0, 123.9) are east of the chip.  The pair therefore leaves the resistors northwards, threads the corridor
+    # between C601's and R601's pads, crosses west of the switch through the gap between its courtyard and C601's, comes
+    # up the flank between the +3V3 and GND vias west of the switch, and turns east into the escape - the three waypoints
+    # below mark the middle of each straight run.  (0.21.0: the vertical section and turn sit 2 mm further west than
+    # the switch's own fan-out lane, so that 3V3 can escape in the west flank instead of being squeezed against the pair.)
+    # Rev 8 to 0.13 had RP_DP on the port's pin 10 so that it needed no
+    # crossover, which the router could not place here; since 0.14.0 RP_DP is on pin 11, the common D+ (gen_schematic.py
+    # block 6), and the crossover is a twist inside the run (twist_at='run', twist_in_run - 0.14.0 spliced it into 0.12.0's
+    # copper instead).  A zone in front of the switch cannot work here: it would sit on the lane's own last waypoint,
+    # measured "leg 3 -> (136.8, 114.0) on F.Cu | (136.80,114.00) blocked by ['RP_DM']" (unseeded, 2026-11-06).
     links.append(('RP_DP', 'RP_DM', ('padpair', 'R503', '2', 'R504', '2', N),
                   ('pads', 'U601', '11', '10'), (0, 1), (2.0, 'run'),
-                  [(145.4, 118.5, 0, W), (137.7, 118.5, 0, N), (137.95, 114.0, 0, E)]))
+                  [(144.9, 116.1, 0, W), (140.3, 115.9, 0, N), (140.55, 114.1, 0, E)]))
     links.append(('RP_USB_DP_PIN', 'RP_USB_DM_PIN', ('pads', 'U501', '67', '66'),
                   ('padpair', 'R503', '1', 'R504', '1', S), (0, 1), 2.0, ()))
     # (0.18.0 had Hub-0's unused port 4 here: a drawn stub pair to its strap resistors R707/R708.  Since 0.19.0 the port
@@ -5378,6 +5388,9 @@ def main():
     for n, j in ((1, 'J101'), (2, 'J201')):
         usbc_term[j] = usbc_breakout(B, fpr[j], f'PC{n}_DP', f'PC{n}_DM')
     usbc_term['J301'] = usbc_breakout(B, fpr['J301'], 'SVC_DP', 'SVC_DM')   # the SVC pair link starts here
+    usbc_term['J1801'] = usbc_breakout(B, fpr['J1801'], 'LINK_A', 'LINK_B')   # the USB-C connector's own fan-out
+    # (the D+/D- row joins): physical connector geometry, kept for the RS-485 connector too
+    # (it is not a USB-pair terminal - LINK_A/LINK_B route as plain signals)
     # No fixed copper from the connector to U301 any more.  rev 6 laid that run as two straight single tracks
     # (usbc_to_esd: down 0.6 mm, a 45-degree jog to the ESD's pin pitch, straight into pins 3/1) because the SVC pair
     # was not routed as a pair then; rev 7 added the pair link J301 -> U301 (pair_links below), and with both in place
