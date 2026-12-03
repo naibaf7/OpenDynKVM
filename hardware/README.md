@@ -12,7 +12,7 @@ edit the generator scripts in `tools/`, not the schematic or board in eeschema /
 | `bom/<name>/`, `fab/<name>/`, `<name>_gerbers.zip` | `tools/make_fab.py` |
 | `kvm_schematic.pdf` | `kicad-cli sch export pdf` |
 | `tools/models_3d.json`, `3dmodels/` | `tools/fetch_3d.py`: 3D models for the parts KiCad's 3D library has none for (EasyEDA's, the ones JLC's preview shows) and the MX switch and keycap; the JSON says where each goes on its footprint (`gen_pcb.py` puts them there), the STEP files are a local cache, not in git |
-| `render/` | `tools/render_3d.py`: the board raytraced by KiCad, top, bottom and at an angle from the front and the rear; local only, but for `kvm-front-readme.png`, the README's picture (256 colours, at most 256 KB) |
+| `render/` | `tools/render_3d.py [--board NAME]`: a board raytraced by KiCad, top, bottom and at an angle from the front and the rear; local only, but for `kvm-front-readme.png`, `typeA-front-readme.png` and `typeB-front-readme.png`, the README's pictures (256 colours, at most 256 KB each) |
 | `case/` | The 3D-printable cases, the KVM's and one for both switch boxes (`case/box/`): `case/board_facts.py` (KiCad's Python) writes `case/board.json` and with `--boxes` `case/box/type{A,B}.json`, `case/gen_case.py` and `case/gen_box_case.py` (their own environment: build123d) the STEP and 3MF files, `case/fit_check.py` checks them against the boards' 3D models ([case/README.md](case/README.md)) |
 
 **The switch boxes.** Two more boards use the same tools: the 3:1 Type B box (`typeB/board.py` → `typeB.kicad_sch`,
@@ -120,7 +120,8 @@ uv run case/gen_box_case.py && uv run case/fit_check.py --boxes
 uv run tools/fetch_3d.py                     # after adding a part (and jlc_align.py): 3D models KiCad lacks, into
                                              # 3dmodels/ and tools/models_3d.json (network for new ones)
 uv run tools/gen_pcb.py --models             # put them on the board; touches nothing else, routed or not
-uv run tools/render_3d.py                    # render/kvm-{top,bottom,front,rear}.png (--quick: basic quality)
+uv run tools/render_3d.py                    # render/kvm-{top,bottom,front,rear}.png (--quick: basic quality;
+                                             # --board typeA / typeB: the switch boxes, render/typeA-*.png ...)
 ```
 
 **3D models and renders.** Every part has a 3D model: KiCad's 3D library (on Fedora the separate package

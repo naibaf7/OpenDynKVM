@@ -2,12 +2,13 @@
 """Render the board in 3D with KiCad (kicad-cli pcb render, raytraced) into render/: top, bottom and two views at an
 angle (front: the USB-A ports and the key; rear: the USB-C ports), as PNG with a transparent background.
 
-    uv run tools/render_3d.py [--quick] [VIEW ...]        (from hardware/; VIEW: top, bottom, front, rear)
+    uv run tools/render_3d.py [--quick] [--board NAME] [VIEW ...]
+                                  (from hardware/; NAME: kvm (default), typeA, typeB; VIEW: top, bottom, front, rear)
 
 --quick renders at KiCad's basic quality, for checking a view (about a second each instead of ten).
 
 The full-size renders stay local (.gitignore).  The front view also gives README.md its picture,
-render/kvm-front-readme.png, the one render in git: cropped to the board, 256 colours with transparency, and as wide
+render/<board>-front-readme.png (kvm, typeA, typeB), the renders in git: cropped to the board, 256 colours with transparency, and as wide
 as fits in README_MAX (about 2200 px, twice the width README.md shows it at and more).  It needs Pillow (Fedora:
 python3-pillow, which the repository's environment sees).
 
@@ -22,21 +23,24 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PCB = os.path.join(HERE, 'kvm.kicad_pcb')
+NAME = sys.argv[sys.argv.index('--board') + 1] if '--board' in sys.argv[:-1] else 'kvm'   # kvm, typeA, typeB
+PCB = os.path.join(HERE, f'{NAME}.kicad_pcb')
 OUT = os.path.join(HERE, 'render')
 SIZE = (3000, 2000)
-README_PNG = os.path.join(OUT, 'kvm-front-readme.png')
+README_PNG = os.path.join(OUT, f'{NAME}-front-readme.png')
 README_MAX = 256 * 1024                 # bytes: the picture is in git, so every re-render adds this much to its history
 README_WIDTHS = (2200, 2000, 1800, 1600, 1440)
 VARS = {'KICAD10_3DMODEL_DIR': os.environ.get('KICAD10_3DMODEL_DIR', '/usr/share/kicad/3dmodels'), 'KIPRJMOD': HERE}
 
 # kicad-cli: --zoom 1 frames the board with a wide margin; --pan is in the 3D view's units (about 9.4 mm on this
-# board), and lifts the angled views to the middle of the picture
+# board), and lifts the angled views to the middle of the picture.  The angled views' zoom is per board: the
+# 70 x 64 mm switch boxes need 0.75 for the framing 1.15 gives the 120 x 80 mm KVM.
+ANGLE_ZOOM = {'kvm': '1.15', 'typeA': '0.75', 'typeB': '0.75'}[NAME]
 VIEWS = {
     'top': ['--side', 'top', '--zoom', '1.4'],
     'bottom': ['--side', 'bottom', '--zoom', '1.4'],
-    'front': ['--perspective', '--rotate', '-50,0,-30', '--zoom', '1.15', '--pan', '0.2,1.6,0'],     # README picture
-    'rear': ['--perspective', '--rotate', '-50,0,150', '--zoom', '1.15', '--pan', '0.2,1.6,0'],
+    'front': ['--perspective', '--rotate', '-50,0,-30', '--zoom', ANGLE_ZOOM, '--pan', '0.2,1.6,0'],   # README picture
+    'rear': ['--perspective', '--rotate', '-50,0,150', '--zoom', ANGLE_ZOOM, '--pan', '0.2,1.6,0'],
 }
 
 
@@ -77,7 +81,11 @@ def readme_copy(src):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    argv = sys.argv[1:]
+    if '--board' in argv:
+        i = argv.index('--board')
+        argv = argv[:i] + argv[i + 2:]
+    args = [a for a in argv if not a.startswith('--')]
     quick = '--quick' in sys.argv
     views = args or list(VIEWS)
     unknown = [v for v in views if v not in VIEWS]
@@ -92,7 +100,7 @@ def main():
                  'if the board names models that tools/models_3d.json does not')
     os.makedirs(OUT, exist_ok=True)
     for view in views:
-        out = os.path.join(OUT, f'kvm-{view}.png')
+        out = os.path.join(OUT, f'{NAME}-{view}.png')
         cmd = ['kicad-cli', 'pcb', 'render', '--quality', 'basic' if quick else 'high',
                '-w', str(SIZE[0]), '-h', str(SIZE[1]), *VIEWS[view], '-o', out, PCB]
         r = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, 'KICAD10_3DMODEL_DIR':

@@ -30,6 +30,15 @@ their bring-up, a fourth front port and the ESP32-MINI-1 module (2026-11-25), is
 firmware serves both. What has been verified on a board and what has not:
 [DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status).
 
+**Video switch boxes:** two 3:1 boxes switch the monitor along with the KVM, one for Type A and one for Type B video
+ports: three PC inputs, one monitor output, chained to the KVM over USB-C ([link-protocol.md](link-protocol.md)), or
+used standalone from a PC over USB. Their boards are designed and routed, not ordered yet.
+
+<p align="center">
+  <img src="hardware/render/typeA-front-readme.png" alt="The Type A switch box board, hardware 0.1.0: three PC inputs at the back, the monitor output, the USB-C ports and the side button at the front" width="400">
+  <img src="hardware/render/typeB-front-readme.png" alt="The Type B switch box board, hardware 0.1.0: three PC inputs at the back, the monitor output, the USB-C ports and the side button at the front" width="400">
+</p>
+
 ## Documentation
 
 | | |
