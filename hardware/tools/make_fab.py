@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
 """
-OpenDynKVM -- JLCPCB fabrication outputs (adapted from the OpenRower tool).
+OpenDynKVM -- JLCPCB fabrication outputs for every board (kvm, typeA, typeB; adapted from the OpenRower tool).
 
-Writes bom/jlcpcb_bom.csv and bom/jlcpcb_cpl.csv from kvm.kicad_pcb (LCSC numbers
+Writes bom/<name>/jlcpcb_bom.csv and bom/<name>/jlcpcb_cpl.csv from <name>.kicad_pcb (LCSC numbers
 come from the symbols' LCSC field).  Once the board is routed it also writes gerbers + drill
-files to fab/ and zips them.  Coordinates use the board's place/drill origin (bottom-left).
+files to fab/<name>/ and zips them as <name>_gerbers.zip.  Coordinates use the board's place/drill origin (bottom-left).
 
-Two assembly variants (0.16.0): every part, and every part but those with the field Fit = BT (the Bluetooth module and
-its parts, hardware/tools/gen_schematic.py block 16), written as jlcpcb_bom.csv / jlcpcb_cpl.csv and
-jlcpcb_bom_nobt.csv / jlcpcb_cpl_nobt.csv.  The board works either way: the firmware finds the module or its absence.
+Fit = BT variants (0.16.0): the parts with the field Fit = BT (the Bluetooth module and its parts, on the KVM) are
+written out as jlcpcb_bom_nobt.csv / jlcpcb_cpl_nobt.csv, alongside the full variant.  The board works either way: the
+firmware finds the module or its absence.  A board with no Fit fields gets only the full variant.
 
-JLC assembles exactly the parts with an LCSC number, on both sides (since 2026-10-27: the per-pin decoupling
-caps under the chips make it double-sided assembly anyway, so the MX key's hot-swap socket and the reverse-mount key
-LED go to JLC too; only the switch itself is plugged in afterwards).  A part with only an MPN would go to
-bom/hand_assembly.csv.  Parts with neither (mounting holes, Tag-Connect pads) are not parts.
+JLC assembles exactly the parts with an LCSC number, on both sides.  A part with only an MPN would go to
+bom/<name>/hand_assembly.csv.  Parts with neither (mounting holes, Tag-Connect pads) are not parts.
 
 JLC places parts with their EasyEDA footprints, whose origin and 0-degree orientation differ
 from KiCad's for many packages.  The per-part corrections in tools/jlc_corrections.json (made by
 tools/jlc_align.py from the actual EasyEDA footprints) are applied to the CPL:
     rotation = KiCad rotation + theta,   position = KiCad position + R(rotation) * t
 
-Run from hardware/:   uv run tools/make_fab.py
+Run from hardware/:   uv run tools/make_fab.py [--board NAME]   (default: kvm)
 """
+import argparse
 import csv
 import json
 import math
@@ -32,9 +31,6 @@ import subprocess
 import pcbnew
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PCB = os.path.join(HERE, 'kvm.kicad_pcb')
-BOMDIR = os.path.join(HERE, 'bom')
-FABDIR = os.path.join(HERE, 'fab')
 
 
 def natural(r):
@@ -81,6 +77,13 @@ def jlc_place(fp, lcsc, corr):
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0].strip())
+    ap.add_argument('--board', default='kvm', choices=['kvm', 'typeA', 'typeB'], help='board to export (default kvm)')
+    args = ap.parse_args()
+    name = args.board
+    PCB = os.path.join(HERE, f'{name}.kicad_pcb')
+    BOMDIR = os.path.join(HERE, 'bom', name)
+    FABDIR = os.path.join(HERE, 'fab', name)
     board = pcbnew.LoadBoard(PCB)
     corr = json.load(open(CORR))
     origin = board.GetDesignSettings().GetAuxOrigin()
@@ -107,7 +110,9 @@ def main():
         rows.append((ref, qx - pcbnew.ToMM(origin.x), pcbnew.ToMM(origin.y) - qy, side, rot, fit))
 
     os.makedirs(BOMDIR, exist_ok=True)
-    for suffix, keep in (('', lambda fit: True), ('_nobt', lambda fit: fit != 'BT')):
+    bt = sum(1 for r in rows if r[5] == 'BT')
+    variants = [('', lambda fit: True)] + ([('_nobt', lambda fit: fit != 'BT')] if bt else [])
+    for suffix, keep in variants:
         with open(os.path.join(BOMDIR, f'jlcpcb_bom{suffix}.csv'), 'w', newline='') as f:
             w = csv.writer(f)
             w.writerow(['Comment', 'Designator', 'Footprint', 'LCSC Part #'])
@@ -129,9 +134,12 @@ def main():
         w.writerow(['Designator', 'Value', 'MPN', 'Layer', 'X', 'Y'])
         for ref, val, mpn, side, x, y in sorted(hand, key=lambda r: natural(r[0])):
             w.writerow([ref, val, mpn, side, f'{x:.3f}mm', f'{y:.3f}mm'])
-    bt = sum(1 for r in rows if r[5] == 'BT')
-    print(f'BOM: {len(groups)} lines, CPL: {len(rows)} parts ({len(rows) - bt} without the Bluetooth module\'s {bt}), '
-          f'hand assembly: {len(hand)} parts -> {BOMDIR}')
+    if bt:
+        print(f'BOM: {len(groups)} lines, CPL: {len(rows)} parts ({len(rows) - bt} without the Bluetooth module\'s {bt}), '
+              f'hand assembly: {len(hand)} parts -> {BOMDIR}')
+    else:
+        print(f'BOM: {len(groups)} lines, CPL: {len(rows)} parts (no Fit fields), '
+              f'hand assembly: {len(hand)} parts -> {BOMDIR}')
 
     if not len(board.GetTracks()):
         print('board not routed yet: skipping gerbers/drill')
@@ -143,8 +151,8 @@ def main():
                     '-o', FABDIR + '/', PCB], check=True)
     subprocess.run(['kicad-cli', 'pcb', 'export', 'drill', '--drill-origin', 'plot', '--excellon-separate-th',
                     '-o', FABDIR + '/', PCB], check=True)
-    shutil.make_archive(os.path.join(HERE, 'kvm_gerbers'), 'zip', FABDIR)
-    print('gerbers + drill -> fab/, kvm_gerbers.zip')
+    shutil.make_archive(os.path.join(HERE, f'{name}_gerbers'), 'zip', FABDIR)
+    print(f'gerbers + drill -> fab/{name}/, {name}_gerbers.zip')
 
 
 if __name__ == '__main__':

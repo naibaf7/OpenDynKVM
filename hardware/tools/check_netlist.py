@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Compare the KiCad-exported netlist against the intended pin->net map in gen_schematic.py."""
+"""Compare the KiCad-exported netlist against the intended pin->net map in gen_schematic.py.
+
+Run from hardware/:   uv run tools/check_netlist.py NETLIST [--board NAME]   (default board: kvm)
+"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sexpr import parse, find, first
-import gen_schematic as g
+import hwlib
+_args = sys.argv[1:]
+BOARD = _args[_args.index('--board') + 1] if '--board' in _args else 'kvm'
+spec = hwlib.load_board(BOARD).build()
+g = type("g", (), {"PARTS": spec["PARTS"]})()
 
-net = parse(open(sys.argv[1]).read())
+net = parse(open(_args[0]).read())
 actual = {}
 for n in find(first(net, 'nets'), 'net'):
     name = first(n, 'name')[1].lstrip('/')
@@ -14,7 +21,9 @@ for n in find(first(net, 'nets'), 'net'):
 want = {}
 for p in g.PARTS:
     for pin, nn in p['pins'].items():
-        want[(p['ref'], pin)] = nn
+        # a stacked pin of a stock symbol ("[2,5,8,11,16]"): KiCad's netlist lists its pads one by one
+        for one in (pin[1:-1].split(',') if pin.startswith('[') else [pin]):
+            want[(p['ref'], one)] = nn
 errs = 0
 for k, nn in sorted(want.items()):
     a = actual.get(k)

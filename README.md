@@ -52,7 +52,8 @@ KVM programs it with the module's firmware when it is new or erased, and that po
 rather than a PC ([software.md §4.13](software.md)).
 
 A 3D-printable case (a tray, a lid with the logo, four spacers and four M3 screws) is in
-[`hardware/case/`](hardware/case/), with how to print and assemble it.
+[`hardware/case/`](hardware/case/), with how to print and assemble it, along with one case that fits both switch
+boxes.
 
 ## First start of a new board
 

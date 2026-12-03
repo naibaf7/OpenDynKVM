@@ -12,7 +12,7 @@ geometry; 2-pin polarized parts by the EasyEDA symbol's K/A pin names) and solve
 The result goes to tools/jlc_corrections.json, which tools/make_fab.py applies to the CPL:
         JLC rotation = KiCad rotation + theta,   JLC position = KiCad position + R(phi) * t
 
-Run from hardware/ (needs network):   uv run tools/jlc_align.py  (adapted from OpenRower)
+Run from hardware/ (needs network):   uv run tools/jlc_align.py [--board NAME]  (adapted from OpenRower)
 """
 import json
 import math
@@ -23,7 +23,12 @@ import subprocess
 import pcbnew
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PCB = os.path.join(HERE, 'kvm.kicad_pcb')
+_name = 'kvm'
+_argv = sys.argv[1:]
+for _i, _a in enumerate(_argv):
+    if _a == '--board' and _i + 1 < len(_argv):
+        _name = _argv[_i + 1]
+PCB = os.path.join(HERE, f'{_name}.kicad_pcb')
 OUT = os.path.join(HERE, 'tools', 'jlc_corrections.json')
 UNIT = 0.254     # EasyEDA unit = 10 mil
 HDRS = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36',
@@ -63,7 +68,10 @@ def easyeda(lcsc):
         url = f'https://easyeda.com/api/products/{lcsc}/components?version=6.4.19.5'
         cmd = ['curl', '-s', '-m', '30', '-o', path, url] + sum((['-H', f'{k}: {v}'] for k, v in HDRS.items()), [])
         subprocess.run(cmd, check=True)
-    d = json.load(open(path))['result']
+    d = json.load(open(path))
+    if 'result' not in d:
+        return None   # stale LCSC: caller skips (the footprint is unaffected)
+    d = d['result']
     pk = d['packageDetail']['dataStr']
     ox, oy = float(pk['head']['x']), float(pk['head']['y'])
     pads = []
@@ -145,7 +153,8 @@ def solve(kp, ep, by_number):
 
 def main():
     board = pcbnew.LoadBoard(PCB)
-    seen, out = {}, {}
+    out = json.load(open(OUT)) if os.path.exists(OUT) else {}   # keep the other boards' corrections
+    seen = {}
     for fp in board.GetFootprints():
         lcsc = fp.GetFieldText('LCSC') if fp.HasField('LCSC') else ''
         if not lcsc or lcsc in seen:
@@ -153,7 +162,11 @@ def main():
         seen[lcsc] = fp
     for lcsc, fp in sorted(seen.items()):
         name = fp.GetFPID().GetLibItemName().wx_str()
-        title, ep, pins = easyeda(lcsc)
+        res = easyeda(lcsc)
+        if res is None:
+            print(f'{lcsc:10} {name:42} SKIPPED: stale/invalid LCSC (no EasyEDA component)')
+            continue
+        title, ep, pins = res
         kp = kicad_pads(fp)
         alias = PAD_ALIAS.get(name, 1)
         if isinstance(alias, dict):

@@ -8,11 +8,13 @@ this board is 120x80 mm, so no rail rule applies (RAIL_EDGES is empty).  The rea
 the front connectors / side LEDs and the Bluetooth module's antenna end sit at the edge on purpose
 (EDGE_PARTS).  Bodies are read from F.Fab, so a part on the bottom side is not measured here.
 
-Run from hardware/:   uv run tools/check_spacing.py
+Run from hardware/:   uv run tools/check_spacing.py [--board NAME]
+(another board's own EDGE_PARTS / RAIL_EDGES come from its board.py when it defines them)
 """
 import itertools
 import math
 import os
+import sys
 
 import pcbnew
 
@@ -28,6 +30,15 @@ EDGE_PARTS = {'J101', 'J201', 'J301', 'J1201', 'J1301', 'J1401', 'J1701', 'J1801
               'D1502', 'D1503', 'D1504', 'D1505', 'D1506', 'D1507',
               'U1601'}     # the module's PCB antenna at the board edge (Espressif), 0.47 mm inside it: no overhang
 MM = pcbnew.ToMM
+
+if '--board' in sys.argv:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import hwlib
+    _name = sys.argv[sys.argv.index('--board') + 1]
+    _board = hwlib.load_board(_name)
+    PCB = os.path.join(HERE, f'{_name}.kicad_pcb')
+    EDGE_PARTS = set(getattr(_board, 'EDGE_PARTS', ()))
+    RAIL_EDGES = tuple(getattr(_board, 'RAIL_EDGES', ()))
 
 
 def bbox(rect):

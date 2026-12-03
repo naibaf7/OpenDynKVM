@@ -29,6 +29,9 @@ HDRS = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML
 # KiCad footprint name -> (LCSC part, description, fab body (w, h) centred on the pad pattern or None)
 FROM_EASYEDA = {
     'TI_RUX0012A_VQFN-HR-12_2x2.5mm_P0.5mm': ('C485916', 'TI RUX0012A VQFN-HR-12 2.0x2.5 mm (TPS2121), JLC land pattern', (2.0, 2.5)),
+    # 0.20.0: the LINK port's eFuse.  IN (5) and OUT (6) are 0.3 x 2.4 mm strips under the body, 0.2 mm apart, which
+    # reach the package edge at both ends; the signal pins sit in the four corners and between them on both sides.
+    'TI_RPW0010A_VQFN-HR-10_2x2mm_P0.45mm': ('C3662789', 'TI RPW0010A QFN-10 HotRod 2.0x2.0 mm (TPS25947xx), JLC land pattern', (2.0, 2.0)),
     # The pads are the package's back row, overhanging its body at -Y; the lens is the long face at +Y, away from the
     # pads (datasheet §4, §6).  Every board up to 0.16.0 read it the other way round (errata E3).
     'LED_SK6812SIDE-A_4.0x1.6mm': ('C5378721', 'SK6812SIDE-A side-emitting RGB LED 4.0x2.0x1.6 mm; light exits towards +Y (away from the pads)', None),
@@ -40,6 +43,41 @@ FROM_EASYEDA = {
     'ESP32-MINI-1': ('C2980305', 'Espressif ESP32-MINI-1 (-N4), 13.2 x 19.0 mm LGA-55, PCB antenna towards -Y; JLC land '
                      'pattern (datasheet v1.8 figure 14). The antenna keep-out on the board is placed with the footprint '
                      '(tools/gen_pcb.py)', None),
+    # The switch-box receptacle: Lian Xin XDPF-0205-20S, edge-mount.  20 single-row 0.28 x 2.4 mm SMD pads at 0.5 mm (0.5 mm pitch)
+    # on the connector edge, 4 mechanical shell mounting ovals (1.2 x 2.8 mm) to the left/right, and the body 17.8 x 14.6 mm
+    # extending inward from the edge.  The shell is the shield (SH pin, wired to GND).
+    'TI_TQFN-40_6.0x3.0mm_P0.4mm': ('C43693991', 'TI TMUXHS4612 TQFN-40 (L6.0-W3.0-P0.40-BL-EP), JLC land pattern; 40 pins + PowerPad', None),
+    'Video_Receptacle_XDPF-0205-20S': ('C7527520', 'Lian Xin XDPF-0205-20S edge-mount DisplayPort receptacle; 20 signal pads '
+                     'at the board edge, 4 mechanical SH mounting ovals; JLC land pattern (datasheet)', None),
+    # The Type A box's receptacle (2026-12-01): a 19-pin right-angle SMD receptacle, its 19 pads in one row at 0.5 mm
+    # (pin 1 at +x), the body from the pads towards +y (the mouth), the shell's 4 legs in plated slots (0.8 mm wide,
+    # 0.3 mm ring).  Pin 1 = D2+ ... 19 = HPD (KiCad's Connector:HDMI_A numbering).
+    'Video_Receptacle_A19F-S-D': ('C5151728', '19-pin Type A video receptacle, right angle, SMD (A-19F-S-D); 19 pads in one '
+                     'row at 0.5 mm, shell legs as SH; JLC land pattern', None),
+    # The boxes' redrivers (2026-12-01): flow-through QFNs, pins 1-11 the inputs down one long side, 17-27 the outputs
+    # up the other, 12-16 and 28-32 the straps on the short sides, 33 the thermal pad.
+    'Diodes_TQFN-32-1EP_3x6mm_P0.4mm': ('C2675180', 'Diodes ZL32 TQFN-32 3.0 x 6.0 mm, 0.4 mm pitch, thermal pad '
+                     '2.0 x 5.0 mm (PI3DPX1203BZLEX); JLC land pattern', None),
+    # The switch boxes' side button (2026-12-01; was drawn by hand here, with the bracket's hole size on the contacts
+    # and no holes for the bracket's legs): JLC's own pattern - contacts 1 / 2 (1.20 mm holes, 4.50 mm apart), the
+    # bracket's legs (1.50 mm holes, 7.00 mm apart) 2.50 mm behind them, the actuator towards +y.  The maker's drawing
+    # (X-TC-1102N-C-DL-B rev A1) and EasyEDA's 3D model put the legs 2.70 mm behind; both holes take 0.2 mm.
+    'TC-1102N_C-DL-B': ('C406162', 'TC-1102N-C-DL-B right-angle 6x6 mm tactile switch with bracket, through-hole; '
+                        'JLC land pattern', None),
+    'Diodes_X1-QFN-32-1EP_2.9x4.5mm_P0.4mm': ('C49454029', 'Diodes XEA32 X1-QFN2845-32 2.9 x 4.5 mm, 0.4 mm pitch, thermal '
+                     'pad 1.75 x 3.4 mm (PI3HDX12311XEAEX); JLC land pattern', None),
+}
+
+
+# Through-hole parts whose plated pads are pins, not shell legs: EasyEDA pad number -> KiCad pad number ('' = a
+# mechanical leg with no number and no net).  Every other plated EasyEDA pad becomes an 'SH' shell pad.
+THT_PADS = {
+    'TC-1102N_C-DL-B': {'1': '1', '2': '2', '3': '', '4': ''},
+}
+# Parts that overhang the board edge towards +y: their silkscreen ends this far out, the rest (the actuator's outline
+# off the board, the face's line at its edge) goes to F.Fab.
+SILK_MAX_Y = {
+    'TC-1102N_C-DL-B': 3.2,
 }
 
 
@@ -94,7 +132,7 @@ def from_easyeda(name, lcsc, desc, body_wh):
     pk = easyeda(lcsc)
     ox, oy = float(pk['head']['x']), float(pk['head']['y'])
     fp = pcbnew.FOOTPRINT(None)
-    fp.SetAttributes(pcbnew.FP_SMD)
+    fp.SetAttributes(pcbnew.FP_THROUGH_HOLE if name in THT_PADS else pcbnew.FP_SMD)
     xs, ys, body = [], [], None
     for s in pk['shape']:
         f = s.split('~')
@@ -103,7 +141,37 @@ def from_easyeda(name, lcsc, desc, body_wh):
             cx, cy = (float(f[2]) - ox) * UNIT, (float(f[3]) - oy) * UNIT
             w, h, rot = float(f[4]) * UNIT, float(f[5]) * UNIT, float(f[11] or 0)
             if f[6] != '1':
-                sys.exit(f'{name}: only top-layer SMD pads supported (pad {num} layer {f[6]})')
+                # mechanical shell mounting hole (e.g. the switch-box receptacle's 4 ovals): thru-hole, oval, wired as SH
+                # (the same trick as the USB-C HRO footprint).  The copper is w x h; the hole is EasyEDA's own: f[9] its
+                # radius, f[13] a slot's length along the pad's long side.  Until 2026-12-01 the drill was the copper
+                # outline itself - no annular ring (DRC annular_width) and a slot twice as wide as the shell's legs
+                # (receptacle C7527520: copper 2.8 x 1.2 mm, slot 2.2 x 0.6 mm, so a 0.3 mm ring).
+                hole_w = 2 * float(f[9]) * UNIT
+                # f[13] is '0' for a round hole (it used to make a zero-length drill)
+                hole_l = float(f[13]) * UNIT if len(f) > 13 and f[13] and float(f[13]) > 0 else hole_w
+                dw, dh = (hole_l, hole_w) if w >= h else (hole_w, hole_l)
+                if rot in (90, 270):
+                    w, h = h, w
+                    dw, dh = dh, dw
+                elif rot not in (0, 180):
+                    sys.exit(f'{name}: pad {num} rotation {rot} not supported')
+                pad = pcbnew.PAD(fp)
+                pad.SetAttribute(pcbnew.PAD_ATTRIB_PTH)
+                pad.SetShape(pcbnew.F_Cu, pcbnew.PAD_SHAPE_CIRCLE if abs(w - h) < 1e-6 and dw == dh
+                             else pcbnew.PAD_SHAPE_OVAL)
+                pad.SetSize(pcbnew.F_Cu, V(w, h))
+                pad.SetDrillSize(V(dw, dh))
+                pad.SetLayerSet(pad.PTHMask())
+                if name in THT_PADS:
+                    pad.SetNumber(THT_PADS[name][num])          # a pin keeps its number; a leg has none
+                else:
+                    pad.SetNumber('SH')
+                    pad.SetProperty(pcbnew.PAD_PROP_MECHANICAL)
+                pad.SetPosition(V(cx, cy))
+                xs += [cx - w / 2, cx + w / 2]
+                ys += [cy - h / 2, cy + h / 2]
+                fp.Add(pad)
+                continue
             pad = pcbnew.PAD(fp)
             pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
             pad.SetLayerSet(pad.SMDMask())
@@ -135,11 +203,34 @@ def from_easyeda(name, lcsc, desc, body_wh):
                 xs += [cx - w / 2, cx + w / 2]
                 ys += [cy - h / 2, cy + h / 2]
             fp.Add(pad)
+        elif f[0] == 'HOLE':
+            # a non-plated hole: `HOLE~x~y~radius~id`.  Until 2026-12-01 these were dropped, so the switch-box
+            # receptacle (C7527520) lost the 1.40 mm hole for its locating peg (its datasheet's recommended layout,
+            # 3.28 mm from the PCB edge; the peg reaches 2.0 mm below the board) and could not sit flat.
+            cx, cy = (float(f[1]) - ox) * UNIT, (float(f[2]) - oy) * UNIT
+            d = 2 * float(f[3]) * UNIT
+            pad = pcbnew.PAD(fp)
+            pad.SetAttribute(pcbnew.PAD_ATTRIB_NPTH)
+            pad.SetShape(pcbnew.F_Cu, pcbnew.PAD_SHAPE_CIRCLE)
+            pad.SetSize(pcbnew.F_Cu, V(d, d))
+            pad.SetDrillSize(V(d, d))
+            pad.SetLayerSet(pad.UnplatedHoleMask())
+            pad.SetNumber('')
+            pad.SetPosition(V(cx, cy))
+            fp.Add(pad)
         elif f[0] == 'TRACK' and f[2] == '3':          # top silkscreen polyline
             width = float(f[1]) * UNIT
             v = [float(t) for t in f[4].split()]
             pts = [((v[k] - ox) * UNIT, (v[k + 1] - oy) * UNIT) for k in range(0, len(v), 2)]
+            ymax = SILK_MAX_Y.get(name)
             for a, b in zip(pts, pts[1:]):
+                if ymax is not None and max(a[1], b[1]) > ymax:
+                    add_line(fp, pcbnew.F_Fab, a, b, 0.1)
+                    if min(a[1], b[1]) < ymax:          # the part of the line on the board stays silkscreen
+                        lo, hi = (a, b) if a[1] < b[1] else (b, a)
+                        t = (ymax - lo[1]) / (hi[1] - lo[1])
+                        add_line(fp, pcbnew.F_SilkS, lo, (lo[0] + t * (hi[0] - lo[0]), ymax), max(width, 0.12))
+                    continue
                 add_line(fp, pcbnew.F_SilkS, a, b, max(width, 0.12))
         elif f[0] == 'SOLIDREGION' and f[1] == '99':    # component body outline
             v = [t for t in f[3].replace('M', ' ').replace('L', ' ').replace('Z', ' ').replace(',', ' ').split()]
@@ -315,6 +406,57 @@ def logo():
     return name, fp, ink.bounds
 
 
+
+def tusb320lai():
+    """TUSB320LAI, 12-pin X2QFN-12 RWB (RWB0012A) -- 1.6 x 1.6 mm body, 0.4 mm pitch.
+    (tusb320lai.pdf section 5 / figure 5-1; package body 1.60 x 1.60 mm confirmed on the TI page.)
+    Arrangement follows the EasyEDA X2QFN-12_L1.6-W1.6-P0.40-TL footprint (what JLC assembles):
+      top: 12,11,10,9 (VDD, EN_N, GND, ID).  Left: 1,2 (CC1, CC2).
+      bottom: 3,4,5,6 (PORT, VBUS_DET, ADDR, INT_N/OUT3).  Right: 8,7 (SCL/OUT2, SDA/OUT1)."""
+    name = 'Texas_RWB0012A_X2QFN-12-1.6x1.6mm_P0.4mm'
+    fp = pcbnew.FOOTPRINT(None)
+    fp.SetAttributes(pcbnew.FP_SMD)
+
+    def pad(num, x, y, w, h):
+        p = pcbnew.PAD(fp)
+        p.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+        p.SetShape(pcbnew.F_Cu, pcbnew.PAD_SHAPE_RECT)
+        p.SetSize(pcbnew.F_Cu, V(w, h))
+        p.SetLayerSet(p.SMDMask())
+        p.SetNumber(str(num))
+        p.SetPosition(V(x, y))
+        fp.Add(p)
+
+    # Pad sizes as JLC's land pattern has them once its 270 deg pad rotation is applied (EasyEDA stores 0.505 x 0.2
+    # turned by 270): 0.2 mm across the 0.4 mm pitch, 0.505 mm along the pin.  Until 2026-12-01 the sizes were taken
+    # without the rotation, so every pad lay 0.505 mm along the pitch and overlapped its neighbours (DRC: 14 shorts
+    # per chip).  TI's own pattern (RWB0012A example board layout) agrees on the 0.2 mm width.
+    pad(1, -0.75, -0.2, 0.505, 0.20)      # CC1
+    pad(2, -0.75, 0.2, 0.505, 0.20)       # CC2
+    pad(3, -0.6, 0.75, 0.20, 0.505)       # PORT
+    pad(4, -0.2, 0.75, 0.20, 0.505)       # VBUS_DET
+    pad(5, 0.2, 0.75, 0.20, 0.505)        # ADDR
+    pad(6, 0.6, 0.75, 0.20, 0.505)        # INT_N/OUT3
+    pad(7, 0.75, 0.2, 0.505, 0.20)        # SDA/OUT1
+    pad(8, 0.75, -0.2, 0.505, 0.20)       # SCL/OUT2
+    pad(9, 0.6, -0.75, 0.20, 0.505)       # ID
+    pad(10, 0.2, -0.75, 0.20, 0.505)      # GND
+    pad(11, -0.2, -0.75, 0.20, 0.505)     # EN_N
+    pad(12, -0.6, -0.75, 0.20, 0.505)     # VDD
+    # silk clear of the pads (they reach 1.0 mm out), with a pin-1 tick beside CC1
+    add_rect(fp, pcbnew.F_SilkS, -1.15, -1.15, 1.15, 1.15, 0.12)
+    add_line(fp, pcbnew.F_SilkS, (-1.4, -0.2), (-1.15, -0.2), 0.12)
+    add_rect(fp, pcbnew.F_Fab, -0.8, -0.8, 0.8, 0.8, 0.1)
+    add_rect(fp, pcbnew.F_CrtYd, -1.3, -1.3, 1.3, 1.3, 0.05)
+    fp.SetFPID(pcbnew.LIB_ID('CustomFootprints', name))
+    fp.SetLibDescription('TUSB320LAI 12-pin X2QFN 1.6 x 1.6 mm, 0.4 mm pitch')
+    fp.Reference().SetPosition(V(0, -1.9))
+    fp.Reference().SetLayer(pcbnew.F_SilkS)
+    fp.Value().SetPosition(V(0, 1.9))
+    fp.Value().SetLayer(pcbnew.F_Fab)
+    return name, fp
+
+
 def main():
     os.makedirs(LIB, exist_ok=True)
     name, fp = mx_hotswap()
@@ -326,6 +468,9 @@ def main():
         print(f'{name}: {x1 - x0:.2f} x {y1 - y0:.2f} mm')
     except ImportError:
         print('logo: shapely is not installed, the logo footprint is left as it is')
+    name, fp = tusb320lai()
+    pcbnew.FootprintSave(LIB, fp)
+    print(f'{name}: 12 pins')
     for name, (lcsc, desc, body) in FROM_EASYEDA.items():
         fp = from_easyeda(name, lcsc, desc, body)
         pcbnew.FootprintSave(LIB, fp)

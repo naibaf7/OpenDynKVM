@@ -13,8 +13,8 @@ keeps out of the repository's environment (../../pyproject.toml), which follows 
 
 - **Tray:** floor and walls. Under each of the board's four M3 holes sits a corner post with a hole for an M3 heat-set
   insert (or a self-tapping screw, FASTENER). The front wall has a notch per USB-A port (open at the top, the lid
-  closes it) and a window per side LED; the rear wall has a window per USB-C port and one for the extension
-  connector. The windows take a cable's plug body, not just the receptacle. Since board 0.19.0 the side LEDs are on
+  closes it) and a window per side LED; the rear wall has a window per USB-C receptacle (since board 0.20.0 also the
+  LINK connector, J1801, which was a JST SH before). The windows take a cable's plug body, not just the receptacle. Since board 0.19.0 the side LEDs are on
   the board's underside: their windows are below the board (under a USB-A notch they run into it), and the two front
   posts keep only their outboard arm towards the front wall, so the PC1 / PC2 LEDs beside them shine past.
 - **Lid:** a flat plate on the walls: a countersunk M3 hole over each post, a cutout for the keycap, a pinhole over
@@ -89,8 +89,6 @@ LED_WIN = (5.0, 3.0, 0.6)       # front windows over the side LEDs (SK6812SIDE-A
 LED_Z = -0.3                    # window bottom relative to the board's top (an LED on the top side)
 LED_Z_UNDER = 0.5               # window top relative to the board's underside (an LED on the bottom side, 0.19.0): it
                                 # reaches the USB-A notch above it (notch bottom 0.4 mm above the underside)
-EXT_WIN = (7.5, 4.5, 0.8)       # rear window for the extension connector (JST SH: a Qwiic plug is about 6 x 3 mm)
-EXT_Z = 1.5                     # opening centre above the board (SM04B-SRSS-TB, 2.95 mm tall)
 KEY_CUT = 19.6                  # keycap 18.1 mm (footprint's outline) + 0.75 mm round it
 KEY_CUT_R = 1.5
 PINHOLE_D = 2.0                 # over SW501, the bootloader button: a paper clip reaches it
@@ -105,15 +103,20 @@ TOP_PARTS = {                   # footprint name prefix: height above the board 
     'CP_Elec_6.3x7.7': 8.0, 'USB_A_Molex_67643': 7.2, 'USB_C_Receptacle_HRO_TYPE-C-31-M-12': 3.3,
     'SW_Push_1P1T_XKB_TS-1187A': 2.0, 'LED_SK6812SIDE-A': 2.0, 'LQFP-48': 1.6, 'L_Sunlord_SWPA3015S': 1.6,
     'SOT-23': 1.45, 'SOT-583': 0.6, 'QFN-': 1.0, 'TI_RUX0012A': 1.0, 'Texas_RMG0012A': 0.8,
-    'Crystal_SMD_3225': 1.0, 'D_SOD-123F': 1.1, 'C_0402': 0.6, 'C_0603': 0.9, 'C_0805': 1.3, 'R_0402': 0.4,
-    'Tag-Connect': 0.0, 'TestPoint': 0.0, 'MountingHole': 0.0, 'OSHW-Logo': 0.0, 'OpenDynKVM_Logo': 0.0,
-    'ESP32-MINI-1': 2.55, 'JST_SH_SM04B-SRSS-TB': 3.0,
+    'Crystal_SMD_3225': 1.0, 'D_SOD-123F': 1.1, 'D_SOD-323': 1.2, 'Texas_RWB0012A': 0.45, 'C_0402': 0.6, 'C_0603': 0.9, 'C_0805': 1.3, 'R_0402': 0.4,
+    'SOIC-8_3.9x4.9mm': 1.75, 'TI_RPW0010A': 1.0, 'Tag-Connect': 0.0, 'TestPoint': 0.0, 'MountingHole': 0.0, 'OSHW-Logo': 0.0, 'OpenDynKVM_Logo': 0.0,
+    'ESP32-MINI-1': 2.55,
+    # the extension boxes (gen_box_case.py): their 3D models' heights
+    'Video_Receptacle_XDPF-0205-20S': 6.75, 'Video_Receptacle_A19F-S-D': 6.15, 'TC-1102N_C-DL-B': 7.0,
+    'Diodes_TQFN-32-1EP_3x6mm': 0.8, 'Diodes_X1-QFN-32-1EP': 0.4, 'TI_TQFN-40_6.0x3.0mm': 0.8,
+    'Texas_DRC0010J': 0.65, 'Texas_DPY0002A': 0.4, 'Fuse_0805': 1.0,
 }
 UNDER_PARTS = {                 # on the bottom side
     'LED_SK6812MINI-E': 2.0, 'LED_SK6812SIDE-A': 2.0, 'C_0402': 0.6, 'C_0603': 0.9, 'R_0402': 0.4,
-    'TestPoint': 0.0,
+    'D_SOD-323': 1.2, 'TestPoint': 0.0, 'Texas_DPY0002A': 0.4,
 }
-LEADS = {'USB_A_Molex_67643': 2.5}            # through-hole leads under the board
+LEADS = {'USB_A_Molex_67643': 2.5,            # through-hole leads under the board
+         'TC-1102N_C-DL-B': 2.4, 'Video_Receptacle_XDPF-0205-20S': 0.45, 'Video_Receptacle_A19F-S-D': 0.15}
 KEY = {'switch': 11.6, 'socket': 3.5, 'cap': 18.1, 'cap_low': 8.5, 'cap_top': 21.0}  # MX switch, hot-swap socket
 
 
@@ -154,9 +157,15 @@ class Case:
         return [self.xy(h['x'], h['y']) for h in self.f['holes']]
 
     def logo_box(self):
+        """Centred over the key, between the key cutout and the rear edge - or, when the pinhole lies over the logo's
+        width (board 0.20.0: SW501 at x 148.75), between the key cutout and the pinhole."""
         kx, ky = self.xy(self.f['key']['x'], self.f['key']['y'])
+        bx, by = self.xy(self.f['button']['x'], self.f['button']['y'])
         h = LOGO_W * self.logo_aspect
-        y = (ky + KEY_CUT / 2 + self.out_y) / 2
+        top = self.out_y - 2
+        if abs(bx - kx) < LOGO_W / 2 + PINHOLE_D / 2 + 2 and by > ky:
+            top = min(top, by - PINHOLE_D / 2 - 2)
+        y = (ky + KEY_CUT / 2 + 2 + top) / 2
         return kx - LOGO_W / 2, y - h / 2, kx + LOGO_W / 2, y + h / 2
 
 
@@ -262,8 +271,7 @@ def check(c):
                             f'want {MIN_RIB}')
     notes.append(f'front wall: narrowest rib {min(b0 - a1 for (a0, a1, _), (b0, b1, _) in zip(spans, spans[1:])):.2f}'
                  f' mm')
-    spans = sorted([(c.centre(p)[0] - USB_C_WIN[0] / 2, c.centre(p)[0] + USB_C_WIN[0] / 2) for p in f['usb_c']] +
-                   [(c.centre(p)[0] - EXT_WIN[0] / 2, c.centre(p)[0] + EXT_WIN[0] / 2) for p in f.get('ext', ())])
+    spans = sorted((c.centre(p)[0] - USB_C_WIN[0] / 2, c.centre(p)[0] + USB_C_WIN[0] / 2) for p in f['usb_c'])
     for (a0, a1), (b0, b1) in zip(spans, spans[1:]):
         if b0 - a1 < MIN_RIB:
             problems.append(f'rear wall: {b0 - a1:.2f} mm between two windows, want {MIN_RIB}')
@@ -363,10 +371,6 @@ def tray(c):
         x, _ = c.xy(p['x'], p['y'])
         z0, z1 = led_window_z(c, p)
         body -= wall_cut(RectangleRounded(w, h, r), x, -c.in_y - WALL_PORTS / 2, (z0 + z1) / 2, depth)
-    w, h, r = EXT_WIN
-    for p in f.get('ext', ()):
-        x, _ = c.centre(p)
-        body -= wall_cut(RectangleRounded(w, h, r), x, c.in_y + WALL_PORTS / 2, c.z_top + EXT_Z, depth)
     return body
 
 
@@ -408,24 +412,29 @@ def lid(c, logo):
     plate -= Pos(bx, by, c.z_lid + LID / 2) * Cylinder(PINHOLE_D / 2, LID + 0.2)
     plate -= Pos(bx, by, c.z_lid_top - 0.25) * Cone(PINHOLE_D / 2, PINHOLE_D / 2 + 0.55, 0.6)
 
+    return plate, logo_relief(logo, c.logo_box(), c.z_lid_top)
+
+
+def logo_relief(logo, box, z):
+    """The logo (logo_faces()) as a relief LOGO_RELIEF high standing on z, filling box (x0, y0, x1, y1)."""
     faces, bb = logo
-    x0, y0, x1, y1 = c.logo_box()
+    x0, y0, x1, y1 = box
     # Scale first, then centre by the scaled box: how scale() treats a face's placement (import_svg puts the SVG's
     # y-flip there) differs between build123d versions.
-    scaled = [fc.scale(LOGO_W / bb.size.X) for fc in faces]
+    scaled = [fc.scale((x1 - x0) / bb.size.X) for fc in faces]
     centre = Compound(scaled).bounding_box().center()
-    placed = [Pos((x0 + x1) / 2 - centre.X, (y0 + y1) / 2 - centre.Y, c.z_lid_top - centre.Z) * fc for fc in scaled]
+    placed = [Pos((x0 + x1) / 2 - centre.X, (y0 + y1) / 2 - centre.Y, z - centre.Z) * fc for fc in scaled]
     if LOGO_GROW:
         placed = [grow(fc, LOGO_GROW) for fc in placed]
     ink = placed[0].fuse(*placed[1:])   # one outline: grown shapes that touch must not overlap as solids
     ink = list(ink) if isinstance(ink, list) else ink.faces()
     relief = extrude(Compound(ink), LOGO_RELIEF)
     got = relief.bounding_box()
-    want = (x0 - LOGO_GROW, y0 - LOGO_GROW, c.z_lid_top, x1 + LOGO_GROW, y1 + LOGO_GROW, c.z_lid_top + LOGO_RELIEF)
+    want = (x0 - LOGO_GROW, y0 - LOGO_GROW, z, x1 + LOGO_GROW, y1 + LOGO_GROW, z + LOGO_RELIEF)
     have = (got.min.X, got.min.Y, got.min.Z, got.max.X, got.max.Y, got.max.Z)
     if max(abs(a - b) for a, b in zip(have, want)) > 0.05:
         sys.exit(f'the logo landed at {[round(v, 2) for v in have]}, not {[round(v, 2) for v in want]}')
-    return plate, relief
+    return relief
 
 
 def named(shape, label, colour=None):
@@ -442,15 +451,15 @@ def spacer():
     return Pos(0, 0, OVER / 2) * (Cylinder(SPACER_OD / 2, OVER) - Cylinder(SCREW_D / 2, OVER + 0.2))
 
 
-def board_reference(c):
+def board_reference(c, f=None, label='board (reference, not printed)'):
     """The board and the envelopes of its parts taller than 1.5 mm (and the key), for looking at the fit."""
-    f = c.f
+    f = f or c.f
     shapes = [Pos(0, 0, c.z_board + c.t / 2) * Box(f['w'], f['h'], c.t)]
     for p in f['parts']:
         x0, y0, x1, y1 = p['courtyard']
         (ax, ay), (bx, by) = c.xy(x0, y0), c.xy(x1, y1)
         cx, cy, w, d = (ax + bx) / 2, (ay + by) / 2, abs(bx - ax), abs(by - ay)
-        if p['ref'] == f['key']['ref']:
+        if p['ref'] == f.get('key', {}).get('ref'):
             shapes.append(Pos(cx, cy, c.z_top + KEY['switch'] / 2) * Box(w, d, KEY['switch']))
             shapes.append(Pos(cx, cy, c.z_top + (KEY['cap_low'] + KEY['cap_top']) / 2 + 4)
                           * Box(KEY['cap'], KEY['cap'], KEY['cap_top'] - KEY['cap_low'] - 4))
@@ -465,7 +474,7 @@ def board_reference(c):
             body = Box(w, d, h)
         shapes.append(Pos(cx, cy, c.z_top + h / 2 if top else c.z_board - h / 2) * body)
     green = Color(0.1, 0.45, 0.2)
-    ref = Compound(label='board (reference, not printed)',
+    ref = Compound(label=label,
                    children=[named(s, 'board' if i == 0 else 'part envelope', green) for i, s in enumerate(shapes)])
     return ref
 

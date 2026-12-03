@@ -5,7 +5,7 @@
 # ///
 """3D models for the parts KiCad's 3D library has none for, and the MX key's switch and keycap.
 
-    uv run tools/fetch_3d.py            (from hardware/; network only for models not in 3dmodels/ yet)
+    uv run tools/fetch_3d.py [--board NAME]            (from hardware/; network only for models not in 3dmodels/ yet)
 
 KiCad's 3D library (Fedora: kicad-packages3d; part of KiCad's installer on Windows and macOS) covers most of the
 board.  It has no file for the RP2354B's QFN-80, the TS3USB3031's WQFN-12, the HRO USB-C receptacle or the TS-1187A
@@ -28,8 +28,10 @@ The MX switch and the keycap are drawn here: a plain Cherry MX outline, and a ke
 at rest after the switch's 4 mm travel).
 
 Writes the STEP files to 3dmodels/ (a local cache, not in git: EasyEDA's terms for redistributing them are unclear)
-and their placement to tools/models_3d.json, which tools/gen_pcb.py puts on the footprints
-(`uv run tools/gen_pcb.py --models` on a routed board).  tools/render_3d.py then renders the board.
+and their placement to tools/models_3d.json.  Downloaded models have their embedded texture/image entities
+(watermarks, logos) stripped in place, so geometry, colours, metals and styles survive untouched.
+tools/gen_pcb.py puts them on the footprints (`uv run tools/gen_pcb.py --models` on a routed board).
+tools/render_3d.py then renders the board.
 """
 import json
 import math
@@ -47,7 +49,12 @@ HW = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 from sexpr import find, first, parse, prop  # noqa: E402
 
-PCB = HW / 'kvm.kicad_pcb'
+_name = 'kvm'
+_argv = sys.argv[1:]
+for _i, _a in enumerate(_argv):
+    if _a == '--board' and _i + 1 < len(_argv):
+        _name = _argv[_i + 1]
+PCB = HW / f'{_name}.kicad_pcb'
 CORR = TOOLS / 'jlc_corrections.json'
 CACHE = TOOLS / 'easyeda_cache'
 MODELS = HW / '3dmodels'
@@ -147,10 +154,407 @@ def easyeda(lcsc):
     if not path.exists():
         CACHE.mkdir(exist_ok=True)
         curl(f'https://easyeda.com/api/products/{lcsc}/components?version=6.4.19.5', path)
-    pk = json.loads(path.read_text())['result']['packageDetail']
+    d0 = json.loads(path.read_text())
+    if 'result' not in d0:
+        return None, None, None   # stale LCSC: skip, like the no-3D-model case
+    pk = d0['result']['packageDetail']
     ds = pk['dataStr']
     node = next((json.loads(s.split('~', 1)[1])['attrs'] for s in ds['shape'] if s.startswith('SVGNODE')), None)
     return pk['title'], (float(ds['head']['x']), float(ds['head']['y'])), node
+
+
+
+def strip_textures(path):
+    """Remove embedded texture/image/marking entities from a downloaded STEP file so watermarks and logos never
+    reach the board, leaving geometry, colours, metals and all styles untouched.  Images are deleted in place and
+    their references removed from the lines that used them; the file is re-imported to prove it still parses, and
+    kept as-is if anything goes wrong.  A no-op when the file carries none."""
+    text = path.read_text(errors='replace')
+    if not re.search(r'IMAGE|TEXTURE|WATERMARK|LOGO', text, re.I):
+        return
+    header, sep, body = text.partition('DATA;')
+    if not sep:
+        return
+    head_end = body.rindex('ENDSEC;')
+    head, tail = body[:head_end], body[head_end:]
+    deleted, kept = {}, []
+    for line in head.splitlines():
+        m = re.match(r'\s*#(\d+) = (.*)$', line)
+        if m and re.search(r'IMAGE|TEXTURE|WATERMARK|LOGO', m.group(2), re.I):
+            deleted[m.group(1)] = m.group(2)
+        else:
+            kept.append(line)
+    if not deleted:
+        return
+    refpat = re.compile(r'#(?:' + '|'.join(map(re.escape, sorted(deleted, key=len, reverse=True))) + r')(?!\d)')
+    clean = []
+    for line in kept:
+        if not refpat.search(line):
+            clean.append(line)
+            continue
+        new = refpat.sub('', line)
+        new = re.sub(r'\(\s*(,\s*)?\)', '()', new)
+        new = re.sub(r',\s*,', ',', new)
+        new = re.sub(r'\(\s*,', '(', new)
+        new = re.sub(r',\s*\)', ')', new)
+        clean.append(new)
+    candidate = header + 'DATA;\n' + '\n'.join(clean) + '\n' + tail
+    tmp = path.with_suffix('.clean.step')
+    try:
+        tmp.write_text(candidate, errors='replace')
+        import_step(str(tmp))
+        tmp.replace(path)
+        print(f'  stripped {len(deleted)} texture/image entities from {path.name}')
+    except Exception as e:
+        print(f'  WARNING: {path.name} could not be stripped cleanly ({e}); keeping it as downloaded')
+        tmp.unlink(missing_ok=True)
+
+
+# EasyEDA models whose z puts them at the wrong height: lift in mm.  C406162 (the boxes' side button): EasyEDA puts its
+# lowest point 4.30 mm under the board, but its bracket's legs reach only 3.90 mm under the bracket's lower edge, which
+# rests on the board (the maker's drawing: L 3.90) - so the switch sat 0.4 mm deep in the board.
+Z_LIFT = {'C406162': 0.4}
+
+MARKING_FLAT_MM = 0.03    # a solid flatter than this is a marking glyph (real leads and sheet metal are >= 0.1 mm)
+
+
+def strip_markings(path):
+    """Remove the tiny flat text and logo glyphs a downloaded model embeds over the part's surface, drawn as
+    geometry - they are not IMAGE/TEXTURE entities, so the texture strip above cannot see them.  A glyph is a solid
+    that is flat: its geometry's points lie within MARKING_FLAT_MM of one plane.  Every other solid is the part's
+    own - body, leads, shell, bracket, actuator - and keeps everything reachable from its shell tree (in both
+    directions); the glyphs and their own presentation chain are deleted, the ids are removed from the solid list
+    of the representation that referenced them, and the file is re-imported to prove it still parses.  Kept as
+    downloaded if anything goes wrong - no marking survives silently, but a broken model must not.
+    Until 2026-12-01 every solid but the largest counted as a glyph, which cut a QFN's leads, a receptacle's
+    contacts and the tactile switch's bracket, actuator and pins (C406162: 2 of its 26 solids left)."""
+    text = path.read_text(errors='replace')
+    if 'DATA;' not in text:
+        return
+    header, sep, body = text.partition('DATA;')
+    head_end = body.rindex('ENDSEC;')
+    head, tail = body[:head_end], body[head_end:]
+    lines = head.splitlines()
+    # parse the entities, allowing multi-line ones
+    entities, cur = {}, None
+    for idx, line in enumerate(lines):
+        m = re.match(r'^\s*#(\d+)\s*=\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)', line)
+        if m:
+            if cur is not None:
+                entities[cur['id']] = cur
+            cur = {'id': int(m.group(1)), 'type': m.group(2), 'text': line, 'line0': idx, 'line1': idx}
+            if ';' in line:
+                entities[cur['id']] = cur
+                cur = None
+            continue
+        if cur is not None:
+            cur['text'] += '\n' + line
+            cur['line1'] = idx
+            if ';' in line:
+                entities[cur['id']] = cur
+                cur = None
+    if cur is not None:
+        entities[cur['id']] = cur
+    solid_shells = {}
+    for eid, ent in entities.items():
+        if ent['type'] != 'MANIFOLD_SOLID_BREP':
+            continue
+        m = re.search(r"MANIFOLD_SOLID_BREP\s*\(\s*'(?:[^']*)'\s*,\s*#(\d+)", ent['text'])
+        if m:
+            solid_shells[eid] = int(m.group(1))
+    if len(solid_shells) < 2:
+        return
+
+    def subtree(shell_id):
+        seen, stack = set(), [shell_id]
+        while stack:
+            eid = stack.pop()
+            if eid in seen:
+                continue
+            seen.add(eid)
+            ent = entities.get(eid)
+            if ent is None:
+                continue
+            for ref in set(map(int, re.findall(r'#(\d+)', ent['text']))):
+                if ref != eid and ref not in seen:
+                    stack.append(ref)
+        return seen
+
+    # the file's length unit, for the flatness test in mm
+    scale = 25.4 if re.search(r"'INCH'", head, re.I) else 1.0 if re.search(r'\.MILLI\.\s*,\s*\.METRE\.', head) \
+        else 1000.0
+
+    def numbers(eid):
+        """The coordinate list of a CARTESIAN_POINT or DIRECTION."""
+        m = re.search(r"\(\s*'[^']*'\s*,\s*\(([^)]*)\)", entities[eid]['text'])
+        v = [float(t) for t in m.group(1).split(',')] if m else []
+        return v if len(v) == 3 else None
+
+    def thickness(sid):
+        """The solid's extent across its flattest direction (mm), from its geometry's points and every circle's
+        full extent - a cylinder's vertices and centres alone can all lie in one plane (its seam's)."""
+        import numpy as np
+        pts = []
+        for e in subtree(solid_shells[sid]):
+            ent = entities.get(e)
+            if ent is None:
+                continue
+            if ent['type'] == 'CARTESIAN_POINT':
+                v = numbers(e)
+                if v:
+                    pts.append(v)
+            elif ent['type'] in ('CIRCLE', 'SPHERICAL_SURFACE', 'TOROIDAL_SURFACE'):
+                # a circle spans its radius in its plane; a sphere (a dome's apex has no vertex) and a torus also
+                # across it
+                m = re.search(r"\(\s*'[^']*'\s*,\s*#(\d+)\s*,\s*([-+0-9.Ee]+)(?:\s*,\s*([-+0-9.Ee]+))?",
+                              ent['text'])
+                place = entities.get(int(m.group(1))) if m else None
+                refs = re.findall(r'#(\d+)', place['text'].split('=', 1)[1]) if place else []   # not its own id
+                if len(refs) < 3:
+                    continue
+                c, axis, ref = (numbers(int(r)) for r in refs[:3])
+                if not (c and axis and ref):
+                    continue
+                c, axis, ref = np.array(c), np.array(axis), np.array(ref)
+                n = axis / np.linalg.norm(axis)
+                u = ref / np.linalg.norm(ref)
+                w = np.cross(n, u)
+                r = float(m.group(2))
+                minor = float(m.group(3)) if m.group(3) else 0.0
+                if ent['type'] == 'CIRCLE':
+                    dirs = [(u, r), (w, r)]
+                elif ent['type'] == 'SPHERICAL_SURFACE':
+                    dirs = [(u, r), (w, r), (n, r)]
+                else:
+                    dirs = [(u, r + minor), (w, r + minor), (n, minor)]
+                for d, k in dirs:
+                    pts += [list(c + k * d), list(c - k * d)]
+        if len(pts) < 4:
+            return 0.0
+        a = np.array(pts) * scale
+        a -= a.mean(axis=0)
+        normal = np.linalg.eigh(a.T @ a)[1][:, 0]               # the direction of least spread
+        return float(np.ptp(a @ normal))
+
+    glyph_ids = [sid for sid in solid_shells if thickness(sid) < MARKING_FLAT_MM]
+    if not glyph_ids:
+        return
+    keep_ids = [sid for sid in solid_shells if sid not in glyph_ids]
+    if not keep_ids:                                            # nothing but flat solids: keep the largest
+        sizes = {sid: len(subtree(solid_shells[sid])) for sid in glyph_ids}
+        keep_ids = [max(sizes, key=sizes.get)]
+        glyph_ids = [sid for sid in glyph_ids if sid != keep_ids[0]]
+        if not glyph_ids:
+            return
+    main_tree = set().union(*(subtree(solid_shells[sid]) | {sid} for sid in keep_ids))
+    # referrers of every entity, for the safety check
+    refcount = {}
+    for eid, ent in entities.items():
+        for ref in set(map(int, re.findall(r'#(\d+)', ent['text']))):
+            if ref != eid:
+                refcount.setdefault(ref, set()).add(eid)
+    # The main body keeps everything reachable from its shell tree, in both directions, including its own
+    # presentation chain; anything the main body uses is never deleted for a marking glyph.
+    main_used = set(main_tree)
+    stack = list(main_tree)
+    while stack:
+        eid = stack.pop()
+        for r in set(map(int, re.findall(r'#(\d+)', entities[eid]['text']))):
+            if r not in main_used:
+                main_used.add(r)
+                stack.append(r)
+        # presentation chain of the main body: referrers of the main solid / list representation, but stop at
+        # the solid-list representation so the product-definition side stays intact
+        for r in refcount.get(eid, set()):
+            if r in main_used:
+                continue
+            if entities[r]['type'] == 'ADVANCED_BREP_SHAPE_REPRESENTATION':
+                continue  # the solid-list representation is walked separately below
+            main_used.add(r)
+            stack.append(r)
+    # also the main body's presentation chain, kept above, includes the solid-list representation entities
+    solid_list_rep_ids = {eid for eid, ent in entities.items()
+                          if ent['type'] == 'ADVANCED_BREP_SHAPE_REPRESENTATION'
+                          and set(map(int, re.findall(r'#(\d+)', ent['text']))) & set(glyph_ids)}
+    deleted_ids, new_texts = set(), {}
+    for g in glyph_ids:
+        D = subtree(solid_shells[g]) | {g}
+        if D & main_tree:
+            print(f'  WARNING: {path.name}: marking solid {g} shares geometry with the main body; left untouched')
+            continue
+        # grow outward from the glyph's solid: its presentation chain (referrers) and its style tree (forward),
+        # never past anything the main body uses
+        frontier = [eid for eid in D]
+        seen = set(D)
+        while frontier:
+            eid = frontier.pop()
+            targets = refcount.get(eid, set()) | set(map(int, re.findall(r'#(\d+)', entities[eid]['text'])))
+            for r in targets:
+                if r in seen or r in main_used or r in D or r in solid_list_rep_ids:
+                    continue
+                seen.add(r)
+                D.add(r)
+                frontier.append(r)
+        deleted_ids.update(D)
+    if not deleted_ids:
+        return
+    # repair the solid-list representation: drop the deleted solids from its list, keeping its placements
+    for eid in solid_list_rep_ids:
+        ent = entities[eid]
+        text = ent['text']
+        m = re.search(r'\(\s*#\d+(?:\s*,\s*#\d+)*\s*\)', text)
+        head, list_open = text[:m.start()], text.find('(', m.start())
+        inner = text[list_open + 1:text.index(')', list_open)]
+        parts = [p.strip() for p in inner.split(',')]
+        parts = [p for p in parts if p and not re.search(r'#(?:%s)(?!\d)' % '|'.join(map(str, glyph_ids)), p)]
+        new_text = head + '( ' + ', '.join(parts) + ' )' + text[text.index(')', list_open) + 1:]
+        new_texts[eid] = new_text
+    kept = [(eid, new_texts.get(eid, ent['text'])) for eid, ent in entities.items()
+            if eid not in deleted_ids]
+    candidate = header + 'DATA;\n' + '\n'.join(text for _, text in kept) + '\n' + tail
+    tmp = path.with_suffix('.clean.step')
+    try:
+        tmp.write_text(candidate, errors='replace')
+        import_step(str(tmp))
+        tmp.replace(path)
+        print(f'  stripped {len(deleted_ids)} marking entities from {path.name}')
+    except Exception as e:
+        print(f'  WARNING: {path.name} could not be stripped cleanly ({e}); keeping it as downloaded')
+        tmp.unlink(missing_ok=True)
+
+
+
+def _style_chain(bid, rgb):
+    """A fresh surface style in one colour (ids bid .. bid + 8); bid is its PRESENTATION_STYLE_ASSIGNMENT."""
+    r, g, b = rgb
+    return "\n".join([
+        f"#{bid} = PRESENTATION_STYLE_ASSIGNMENT((#{bid + 1},#{bid + 7}));",
+        f"#{bid + 1} = SURFACE_STYLE_USAGE(.BOTH.,#{bid + 2});",
+        f"#{bid + 2} = SURFACE_SIDE_STYLE('',(#{bid + 3}));",
+        f"#{bid + 3} = SURFACE_STYLE_FILL_AREA(#{bid + 4});",
+        f"#{bid + 4} = FILL_AREA_STYLE('',(#{bid + 5}));",
+        f"#{bid + 5} = FILL_AREA_STYLE_COLOUR('',#{bid + 6});",
+        f"#{bid + 6} = COLOUR_RGB('',{r},{g},{b});",
+        f"#{bid + 7} = CURVE_STYLE('',#{bid + 8},POSITIVE_LENGTH_MEASURE(0.1),#{bid + 6});",
+        f"#{bid + 8} = DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous');",
+    ])
+
+
+MARK_FACE_MM = 2.0        # a marking glyph's face is smaller than this across (the package's top is far larger)
+
+
+def strip_marking_faces(path):
+    """Hide the logo/text a model draws on its own top as faces of its body (EasyEDA's "LCEDA EasyEDA" logo on the
+    RP2354B's QFN-80: raised 0.01 mm slabs in white on a dark top).  The body colour is the colour of the largest face
+    on the top; a marking face is a face on the top (within 0.03 mm of it) smaller than MARK_FACE_MM across, in
+    another colour that is not black, and not bounded by a circle: the pin-1 dot is a round recess (a plane and two
+    cylinders, grey or black), EasyEDA's logo ~220 faces of lines and B-splines.  At least three, or it is a feature.  Each
+    marking face's STYLED_ITEM gets a fresh style in the body colour; every other face, colour and all geometry stay as
+    downloaded.  The file is re-imported before it is written, and kept as-is if anything goes wrong.
+    Until 2026-12-01 two other paths did this: one cut the slabs off with a boolean and re-exported the whole solid in
+    the file's most frequent colour (the QFN-80's 573 lead faces: a light grey chip), the other took the most
+    frequent colour under the top as the body's and painted the top faces in it (the ESP32-MINI-1's silver shield
+    came out in its pads' gold)."""
+    text = path.read_text(errors='replace')
+    if 'DATA;' not in text:
+        return
+    header, _, body = text.partition('DATA;')
+    head_end = body.rindex('ENDSEC;')
+    head, tail = body[:head_end], body[head_end:]
+    entities, cur = {}, None
+    for line in head.splitlines():
+        m = re.match(r'^\s*#(\d+)\s*=\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)', line)
+        if m:
+            if cur is not None:
+                entities[cur['id']] = cur
+            cur = {'id': int(m.group(1)), 'type': m.group(2), 'text': line}
+            if ';' in line:
+                entities[cur['id']] = cur
+                cur = None
+            continue
+        if cur is not None:
+            cur['text'] += '\n' + line
+            if ';' in line:
+                entities[cur['id']] = cur
+                cur = None
+    if cur is not None:
+        entities[cur['id']] = cur
+    refs = {eid: [int(r) for r in re.findall(r'#(\d+)', e['text'].split('=', 1)[1])] for eid, e in entities.items()}
+
+    def forward(eid):
+        seen, stack = set(), [eid]
+        while stack:
+            x = stack.pop()
+            if x in seen or x not in entities:
+                continue
+            seen.add(x)
+            stack += refs[x]
+        return seen
+
+    def rgb_of(cid):
+        m = re.search(r'COLOUR_RGB\s*\(\s*\'[^\']*\'\s*,\s*([0-9.eE+-]+)\s*,\s*([0-9.eE+-]+)\s*,\s*([0-9.eE+-]+)',
+                      entities[cid]['text'])
+        return tuple(round(float(v), 4) for v in m.groups()) if m else None
+
+    # every face's styled items and colour, and its box from the points of its geometry
+    styled = {}                                         # face -> [STYLED_ITEM ids]
+    for eid, e in entities.items():
+        if e['type'] == 'STYLED_ITEM' and refs[eid]:
+            styled.setdefault(refs[eid][-1], []).append(eid)
+    faces = []
+    for fid, items in styled.items():
+        if entities.get(fid, {}).get('type') != 'ADVANCED_FACE':
+            continue
+        cols = {rgb_of(x) for i in items for x in forward(i) if entities[x]['type'] == 'COLOUR_RGB'} - {None}
+        if len(cols) != 1:
+            continue
+        pts = []
+        # the face's extent from its boundary (edges, vertices, curves), not its surface: a plane's placement point
+        # can lie anywhere on it (the QFN-80's glyph planes are placed at the package's centre)
+        boundary = set().union(*(forward(b) for b in refs[fid][:-1]))
+        round_ = any(entities[x]['type'] == 'CIRCLE' for x in boundary)
+        for x in boundary:
+            if entities[x]['type'] == 'CARTESIAN_POINT':
+                m = re.search(r"\(\s*'[^']*'\s*,\s*\(([^)]*)\)", entities[x]['text'])
+                v = [float(t) for t in m.group(1).split(',')] if m else []
+                if len(v) == 3:
+                    pts.append(v)
+        if not pts:
+            continue
+        box = [min(p[i] for p in pts) for i in range(3)] + [max(p[i] for p in pts) for i in range(3)]
+        faces.append((fid, cols.pop(), box, round_))
+    if not faces:
+        return
+    top_z = max(f[2][5] for f in faces)
+    top = [f for f in faces if f[2][2] >= top_z - 0.03]
+    if not top:
+        return
+    area = lambda bx: (bx[3] - bx[0]) * (bx[4] - bx[1])
+    across = lambda bx: ((bx[3] - bx[0]) ** 2 + (bx[4] - bx[1]) ** 2) ** 0.5
+    body_rgb = max(top, key=lambda f: area(f[2]))[1]
+    marks = [f for f in top if f[1] != body_rgb and f[1] != (0.0, 0.0, 0.0) and across(f[2]) < MARK_FACE_MM
+             and not f[3]]
+    if len(marks) < 3:
+        return
+    next_id = max(entities) + 1
+    chains, new_texts = [], {}
+    for fid, *_ in marks:
+        bid, next_id = next_id, next_id + 9
+        chains.append(_style_chain(bid, body_rgb))
+        for item in styled[fid]:                        # STYLED_ITEM('name', (styles), #face) -> the new style
+            t = entities[item]['text']
+            new_texts[item] = re.sub(r"(STYLED_ITEM\s*\(\s*'[^']*'\s*,\s*)\([^)]*\)", rf"\1(#{bid})", t, count=1)
+    lines = [new_texts.get(eid, e['text']) for eid, e in entities.items()]
+    candidate = header + 'DATA;\n' + '\n'.join(lines) + '\n' + '\n'.join(chains) + '\n' + tail
+    tmp = path.with_suffix('.clean.step')
+    try:
+        tmp.write_text(candidate, errors='replace')
+        import_step(str(tmp))
+        tmp.replace(path)
+        print(f'  hid {len(marks)} marking face(s) of {path.name} in the body colour {body_rgb}')
+    except Exception as e:
+        print(f'  WARNING: {path.name}: marking faces could not be hidden ({e}); keeping it as downloaded')
+        tmp.unlink(missing_ok=True)
 
 
 def step_file(lcsc, uuid):
@@ -160,6 +564,9 @@ def step_file(lcsc, uuid):
         if not path.read_bytes()[:13] == b'ISO-10303-21;':
             path.unlink()
             sys.exit(f'{lcsc}: EasyEDA returned no STEP file for model {uuid}')
+    strip_textures(path)
+    strip_markings(path)
+    strip_marking_faces(path)
     return path
 
 
@@ -245,12 +652,14 @@ def main():
     corr = json.loads(CORR.read_text())
     parts, thick = board_parts()
     MODELS.mkdir(exist_ok=True)
-    out = {}
+    out = json.loads(OUT.read_text()) if OUT.exists() else {}   # keep the other boards' models
+    done = {lcsc for lcsc in parts}
     for lcsc, (fpid, mirrored) in sorted(parts.items()):
         if any(f.exists() for f in library_models(fpid)):
             continue                                            # KiCad's own model
         if lcsc not in corr:
-            sys.exit(f'{lcsc} ({fpid}) has no JLC correction: run tools/jlc_align.py first')
+            print(f'{lcsc:10} {fpid}: no JLC correction - left without one')
+            continue
         title, origin, node = easyeda(lcsc)
         if node is None:
             print(f'{lcsc:10} {fpid}: EasyEDA has no 3D model either - left without one')
@@ -258,21 +667,31 @@ def main():
         path = step_file(lcsc, node['uuid'])
         box = import_step(str(path)).bounding_box()
         off, angles, bounds = placement(lcsc, origin, node, box, corr[lcsc], mirrored, thick)
+        if lcsc in Z_LIFT:
+            lift = Z_LIFT[lcsc] * (-1 if mirrored else 1)
+            off[2] = clean(off[2] + lift)
+            bounds[4], bounds[5] = clean(bounds[4] + lift, 2), clean(bounds[5] + lift, 2)
         out[lcsc] = {'footprint': fpid, 'easyeda': title, 'uuid': node['uuid'], 'bottom': bool(mirrored),
                      'box': bounds,
                      'models': [{'file': f'{PRJ}/{path.name}', 'offset': off, 'rotate': angles}]}
         print(f'{lcsc:10} {fpid:58} offset {off} rotate {angles}  box x {bounds[0]}..{bounds[1]} '
               f'y {bounds[2]}..{bounds[3]} z {bounds[4]}..{bounds[5]}')
+        done.add(lcsc)
     key = next((lcsc for lcsc, (fpid, _) in parts.items() if fpid.endswith(':' + KEY_FP)), None)
-    if key is None:
-        sys.exit(f'no {KEY_FP} on the board')
-    for name, shape in (('MX_Switch', mx_switch()), ('Keycap_1u', keycap())):
-        export_step(shape, str(MODELS / f'{name}.step'))
-        out.setdefault(key, {'footprint': parts[key][0], 'models': []})['models'].append(
-            {'file': f'{PRJ}/{name}.step', 'offset': [0.0, 0.0, 0.0], 'rotate': [0.0, 0.0, 0.0]})
-        print(f'{name}: drawn')
+    if key is not None:
+        drawn = []
+        for name, shape in (('MX_Switch', mx_switch()), ('Keycap_1u', keycap())):
+            export_step(shape, str(MODELS / f'{name}.step'))
+            drawn.append(name)
+        entry = out.get(key)
+        models = [m for m in (entry or {}).get('models', [])
+                  if not m['file'].endswith(('MX_Switch.step', 'Keycap_1u.step'))]
+        models += [{'file': f'{PRJ}/{name}.step', 'offset': [0.0, 0.0, 0.0], 'rotate': [0.0, 0.0, 0.0]} for name in drawn]
+        out[key] = {'footprint': parts[key][0], **({k: v for k, v in entry.items() if k != 'models'} if entry else {}),
+                    'models': models}
+        print('MX_Switch, Keycap_1u: drawn')
     OUT.write_text(json.dumps(out, indent=1) + '\n')
-    print(f'-> {OUT.relative_to(HW)} ({len(out)} parts), models in {MODELS.relative_to(HW)}/')
+    print(f'-> {OUT.relative_to(HW)} ({len(out)} parts, {len(done)} this board), models in {MODELS.relative_to(HW)}/')
 
 
 if __name__ == '__main__':

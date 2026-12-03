@@ -19,6 +19,16 @@
   "matched_by": "number",
   "note": ""
  },
+ "C15195": {
+  "footprint": "C_0402_1005Metric",
+  "easyeda": "C0402",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0599,
+  "matched_by": "number",
+  "note": ""
+ },
  "C1525": {
   "footprint": "C_0402_1005Metric",
   "easyeda": "C0402",
@@ -46,16 +56,6 @@
   "dx": 0.0,
   "dy": 0.0,
   "rms_mm": 0.0599,
-  "matched_by": "number",
-  "note": ""
- },
- "C160404": {
-  "footprint": "JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal",
-  "easyeda": "CONN-SMD_4P-P1.00_SM04B-SRSS-TB-LF-SN",
-  "theta": 0,
-  "dx": -0.0003,
-  "dy": -0.0622,
-  "rms_mm": 0.0003,
   "matched_by": "number",
   "note": ""
  },
@@ -119,16 +119,6 @@
   "matched_by": "number",
   "note": ""
  },
- "C25076": {
-  "footprint": "R_0402_1005Metric",
-  "easyeda": "R0402",
-  "theta": 0,
-  "dx": 0.0,
-  "dy": 0.0,
-  "rms_mm": 0.0772,
-  "matched_by": "number",
-  "note": ""
- },
  "C25100": {
   "footprint": "R_0402_1005Metric",
   "easyeda": "R0402",
@@ -179,16 +169,6 @@
   "matched_by": "number",
   "note": ""
  },
- "C25764": {
-  "footprint": "R_0402_1005Metric",
-  "easyeda": "R0402",
-  "theta": 0,
-  "dx": 0.0,
-  "dy": 0.0,
-  "rms_mm": 0.0772,
-  "matched_by": "number",
-  "note": ""
- },
  "C25768": {
   "footprint": "R_0402_1005Metric",
   "easyeda": "R0402",
@@ -210,6 +190,16 @@
   "note": ""
  },
  "C25792": {
+  "footprint": "R_0402_1005Metric",
+  "easyeda": "R0402",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0772,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C25879": {
   "footprint": "R_0402_1005Metric",
   "easyeda": "R0402",
   "theta": 0,
@@ -289,13 +279,13 @@
   "matched_by": "geometry",
   "note": ""
  },
- "C3235556": {
-  "footprint": "SOT-583-8",
-  "easyeda": "SOT-583-8_L2.1-W1.2-P0.50-LS1.6-BL",
-  "theta": 270,
-  "dx": 0.0,
-  "dy": 0.0,
-  "rms_mm": 0.0999,
+ "C3662789": {
+  "footprint": "TI_RPW0010A_VQFN-HR-10_2x2mm_P0.45mm",
+  "easyeda": "VQFN-10_L2.0-W2.0-P0.45-TL",
+  "theta": 0,
+  "dx": -0.0001,
+  "dy": -0.0,
+  "rms_mm": 0.0764,
   "matched_by": "number",
   "note": ""
  },
@@ -389,6 +379,26 @@
   "matched_by": "number",
   "note": ""
  },
+ "C5215918": {
+  "footprint": "SOIC-8_3.9x4.9mm_P1.27mm",
+  "easyeda": "SOIC-8_L4.9-W3.9-P1.27-LS6.0-BL",
+  "theta": 270,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.1249,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C5246525": {
+  "footprint": "CP_Elec_6.3x7.7",
+  "easyeda": "CAP-SMD_BD6.3-L6.6-W6.6-FD",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.03,
+  "matched_by": "number",
+  "note": ""
+ },
  "C52923": {
   "footprint": "C_0402_1005Metric",
   "easyeda": "C0402",
@@ -446,6 +456,196 @@
   "dx": 0.0,
   "dy": 0.0,
   "rms_mm": 0.0116,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C25076": {
+  "footprint": "R_0402_1005Metric",
+  "easyeda": "R0402",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0772,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C406162": {
+  "footprint": "TC-1102N_C-DL-B",
+  "easyeda": "SW-TH_TC-1102N-C-DL-B",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": -0.0,
+  "rms_mm": 0.0,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C43693991": {
+  "footprint": "TI_TQFN-40_6.0x3.0mm_P0.4mm",
+  "easyeda": "TQFN-40_L6.0-W3.0-P0.40-BL-EP",
+  "theta": 0,
+  "dx": -0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C7527520": {
+  "footprint": "Video_Receptacle_XDPF-0205-20S",
+  "easyeda": "HDMI-SMD_XDPF-0205-20S",
+  "theta": 0,
+  "dx": -0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C132554": {
+  "footprint": "Texas_RWB0012A_X2QFN-12-1.6x1.6mm_P0.4mm",
+  "easyeda": "X2QFN-12_L1.6-W1.6-P0.40-TL",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0001,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C25800": {
+  "footprint": "R_0402_1005Metric",
+  "easyeda": "R0402",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0772,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C324071": {
+  "footprint": "Texas_DRC0010J",
+  "easyeda": "VSON-10_L3.0-W3.0-P0.50-TL-EP_TPS62410DRCR",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": -0.0,
+  "rms_mm": 0.0952,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C15127": {
+  "footprint": "SOT-23",
+  "easyeda": "SOT-23_L2.9-W1.3-P1.90-LS2.4-BR",
+  "theta": 180,
+  "dx": -0.0,
+  "dy": -0.0,
+  "rms_mm": 0.2003,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C16772": {
+  "footprint": "C_0402_1005Metric",
+  "easyeda": "C0402",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0599,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C25765": {
+  "footprint": "R_0402_1005Metric",
+  "easyeda": "R0402",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0772,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C20976": {
+  "footprint": "Fuse_0805_2012Metric",
+  "easyeda": "F0805",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.1625,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C5151728": {
+  "footprint": "Video_Receptacle_A19F-S-D",
+  "easyeda": "HDMI-SMD_FHD22-FSB300K6M",
+  "theta": 0,
+  "dx": -0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C2675180": {
+  "footprint": "Diodes_TQFN-32-1EP_3x6mm_P0.4mm",
+  "easyeda": "TQFN-32_L6.0-W3.0-P0.40-TL-EP",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C49454029": {
+  "footprint": "Diodes_X1-QFN-32-1EP_2.9x4.5mm_P0.4mm",
+  "easyeda": "QFN-32_L4.5-W2.9-P0.40-TL-EP_PI2DPX1217XUAEX",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C52895": {
+  "footprint": "SOT-23",
+  "easyeda": "SOT-23-3_L2.9-W1.6-P1.90-LS2.8-BR",
+  "theta": 180,
+  "dx": -0.0,
+  "dy": 0.0,
+  "rms_mm": 0.2806,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C25890": {
+  "footprint": "R_0402_1005Metric",
+  "easyeda": "R0402",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0772,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C48260": {
+  "footprint": "Texas_DPY0002A_0.6x1mm_P0.65mm",
+  "easyeda": "X1SON-2_L1.0-W0.6-P0.65-BI-1",
+  "theta": 0,
+  "dx": 0.0001,
+  "dy": -0.0001,
+  "rms_mm": 0.15,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C8545": {
+  "footprint": "SOT-23",
+  "easyeda": "SOT-23-3_L2.9-W1.3-P1.90-LS2.4-BR",
+  "theta": 180,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0589,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C124205": {
+  "footprint": "D_SOD-323",
+  "easyeda": "SOD-323_L1.8-W1.3-LS2.5-RD",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.1225,
   "matched_by": "number",
   "note": ""
  }

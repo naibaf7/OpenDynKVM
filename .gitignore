@@ -1,5 +1,5 @@
 # Rust build output (root workspace and both firmware workspaces)
-target/
+**/target/
 **/*.rs.bk
 
 # Release artifacts (cargo xtask dist: .bin, .uf2, partition table)
@@ -13,11 +13,12 @@ target/
 ~*
 *-bak
 *.kicad_prl
-kvm-backups/
+hardware/*-backups/
 
 # Python (hardware/tools generators)
 __pycache__/
 *.py[cod]
+*.py.lock
 
 # EasyEDA/LCSC component data fetched by gen_footprints.py and jlc_align.py: a local cache only, its redistribution
 # terms are unclear
@@ -36,10 +37,27 @@ hardware/render/*
 hardware/tools/build/
 hardware/*.stale-route.kicad_pcb
 
-# Router debug snapshots: the *numbered* iterations of one experiment are superseded by the next (and by the tracked
-# hardware/debug/swap-attempt/, which carries a README).  The named ones - rev8-h0-pair/, h0up-pair/, route2-bus/,
-# discarded-attempt/ - stay tracked: report.md, analysis.md and errata.md point at them.
-hardware/debug/swap-attempt-*/
+# Router debug snapshots: all untracked iterations are local only (superseded by the next, and by the tracked
+# ones below, which carry a README and are referenced from report.md / analysis.md / errata.md).
+hardware/debug/*/
+!hardware/debug/discarded-attempt/
+!hardware/debug/h0up-pair/
+!hardware/debug/rev10-usb-relane/
+!hardware/debug/rev11-hub-caps/
+!hardware/debug/rev12-rails-crystals/
+!hardware/debug/rev8-h0-pair/
+!hardware/debug/rev9-full23/
+!hardware/debug/rev9-full75/
+!hardware/debug/route2-bus/
+!hardware/debug/swap-attempt/
+!hardware/debug/v13-seeded/
+!hardware/debug/v14-seeded/
+!hardware/debug/v15-full/
+!hardware/debug/v16-full/
+!hardware/debug/v17-esp-top/
+!hardware/debug/v17-full/
+!hardware/debug/v18-esp-en/
+!hardware/debug/v19-full/
 
 # Router experiments that did not make it into tools/: kept locally, not published
 hardware/experimental/
@@ -49,7 +67,7 @@ hardware/experimental/
 # Fabrication archive (tools/make_fab.py: gerbers, drill, the JLC upload zip).  The JLC BOM / CPL stay tracked
 # (hardware/bom/), like the schematic PDF: they are the record of what was ordered
 hardware/fab/
-hardware/kvm_gerbers.zip
+hardware/*_gerbers.zip
 
 # Editors / OS
 *~
@@ -64,3 +82,14 @@ Thumbs.db
 
 # Planning notes, not published yet
 hid_mapping.md
+
+# Panel board: optional local tooling, not published (code in tools/ stays tracked)
+hardware/panel.kicad_pcb
+hardware/panel.kicad_dru
+hardware/panel.kicad_pro
+hardware/panel-drc.rpt
+hardware/bom/panel/
+
+# Scratch (uncommitted notes)
+/scratch/
+hardware/scratch/

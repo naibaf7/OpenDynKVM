@@ -47,6 +47,19 @@ CELL = 1.5                       # spatial hash cell, mm
 LAYERS = ('F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu')
 PAIR_NAMES = ('H0_', 'H1_', 'H2_', 'PC1_', 'PC2_', 'KB_', 'MS_', 'A1_', 'A2_')
 PAIR_W, PAIR_S = 0.15, 0.15      # the design's HS pair width and gap (design.md §11: ~88 ohm differential over L2)
+# A switch box's board (typeA.kicad_pcb, typeB.kicad_pcb, 2026-12-02) has its own pair geometry, 0.13 / 0.20 mm for
+# 100 ohm (its route_spec's globals): with the KVM's numbers here every one of its USB pairs read as a bad pair
+_BOX = os.path.splitext(os.path.basename(PCB))[0]
+if _BOX != 'kvm' and os.path.isfile(os.path.join(HERE, _BOX, 'board.py')):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import hwlib  # noqa: E402
+    _spec = hwlib.load_board(_BOX).route_spec()
+    _g = _spec.get('globals', {})
+    PAIR_W, PAIR_S = _g.get('PAIR_W', PAIR_W), _g.get('PAIR_S', PAIR_S)
+    # its D+ / D- pairs are the ones its route spec routes as pairs (usb_links); Port B's lines are two signals
+    BOX_PAIRS = {l[0] for l in _spec.get('usb_links', ())}
+else:
+    BOX_PAIRS = None
 PAIR_SKEW_MAX = 1.2              # mm of length mismatch that is still inside a high-speed pair's budget: 8 ps at
 #                              6.7 ps/mm.  Was 0.75 mm (5 ps), the number usually quoted for USB 2.0 HS; rev 9 sets
 #                              1.2 mm, which is 0.4 % of a 480 Mb/s bit and still ~6x tighter than the ~50 ps that HS
@@ -403,7 +416,7 @@ def main():
             loops.append((net, cyc, a, b, net in PLANE_NETS))
     # ── differential pairs ──────────────────────────────────────────────────
     pairs = []
-    for p in sorted(n for n in nets_with_copper if n.endswith('_DP')):
+    for p in sorted(n for n in nets_with_copper if n.endswith('_DP') and (BOX_PAIRS is None or n in BOX_PAIRS)):
         n = p[:-3] + '_DM'
         if n not in nets_with_copper:
             continue

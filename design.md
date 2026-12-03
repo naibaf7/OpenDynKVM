@@ -2,6 +2,20 @@
 
 Implements [specs.md](specs.md). The KiCad project is generated from scripts in [hardware/](hardware/) (§14).
 
+**0.20.0 changes** (2026-11-27 to 2026-11-30):
+- **Rear USB-C LINK** instead of 0.19.0's JST SH extension connector, next to PC1. It carries the RS-485 bus to the
+  extension boxes on D+/D− (A/B, both rows shorted) and their 5 V ([extensions_plan.md](extensions_plan.md)).
+  - The bus runs through a THVD1406 in auto-direction mode on GPIO4/5 (UART1), with no direction GPIO.
+  - LINK_TX and LINK_RX have 10 kΩ pull-ups. The RP2354B's pads pull down at reset, which held D low, so the
+    transceiver drove the whole chain low; and R floats while the transceiver itself transmits.
+  - VBUS leaves through a TPS259472A eFuse instead of an LM66100. It gives true reverse blocking (an adapter at the end
+    of the chain), a 0.71 A limit, an output rated 21–28 V, and a 0.2 V/ms soft start (§6).
+- **The PC1/PC2 OR is a second TPS2121** instead of the LM66200, set up like the main mux: PC1 while it is above
+  0.853 × PC2, PC2 otherwise, with the 5 µs fast switchover (§6).
+- **OV cut-off at 5.37–5.85 V** on all four TPS2121 inputs (was 5.76–6.27 V).
+- **Front-port bulk 150 µF** instead of 220 µF, for less inrush. The firmware must switch the ports on one at a time
+  (§6).
+
 **0.19.0 changes** (2026-11-25):
 - **Four front ports:** Keyboard, Mouse, **Aux 1** and **Aux 2**, at a 26 mm pitch, centred (each outer port 12.4 mm
   from its side edge).
@@ -474,14 +488,20 @@ is active. The modes and routings of every device are a profile, and the key on 
 | U4–U6 | Hub-0 / Hub-1 / Hub-2 | **Microchip USB2514B-AEZC-TR** | VQFN-36 6×6 | 3 | C16251 | Ext / 13137 | 1.81 | stock (`USB2514B_Bi`) | strap-configured. Hub-1's AT32F405 on port 4, Hub-2's on port 1 (the only port `NON_REM[1:0]` can mark, so only Hub-2 reports a compound device) |
 | U7–U9 | Front-port router | **TI TS3USB3031RMGR** 1:3 USB 2.0 HS switch | QFN-12 1.8×1.8, 0.4 mm | 3 | C2652459 | Ext / **82** | 1.03 | custom | enough for about 27 boards; select pulls make Hub-0 the default |
 | U22 | Service USB switch | **TI TS3USB30EDGSR** 1:2 | VSSOP-10 | 1 | C131998 | Ext / 2159 | 0.76 | stock | pull resistor makes PWR/SERVICE the default |
-| U10 | Input priority mux | **TI TPS2121RUXR** (2.4 A limit, XCOMP priority mode) | VQFN-HR-12 2×2.5 | 1 | C485916 | Ext / 27314 | 0.92 | custom | IN1 = PWR port, IN2 = PC bus |
-| U11 | PC1/PC2 ideal-diode OR | **TI LM66200DRLR** dual ideal diode | SOT-583 | 1 | C3235556 | Ext / 15638 | 0.42 | custom | or 2× LM66100DCKR (C2869734, stock symbol) |
-| U12–U14, U1702, U1801 | Front VBUS switches (four ports), the extension connector's 3.3 V | **TI TPS2553DBVR** adjustable limit, EN + FAULT | SOT-23-6 | 5 | C55266 | Ext / 51844 | 0.54 | custom | about 1.0 A each. OpenRower's SY6280AAC (C55136, $0.09) has no FAULT output, which the host software needs |
+| U402, U401 | Input priority mux; PC1/PC2 OR | **TI TPS2121RUXR** (2.4 A limit; 24 V on IN/OUT) | VQFN-HR-12 2×2.5 | 2 | C485916 | Ext / 23741 | 0.86 | custom | U402: IN1 = PWR port, IN2 = PC bus (XCOMP priority). U401 (0.20.0, was an LM66200): IN1/IN2 = PC1/PC2, the same XCOMP set-up (PC1 while above 0.853 × PC2) |
+| U12–U14, U1702 | Front VBUS switches (four ports) | **TI TPS2553DBVR** adjustable limit, EN + FAULT | SOT-23-6 | 4 | C55266 | Ext / 51844 | 0.54 | custom | about 1.18 A each. OpenRower's SY6280AAC (C55136, $0.09) has no FAULT output, which the host software needs |
+| U1802 | LINK VBUS eFuse | **TI TPS259472ARPWR** (back-to-back FETs, true reverse blocking) | QFN-10 HotRod 2×2 | 1 | C3662789 | Ext / 6733 | 1.05 | custom footprint from JLC's land pattern | 0.20.0. 4.7 kΩ ILM: 0.71 A; OVCSEL open: 5.7 V output clamp |
+| U1801 | LINK RS-485 transceiver | **TI THVD1406DR** auto-direction, ±16 V bus fault, ±12 kV IEC | SOIC-8 | 1 | C5215918 | Ext / 6102 | 1.09 | custom symbol | 0.20.0. RE/SHDN high: D drives the bus and turns the receiver round |
 | U15 | 3.3 V rail | **TI TLV62569DBVR** 2 A buck | SOT-23-5 | 1 | C141836 | Ext / 442749 | 0.07 | stock | |
-| U16–U21, U1701, U1802 | ESD (D+/D−, VBUS; the extension's SDA/SCL) | **ST USBLC6-2SC6** | SOT-23-6 | 8 | C7519 | Ext / 43630 | 0.18 | stock | same part and JLC correction as OpenRower |
+| U16–U21, U1701 | ESD (D+/D−, VBUS) | **ST USBLC6-2SC6** | SOT-23-6 | 7 | C7519 | Ext / 43630 | 0.18 | stock | same part and JLC correction as OpenRower |
+| C415, C1803 | +5V and LINK_5V bulk | **jieerrui MA10V220M6X8** 220 µF 10 V polymer, 28 mΩ | 6.3×7.7 | 2 | C46550458 | Ext / 66870 | 0.18 | stock | |
+| C1203, C1303, C1403, C1702 | Front-port VBUS bulk | **Honor Elec HV1C157M0607PZ** 150 µF 16 V polymer | 6.3×7.7 | 4 | C5246525 | Ext / 1204 | 0.19 | stock | 0.20.0 (was 220 µF): still USB 2.0's 120 µF per port at −20 %, with less inrush (§6) |
 | L401 | 3.3 V buck inductor | **Sunlord SWPA3015S2R2MT** 2.2 µH shielded | 3.0×3.0×1.5 | 1 | C43389 | Ext / — | — | stock | output filter of the TLV62569 buck (§6) |
-| D4–D6 | ESD on CC lines | **Nexperia PESD5V0S2BT,215** | SOT-23 | 3 | C49338 | Ext / 25103 | 0.09 | stock | |
-| J1–J3 | Rear USB-C (PC1, PC2, PWR/SERVICE) | **HRO TYPE-C-31-M-12** | SMD 16-pin | 3 | C165948 | Ext / 345875 | 0.19 | OpenRower footprint | replaces GCT USB4105-GF-A (C3020560, 0 in stock); 5.1 kΩ Rd per CC pin |
+| D4–D6, D1801 | ESD on CC lines | **Nexperia PESD5V0S2BT,215** | SOT-23 | 4 | C49338 | Ext / 10252 | 0.09 | stock | D1801: the LINK's CC (2026-12-02) |
+| U1803 | LINK CC controller | **TI TUSB320LAIRWBR**, DFP only (PORT = VDD), GPIO mode | X2QFN-12 1.6×1.6 | 1 | C132554 | Ext / 3758 | — | custom symbol and footprint (the boxes') | 2026-12-02: Rp on the LINK's CC; ID gates the eFuse through Q1801, so LINK_5V is on only while a sink is attached |
+| Q1801 | LINK eFuse gate | **2N7002** N-MOSFET | SOT-23 | 1 | C8545 | Basic / 5453123 | — | stock | on (EN/UVLO to GND) while the TUSB320LAI's ID is released |
+| D1802 | U1803 supply | **Diodes BAT54WS-7-F** Schottky | SOD-323 | 1 | C124205 | Ext / — | — | stock | +5V → LINK_CC_VDD (U1803's VDD, C1805, the ID pull-up R1810). It drops 0.2–0.3 V at U1803's ~0.2 mA, so +5V of 5.0–5.25 V gives 4.7–5.0 V, the TUSB320LAI's recommended range (2.7–5.0 V). A 5.8 V adapter just under the TPS2121's OV cut-off gives about 5.5 V: still outside that range, but 0.5 V under the 6 V absolute maximum instead of 0.2 V |
+| J1–J3, J1801 | Rear USB-C (PC1, PC2, PWR/SERVICE; LINK since 0.20.0) | **HRO TYPE-C-31-M-12** | SMD 16-pin | 4 | C165948 | Ext / 345875 | 0.19 | OpenRower footprint | replaces GCT USB4105-GF-A (C3020560, 0 in stock); 5.1 kΩ Rd per CC pin, except LINK (Rp from a DFP-only TUSB320LAI that gates its eFuse, since 2026-12-02) |
 | J4–J6, J1701 | Front USB-A (Keyboard, Mouse, Aux 2, Aux 1) | **Molex 67643-0910** | THT R/A | 4 | C2798029 | Ext / 4411 | 0.85 | stock (`USB_A_Molex_67643_Horizontal`) | alt: Amphenol 87520-0010BLF C599115 (18408, $0.68, needs a custom footprint) |
 | SW1501 | Switch key | **MX-compatible switch** in a **HanElectricity CPG151101S11-2** hot-swap socket (Kailh CPG151101S11 equivalent) | MX 1u | 1 | C49352235 (socket) | **JLC, bottom side** (the switch is plugged in afterwards) | — | custom footprint | centred on the board; socket on the bottom. What to order: §11 |
 | SW2 | Recovery (pinhole) | **XKB TS-1187A-B-A-B** | SMD 5.1×5.1 | 1 | C318884 | **Basic** / 274052 | 0.02 | OpenRower footprint | on RP2354B `QSPI_SS` |
@@ -492,7 +512,6 @@ is active. The modes and routings of every device are a profile, and the key on 
 | Y1–Y3 | 12 MHz crystals | **Abracon ABM8-272-T3** (Raspberry Pi's part) | 3225 | 3 | C20625731 | Ext / — | — | stock | RP2354B + both AT32F405s (the OTGHS PHY requires exactly 12 MHz); 10 pF load, so 15 pF C0G caps |
 | Y4–Y6 | 24 MHz crystals | **YXC X322524MOB4SI** | 3225 | 3 | C70590 | Ext / 45855 | 0.09 | stock | hubs |
 | U1601 | Bluetooth module (BT variant) | **Espressif ESP32-MINI-1-N4** | LGA-55 13.2×19.0 | 1 | C2980305 | Ext / 3178 | 2.97 | custom footprint from JLC's land pattern | 0.19.0; 0.16.0–0.18.0 had the ESP32-C3-MINI-1-H4X (C41349510) |
-| J1801 | Rear extension connector | **JST SM04B-SRSS-TB(LF)(SN)** (Qwiic / STEMMA QT) | SH 1.0 mm, side entry | 1 | C160404 | Ext / 39823 | 0.14 | stock | 0.19.0 |
 | R, C | passives | UNI-ROYAL 0402/0603, Samsung MLCC | | ~130 | as OpenRower | Basic | | stock | |
 | J7–J9 | Debug (optional) | Tag-Connect TC2030-NL pads (SWD ×3) | — | — | — | not assembled | | footprint | firmware development only |
 
@@ -503,18 +522,46 @@ the fourth port and the extension connector included). The rev 1 STM32 BOM was a
 ## 6. Power
 
 ```
-USB-C PWR/SERVICE  VBUS ─────────────────────► TPS2121 IN1 (priority)
-USB-C PC1  VBUS ─► LM66200 ch.A ─┐
-USB-C PC2  VBUS ─► LM66200 ch.B ─┴───────────► TPS2121 IN2
-                                               OUT = 5V_SYS
-                                                 ├─► 3× TPS2553 ─► front USB-A VBUS
-                                                 ├─► SK6812 LEDs
-                                                 └─► TLV62569 ─► 3V3 (hubs, MCUs, switches)
+USB-C PWR/SERVICE  VBUS ───────────────────────────► U402 TPS2121 IN1 (priority)
+USB-C PC1  VBUS ─► U401 TPS2121 IN1 ─┐ PC1 while
+USB-C PC2  VBUS ─► U401 TPS2121 IN2 ─┘ > 0.853 × PC2 ► U402 TPS2121 IN2
+                                                     OUT = +5V (220 µF)
+                                                       ├─► 4× TPS2553 ─► front USB-A VBUS (150 µF each)
+                                                       ├─► TPS259472A ─► LINK VBUS (220 µF, 0.71 A; on only while a
+                                                       │                  sink is attached: TUSB320LAI DFP, 2026-12-02)
+                                                       ├─► SK6812 LEDs
+                                                       └─► TLV62569 ─► 3V3 (hubs, MCUs, switches)
 ```
 
 - **Proposed deviation from the spec:** the spec takes power from PC1 only. This design also takes it from **PC2**,
-  through an ideal diode. Without that, if PC1 is off or asleep with its USB unpowered, PC2's emulated keyboard and
-  mouse disappear. The spec version is easy to build instead: leave channel B unpopulated.
+  through the PC mux U401. Without that, if PC1 is off or asleep with its USB unpowered, PC2's emulated keyboard and
+  mouse disappear. The spec version would tie U401's IN2 to GND.
+- **Voltage protection (0.20.0):** no part with a 6 V rating faces a connector any more.
+  - The rear PC and PWR ports land on TPS2121 inputs (24 V absolute maximum), the LINK port on the TPS25947's output
+    (21–28 V), and the front ports on the TPS2553s' outputs (7 V), behind their bulk capacitors.
+  - The SMF5.0A at each rear connector clamps at 9.2 V at 21.7 A. It cannot hold a 6 V part, because it only starts
+    to conduct at 6.4–7.07 V.
+    - A live VBUS hot-plugged through an A-to-C cable rang the old LM66200's input to 6.7–7.9 V in simulation
+      (ngspice, 0.5–2 µH, 0.1–0.3 Ω).
+    - Damping within USB's 10 µF input limit got it no lower than 7.07 V. That is why the LM66200 went.
+  - Every TPS2121 input cuts off at VREF × 27.1/5.1 = 5.37–5.85 V, so +5V stays under the TLV62569's 6 V.
+- **Inrush (0.20.0, simulated in ngspice):**
+  - **+5V:** soft-starts at 0.78 V/ms (SS 100 nF) behind the 2.4 A limit.
+  - **LINK_5V:** charges at 0.2 V/ms through the eFuse's dVdt (about 44 mA into 220 µF).
+  - **LINK_5V only for a sink (2026-12-02):** a TUSB320LAI in DFP-only mode puts Rp on the LINK's CC, and its ID
+    (through Q1801) holds the eFuse's EN/UVLO low until a sink's Rd is attached (tCCDebounce 100-200 ms). A box
+    always shows Rd there (dead-battery Rd while unpowered, its DRP's sink phase while powered); a PC's source-only
+    port never attaches, so it never gets 5 V pushed into its own VBUS.
+  - **Each front port:** the TPS2553 ramps its output in a fixed 1.1–1.5 ms whatever the load, so a port draws
+    C·dV/dt: about 0.7 A into 150 µF (1.0 A into the 220 µF before).
+  - **Four ports switched on together exceed the main mux's 2.0–3.0 A limit.** +5V fell to 1.7–2.4 V with any
+    source (1.3–1.8 V with the 220 µF before), a brown-out. The model is
+    [hardware/debug/v20-vbus-protection/inrush.py](hardware/debug/v20-vbus-protection/inrush.py).
+  - **Switched on one at a time, 10 ms apart,** +5V stays at 4.85 V on a 3 A charger and 4.57 V on a 1.5 A PC port.
+    A port that gives no more than 0.9 A still sees +5V dip to 3.78 V (3.12 V with 220 µF). The +5V bulk keeps its
+    220 µF: with 150 µF that dip was 3.49 V.
+  - **Firmware 0.1.67 still switches all four ports on together,** 1 ms after boot and on every power-plan change
+    (`power::port_power`). It must switch them on one at a time.
 - **Back-powering:** each hub's VBUS_DET pin watches its own PC's VBUS. A hub only pulls up D+ toward a PC that is
   actually powered.
 - The KVM reads the CC voltage on each rear port with ADCs (the AT32F405s for the PC ports, the RP2354B for PWR),

@@ -1,0 +1,4 @@
+(version 1)
+(rule "Side-mounted button off its cut-out"
+  (condition "A.Parent == 'SW701'")
+  (constraint edge_clearance (min 0.2mm)))

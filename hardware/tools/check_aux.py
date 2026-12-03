@@ -44,7 +44,9 @@ ACCEPTED = {'R304', 'R204', 'C1501', 'R501', 'C516',     # see the docstring
 # front-port EN pull-downs and FAULT pull-ups: measured against the RP2354B pin they belong to, but they are placed at
 # the port's switch (their other connection), which is what the net needs; the pad they connect by is the switch-side
 # one (0.19.0: the FAULT pull-ups too - the macros are hand-placed, 40-45 mm from the RP2354B)
-FACING_OK = {'R1205', 'R1305', 'R1405', 'R1703', 'R1204', 'R1304', 'R1404', 'R1702', 'R1102', 'R403'}
+# 0.20.0: the LINK_TX / LINK_RX pull-ups sit at the THVD1406 (U1801, not one of CHIPS), signal pad towards its D / R pin,
+# 15 mm from the RP2354B pins they are measured against
+FACING_OK = {'R1205', 'R1305', 'R1405', 'R1703', 'R1204', 'R1304', 'R1404', 'R1702', 'R1102', 'R403', 'R1807', 'R1808'}
 
 
 def main():

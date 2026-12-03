@@ -5,15 +5,45 @@ edit the generator scripts in `tools/`, not the schematic or board in eeschema /
 
 | File | Made by |
 |---|---|
-| `KVM.kicad_sym` | `tools/gen_symbols.py` (custom symbols: AT32F405CCT7, TS3USB3031, TPS2121, LM66200, TPS2553, SK6812SIDE-A, ESP32-MINI-1) |
-| `CustomFootprints.pretty/` | `tools/gen_footprints.py` (TPS2121 RUX, SK6812SIDE-A and the ESP32-MINI-1 from JLC's EasyEDA land patterns, MX switch in a Kailh hot-swap socket, the OpenDynKVM logo as silkscreen from `../branding/`); the HRO USB-C footprint is copied from OpenRower |
+| `KVM.kicad_sym` | `tools/gen_symbols.py` (custom symbols: AT32F405CCT7, TS3USB3031, TPS2121, TPS2553, TPS25947, THVD1406, SK6812SIDE-A, ESP32-MINI-1; for the switch boxes TMUXHS4612, TPS2552, TUSB320LAI, TS3USB221, PI3DPX1203B, PI3HDX12311) |
+| `CustomFootprints.pretty/` | `tools/gen_footprints.py` (TPS2121 RUX, TPS25947 RPW, SK6812SIDE-A and the ESP32-MINI-1 from JLC's EasyEDA land patterns, MX switch in a Kailh hot-swap socket, the OpenDynKVM logo as silkscreen from `../branding/`; for the switch boxes the TMUXHS4612, both video receptacles, both redrivers and the side button from EasyEDA too, and the TUSB320LAI by hand); the HRO USB-C footprint is copied from OpenRower |
 | `kvm.kicad_sch` | `tools/gen_schematic.py`: the whole netlist, block by block |
 | `kvm.kicad_pcb` | `tools/gen_pcb.py` (placement), then `tools/route.py` (routing, planes) |
-| `bom/`, `fab/`, `kvm_gerbers.zip` | `tools/make_fab.py` |
+| `bom/<name>/`, `fab/<name>/`, `<name>_gerbers.zip` | `tools/make_fab.py` |
 | `kvm_schematic.pdf` | `kicad-cli sch export pdf` |
 | `tools/models_3d.json`, `3dmodels/` | `tools/fetch_3d.py`: 3D models for the parts KiCad's 3D library has none for (EasyEDA's, the ones JLC's preview shows) and the MX switch and keycap; the JSON says where each goes on its footprint (`gen_pcb.py` puts them there), the STEP files are a local cache, not in git |
 | `render/` | `tools/render_3d.py`: the board raytraced by KiCad, top, bottom and at an angle from the front and the rear; local only, but for `kvm-front-readme.png`, the README's picture (256 colours, at most 256 KB) |
-| `case/` | The 3D-printable case: `case/board_facts.py` (KiCad's Python) writes `case/board.json`, `case/gen_case.py` (its own environment: build123d) the STEP and 3MF files ([case/README.md](case/README.md)) |
+| `case/` | The 3D-printable cases, the KVM's and one for both switch boxes (`case/box/`): `case/board_facts.py` (KiCad's Python) writes `case/board.json` and with `--boxes` `case/box/type{A,B}.json`, `case/gen_case.py` and `case/gen_box_case.py` (their own environment: build123d) the STEP and 3MF files, `case/fit_check.py` checks them against the boards' 3D models ([case/README.md](case/README.md)) |
+
+**The switch boxes.** Two more boards use the same tools: the 3:1 Type B box (`typeB/board.py` → `typeB.kicad_sch`,
+`typeB.kicad_pcb`) and the 3:1 Type A box (`typeA/board.py` → `typeA.*`). Each board module's docstring holds its
+design notes, and both share one AT32F405 pin map and one firmware (`../firmware/at32-box`, the LINK bus in
+[../link-protocol.md](../link-protocol.md)). Everything the two share lives in `extension_base.py` - the outline, the
+receptacle pitch, both muxes, the mounting holes, the whole east half (USB-C port macros, power court, USB interconnect,
+AT32 court: `east_placement`) and the router's plan for those parts - so a shared part sits in one place on both boards.
+`tools/route.py --board NAME --live` routes them (box mode: the board's `route_spec()` - planned lane waypoints, planned
+copper, planned tie vias, and on Type A the lane reversal laid whole as `planned_lanes`). Both are double-sided
+assemblies: the decoupling caps of the dense ICs (the redriver, the AT32, both muxes, the USB-C port macro parts and the
+LED buffer) are flipped to B.Cu under or beside their pins (`PIN_CAP_CHIPS`; the pairing gen_pcb writes for the router
+is `tools/build/pin_caps_NAME.json`, one per board), and the AT32's passives sit beside it. `tools/check_aux.py` checks
+the KVM only. `tools/check_lanes.py --board NAME` counts what a placement asks of the high-speed routing (lanes
+that cross, pairs that need a twist): 0 on Type B; on Type A the 24 leg crossings and 4 twists of the lane reversal
+between MUX 1 and the redriver (`typeA/board.py`, CABLE ORIENTATION), plus a straight-line artifact at MUX 2's corner
+pin. Their chain takes `--board`:
+
+```sh
+uv run tools/gen_symbols.py && uv run tools/gen_footprints.py
+uv run tools/gen_schematic.py --board typeB
+kicad-cli sch erc typeB.kicad_sch                                # expect 0 violations
+kicad-cli sch export netlist --format kicadsexpr -o /tmp/typeB.net typeB.kicad_sch
+uv run tools/check_netlist.py /tmp/typeB.net --board typeB
+uv run tools/gen_pcb.py --board typeB
+uv run tools/check_spacing.py --board typeB
+uv run tools/check_lanes.py --board typeB
+kicad-cli pcb drc --schematic-parity typeB.kicad_pcb            # unrouted: only silkscreen warnings beyond the
+                                                                 # unconnected items
+uv run tools/jlc_align.py --board typeB && uv run tools/fetch_3d.py --board typeB && uv run tools/gen_pcb.py --board typeB --models
+```
 
 Checks that run on `kvm.kicad_pcb`: `tools/check_spacing.py` (courtyards, pad gaps, board edges),
 `tools/check_aux.py` (every auxiliary passive sits on the side of the chip pin it serves),
@@ -76,11 +106,17 @@ kicad-cli pcb drc --schematic-parity kvm.kicad_pcb
 uv run tools/dc_drop.py +5V U402.1,U402.8 U1203=0.5 U1303=0.5 U1702=0.5 U1403=0.5 U403=0.5
                                              # the +5 V feed (jlcpcb.md §5): a full run can pass every check above
                                              # with a bad one (0.15.0's three runs: 495, 121 and 96 mV)
-uv run tools/make_fab.py                     # JLC BOM + CPL (corrections applied), gerbers, drill; two assembly
-                                             # variants: jlcpcb_*.csv with the Bluetooth module, jlcpcb_*_nobt.csv
-                                             # without its parts (Fit = BT, design.md §16)
+uv run tools/make_fab.py [--board NAME]      # JLC BOM + CPL (corrections applied), gerbers, drill; a
+                                             # bom/<name>/ and fab/<name>/ per board (kvm, typeA, typeB);
+                                             # kvm also gets jlcpcb_*_nobt.csv without the Bluetooth module
+                                             # (Fit = BT, design.md §16)
+uv run tools/jlc_cpl_check.py [--board NAME]  # re-check the CPL against the board: placement and
+                                             # every pad against the EasyEDA land pattern (see jlcpcb.md)
 uv run case/board_facts.py                   # the case: what it needs from the board, into case/board.json
 uv run case/gen_case.py                      # then the case itself; it checks the board's parts against it first
+uv run case/fit_check.py                     # and against the board's 3D models (kicad-cli export)
+uv run case/board_facts.py --boxes           # the same for the switch boxes' shared case (case/box/)
+uv run case/gen_box_case.py && uv run case/fit_check.py --boxes
 uv run tools/fetch_3d.py                     # after adding a part (and jlc_align.py): 3D models KiCad lacks, into
                                              # 3dmodels/ and tools/models_3d.json (network for new ones)
 uv run tools/gen_pcb.py --models             # put them on the board; touches nothing else, routed or not

@@ -66,14 +66,17 @@ sym('TPS2121RUX', 'U', 'CustomFootprints:TI_RUX0012A_VQFN-HR-12_2x2.5mm_P0.5mm',
            ('10', 'ILM', 'passive'), ('11', 'SS', 'passive'), None, ('12', 'GND', 'power_in')],
     width=15.24, lcsc='C485916')
 
-# LM66200, dual ideal diode, SOT-583 DRL (lm66200.pdf pin functions)
-sym('LM66200', 'U', 'Package_TO_SOT_SMD:SOT-583-8',
-    'https://www.ti.com/lit/ds/symlink/lm66200.pdf',
-    'Dual 1.6-5.5 V 2.5 A ideal diode (diode-OR). ON active low; ST high when VIN1 is used',
-    left=[('3', 'VIN1', 'power_in'), ('6', 'VIN2', 'power_in'), None, ('4', '~{ON}', 'input')],
-    right=[('2', 'VOUT', 'power_out'), ('7', 'VOUT', 'passive'), None, ('8', 'ST', 'open_collector')],
-    bottom=[('1', 'GND', 'power_in'), ('5', 'GND', 'power_in')],
-    width=12.7, lcsc='C3235556')
+# TPS259472A, eFuse with true reverse current blocking (back-to-back FETs), QFN-10 HotRod RPW (tps25947.pdf, table 5-1;
+# EasyEDA C3662789 agrees: 1-4 down the west side, 10-7 down the east side, IN 5 / OUT 6 the two strips under the body)
+sym('TPS259472ARPW', 'U', 'CustomFootprints:TI_RPW0010A_VQFN-HR-10_2x2mm_P0.45mm',
+    'https://www.ti.com/lit/ds/symlink/tps25947.pdf',
+    '2.7-23 V 5.5 A eFuse, true reverse current blocking (OUT > IN + 30 mV: off in 1 us), 28 V abs max. ILIM = '
+    '3.33 A*kOhm / RILM; EN/UVLO rising 1.2 V; OVCSEL open = 5.7 V output clamp; dVdt: C[pF] = 2000 / SR[V/ms]',
+    left=[('5', 'IN', 'power_in'), None, ('1', 'EN/UVLO', 'input'), ('2', 'OVCSEL', 'input'), None,
+          ('8', 'GND', 'power_in')],
+    right=[('6', 'OUT', 'power_out'), None, ('3', 'PG', 'open_collector'), ('4', 'PGTH', 'input'),
+           ('9', 'ILM', 'passive'), ('10', 'ITIMER', 'passive'), ('7', 'DVDT', 'passive')],
+    width=15.24, lcsc='C3662789')
 
 # TPS2553, current-limited power switch, SOT-23-6 DBV (tps2553.pdf pin functions, TPS2553 column)
 sym('TPS2553DBV', 'U', 'Package_TO_SOT_SMD:SOT-23-6',
@@ -92,15 +95,6 @@ sym('THVD1406', 'U', 'Package_SO:SOIC-8_3.9x4.9mm_P1.27mm',
     left=[('1', 'R', 'output'), ('2', 'RE', 'input'), ('3', 'SHDN', 'input'), ('4', 'D', 'input')],
     right=[('8', 'VCC', 'power_in'), ('7', 'B', 'bidirectional'), ('6', 'A', 'bidirectional'), ('5', 'GND', 'power_in')],
     width=12.7, lcsc='C5215918')
-
-# LM66100, ideal diode, 6-pin SC-70 (lm66100.pdf pin functions)
-sym('LM66100', 'U', 'Package_TO_SOT_SMD:SOT-363_SC-70-6',
-    'https://www.ti.com/lit/ds/symlink/lm66100.pdf',
-    'Ideal diode: 5.5 V input, forward-only P-channel MOSFET with CE comparator input.  CE tied to VOUT: reverse '
-    'current from a charger at the end of a chain is blocked; MOSFET stays on while CE < VIN',
-    left=[('1', 'VIN', 'power_in'), ('2', 'GND', 'power_in'), ('3', 'CE', 'input')],
-    right=[('6', 'VOUT', 'power_out'), ('5', 'ST', 'open_collector'), ('4', 'N/C', 'no_connect')],
-    width=12.7, lcsc='C2869734')
 
 # SK6812SIDE-A, side-emitting addressable RGB LED (EasyEDA C5378721 pin names)
 sym('SK6812SIDE-A', 'D', 'CustomFootprints:LED_SK6812SIDE-A_4.0x1.6mm',
@@ -202,6 +196,114 @@ def build(s):
     return node
 
 
+# ── Type A/Type B switch boxes: new symbols ──────────────────────────────────────
+
+# TMUXHS4612, 3.3 V 6-channel 20 Gbps differential 2:1 mux / 1:2 demux, 40-pin TQFN-40 (L6.0-W3.0-P0.40-BL-EP)
+# (tmuxhs4612.pdf, figure 4-1 / table 4-1).  Left = common port (monitor side) + control; right = port A then
+# port B (both PC side); top = VCC; bottom = GND.
+sym('TMUXHS4612', 'U', 'CustomFootprints:TI_TQFN-40_6.0x3.0mm_P0.4mm',
+    'https://www.ti.com/lit/ds/symlink/tmuxhs4612.pdf',
+    '3.3 V 6-channel 20 Gbps differential 2:1 mux / 1:2 demux (Type A/Type B).  Port A = one stage, Port B = two stages '
+    '(selected by D_AB_SEL; HPD/AUX sidebands follow SIDEBAND_SEL).  Enable EN high = data path enabled',
+    left=[('1', 'EN', 'input'), ('2', 'D_AB_SEL', 'input'), ('3', 'SIDEBAND_SEL', 'input'),
+          ('4', 'D0-', 'bidirectional'), ('5', 'D0+', 'bidirectional'), ('6', 'D1-', 'bidirectional'),
+          ('7', 'D1+', 'bidirectional'), ('8', 'D2-', 'bidirectional'), ('9', 'D2+', 'bidirectional'),
+          ('10', 'D3-', 'bidirectional'), ('11', 'D3+', 'bidirectional'),
+          ('14', 'HPD', 'input'), ('16', 'DDC_AUX+', 'bidirectional'), ('40', 'DDC_AUX-', 'bidirectional')],
+    right=[('34', 'D0+A', 'bidirectional'), ('35', 'D0-A', 'bidirectional'),
+           ('32', 'D1+A', 'bidirectional'), ('33', 'D1-A', 'bidirectional'),
+           ('30', 'D2+A', 'bidirectional'), ('31', 'D2-A', 'bidirectional'),
+           ('28', 'D3+A', 'bidirectional'), ('29', 'D3-A', 'bidirectional'),
+           ('12', 'HPD_A', 'bidirectional'), ('17', 'DDC_AUX+A', 'bidirectional'), ('39', 'DDC_AUX-A', 'bidirectional'),
+           ('26', 'D0+B', 'bidirectional'), ('27', 'D0-B', 'bidirectional'),
+           ('24', 'D1+B', 'bidirectional'), ('25', 'D1-B', 'bidirectional'),
+           ('22', 'D2+B', 'bidirectional'), ('23', 'D2-B', 'bidirectional'),
+           ('20', 'D3+B', 'bidirectional'), ('21', 'D3-B', 'bidirectional'),
+           ('13', 'HPD_B', 'bidirectional'), ('19', 'DDC_AUX+B', 'bidirectional'), ('38', 'DDC_AUX-B', 'bidirectional')],
+    top=[('36', 'VCC', 'power_in')],
+    # 41 is the PowerPad (table 4-1: GND); the JLC land pattern numbers it 41, and without a pin here it had no net
+    bottom=[(['15', '18', '37', '41'], 'GND', 'power_in')],
+    width=20.32, lcsc='C43693991')
+
+# PI3DPX1203B, 8.1 Gbps 4-channel linear redriver for the Type B main link, TQFN-32 ZL 3 x 6 mm, 0.4 mm pitch, thermal
+# pad 33 (PI3DPX1203B.pdf DS39880 rev 1-2, figure 3-1 and the 32-pin pin description).  Flow-through: inputs AxRX on
+# pins 1-11 (one side), outputs AxTX on 17-27 (the other), channel x straight across, each output pair following its
+# input's polarity (a linear redriver; the datasheet's note: either pin of a pair may take either leg).  Pin mode with
+# ENI2C low: EQ[3:1] (EQ0 is not bonded on the 32-pin package), FG[1:0], SW[1:0] tied high inside; all with 100k
+# pull-ups.  PRSNT# high (its 100k pull-up) = power-down, inputs 200k / outputs Hi-Z; no AUX or HPD pins at all.
+sym('PI3DPX1203B', 'U', 'CustomFootprints:Diodes_TQFN-32-1EP_3x6mm_P0.4mm',
+    'https://www.diodes.com/assets/Datasheets/PI3DPX1203B.pdf',
+    '8.1 Gbps 4-channel linear redriver, 3.3 V, transparent to link training (no AUX snoop).  Pin mode with ENI2C low: '
+    'EQ[3:1], FG[1:0] straps (100k pull-ups inside); PRSNT# high = power-down',
+    left=[('1', 'A0RX+', 'input'), ('2', 'A0RX-', 'input'), ('4', 'A1RX+', 'input'), ('5', 'A1RX-', 'input'),
+          ('7', 'A2RX+', 'input'), ('8', 'A2RX-', 'input'), ('10', 'A3RX+', 'input'), ('11', 'A3RX-', 'input'),
+          None, ('14', '~{PRSNT}', 'input'), ('15', 'ENI2C', 'input'), ('12', 'SDA', 'bidirectional'),
+          ('13', 'SCL', 'bidirectional')],
+    right=[('27', 'A0TX+', 'output'), ('26', 'A0TX-', 'output'), ('24', 'A1TX+', 'output'), ('23', 'A1TX-', 'output'),
+           ('21', 'A2TX+', 'output'), ('20', 'A2TX-', 'output'), ('18', 'A3TX+', 'output'), ('17', 'A3TX-', 'output'),
+           None, ('32', 'EQ3/AD3', 'input'), ('31', 'EQ2/AD2', 'input'), ('30', 'EQ1/AD1', 'input'),
+           ('29', 'FG1/~{I2C_RST}', 'input'), ('28', 'FG0', 'input'), ('16', 'NC', 'no_connect')],
+    # supply pins one by one (a hidden stack would join a global "VDD" net)
+    top=[('3', 'VDD', 'power_in'), ('6', 'VDD', 'power_in'), ('9', 'VDD', 'power_in'), ('19', 'VDD', 'power_in'),
+         ('22', 'VDD', 'power_in'), ('25', 'VDD', 'power_in')],
+    bottom=[('33', 'GND', 'power_in')],
+    width=20.32, lcsc='C2675180')
+
+# PI3HDX12311, 12 Gbps Type A (TMDS / FRL) hybrid redriver, X1-QFN2845-32 XEA 2.9 x 4.5 mm, 0.4 mm pitch, thermal pad 33
+# (PI3HDX12311.pdf DS46192 rev 4-2, pin configuration and description).  Flow-through: inputs A-D_RX on pins 1-11,
+# outputs A-D_TX on 17-27, channel D the TMDS clock (FRL lane 3), A-C data.  4-level straps EQLS/EQHS/FG/SW/MODE
+# (0 = GND, R = 68k to GND, F = open, 1 = VDD); N1SW[1:0] with 300k pull-downs.  HPD low > 2 ms = unplug mode (inputs
+# ~78k, outputs Hi-Z, its snooped SCDC state cleared); DDC_SCL/SDA only listen (LVCMOS, VDD + 0.3 V at most).
+sym('PI3HDX12311', 'U', 'CustomFootprints:Diodes_X1-QFN-32-1EP_2.9x4.5mm_P0.4mm',
+    'https://www.diodes.com/assets/Datasheets/PI3HDX12311.pdf',
+    '12 Gbps Type A hybrid redriver (TMDS limiting / linear, FRL linear), 3.3 V, inputs AC or DC coupled.  Pin strap '
+    'mode; DDC listener for the SCDC writes; HPD low > 2 ms = unplug mode',
+    left=[('1', 'A_RXP', 'input'), ('2', 'A_RXN', 'input'), ('4', 'B_RXP', 'input'), ('5', 'B_RXN', 'input'),
+          ('7', 'C_RXP', 'input'), ('8', 'C_RXN', 'input'), ('10', 'D_RXP', 'input'), ('11', 'D_RXN', 'input'),
+          None, ('19', 'HPD', 'input'), ('32', 'DDC_SCL', 'input'), ('31', 'DDC_SDA', 'input')],
+    right=[('27', 'A_TXP', 'output'), ('26', 'A_TXN', 'output'), ('24', 'B_TXP', 'output'), ('23', 'B_TXN', 'output'),
+           ('21', 'C_TXP', 'output'), ('20', 'C_TXN', 'output'), ('18', 'D_TXP', 'output'), ('17', 'D_TXN', 'output'),
+           None, ('12', 'EQLS', 'input'), ('13', 'EQHS', 'input'), ('28', 'FG', 'input'), ('15', 'SW', 'input'),
+           ('16', 'MODE', 'input'), ('25', 'N1SW0', 'input'), ('29', 'N1SW1', 'input')],
+    top=[('3', 'VDD', 'power_in'), ('6', 'VDD', 'power_in'), ('9', 'VDD', 'power_in'), ('22', 'VDD', 'power_in')],
+    bottom=[(['14', '30', '33'], 'GND', 'power_in')],
+    width=20.32, lcsc='C49454029')
+
+# TPS2552, current-limited power switch, SOT-23-6 DBV (tps2552.pdf pin functions, TPS2552 column).
+# EN is active-low; FAULT is active-low open-drain; ILIM sets current limit (15 k <= RILIM <= 232 k)
+sym('TPS2552', 'U', 'Package_TO_SOT_SMD:SOT-23-6',
+    'https://www.ti.com/lit/ds/symlink/tps2552.pdf',
+    'Current-limited USB power switch, 2.5-6.5 V, 1.0 A typical limit at 47 kOhm ILIM. EN active-low (logic low '
+    'turns on the switch); FAULT open-drain active-low.  Soft start built in',
+    left=[('1', 'IN', 'power_in'), ('3', 'EN', 'input')],
+    right=[('6', 'OUT', 'power_out'), ('4', '~{FAULT}', 'open_collector'), ('5', 'ILIM', 'passive')],
+    bottom=[('2', 'GND', 'power_in')],
+    width=12.7, lcsc='C55266')
+
+# TUSB320LAI, Type-C configuration channel controller, X2QFN-12 RWB (tusb320lai.pdf pin functions + figure 5-1)
+sym('TUSB320LAI', 'U', 'CustomFootprints:Texas_RWB0012A_X2QFN-12-1.6x1.6mm_P0.4mm',
+    'https://www.ti.com/lit/ds/symlink/tusb320lai.pdf',
+    'Type-C CC logic controller, Rd/Rp/DRP (2.7-5.0 V).  Built-in dead-battery Rd (5.1 kOhm) at 0 V.  ID (pin 9) '
+    'open-drain, asserted low when the port acts as source (DFP) and a device is attached.  EN_N (pin 11, active-low) '
+    'disabled.  Built-in 909 kOhm VBUS_DET series resistor input (pin 4)',
+    left=[('1', 'CC1', 'bidirectional'), ('2', 'CC2', 'bidirectional')],
+    right=[('8', 'SCL/OUT2', 'bidirectional'), ('7', 'SDA/OUT1', 'bidirectional')],
+    bottom=[('3', 'PORT', 'input'), ('4', 'VBUS_DET', 'input'), ('5', 'ADDR', 'input'), ('6', 'INT_N/OUT3', 'open_collector')],
+    top=[('12', 'VDD', 'power_in'), ('11', 'EN_N', 'input'), ('10', 'GND', 'power_in'), ('9', 'ID', 'open_collector')],
+    width=12.7, lcsc='C132554')
+
+# TS3USB221, 2-channel SPDT USB 2.0 switch, DRC package (10-pin VSON)
+sym('TS3USB221', 'U', 'Package_SON:Texas_DRC0010J',
+    'https://www.ti.com/lit/ds/symlink/ts3usb221.pdf',
+    '2-channel SPDT USB 2.0 switch.  D+/D- common (pins 7/8) muxed to 1D+/1D- (pins 1/2, S=L) or 2D+/2D- (pins 3/4, S=H).  '
+    'OE high = disconnect (low = on).  Port 1 = AT32F405 native USB; Port 2 = Port B',
+    left=[('1', '1D+', 'bidirectional'), ('2', '1D-', 'bidirectional')],
+    right=[('3', '2D+', 'bidirectional'), ('4', '2D-', 'bidirectional')],
+    top=[('10', 'VCC', 'power_in'), ('9', 'S', 'input'), ('6', 'OE', 'input')],
+    bottom=[('8', 'D+', 'bidirectional'), ('7', 'D-', 'bidirectional'), ('5', 'GND', 'power_in')],
+    width=12.7, lcsc='C324071')
+
+
 def main():
     lib = ['kicad_symbol_lib', ['version', '20251024'], ['generator', Q('kicad_symbol_editor')],
            ['generator_version', Q('10.0')]] + [build(s) for s in SYMBOLS]
@@ -212,3 +314,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

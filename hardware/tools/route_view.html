@@ -68,6 +68,7 @@
       <div class="kv">
         <span>stage</span><span id="stage">–</span>
         <span>net</span><span id="net">–</span>
+        <span>nets</span><span id="total">–</span>
         <span>attempts</span><span id="cnt">–</span>
         <span>copper</span><span id="copper">–</span>
         <span>elapsed</span><span id="elapsed">–</span>
@@ -318,6 +319,10 @@ function draw() {
 function setStatus(t) {
   $('stage').textContent = t.stage || '–';
   $('net').textContent = t.net || '–';
+  const rset = new Set();
+  for (const s of t.segs) if (s[6] >= 0) rset.add(s[6]);
+  for (const v of t.vias) if (v[2] >= 0) rset.add(v[2]);
+  $('total').textContent = t.total != null ? `${rset.size}/${t.total}` : '–';
   $('cnt').innerHTML = `<span class="ok">${t.ok} ok</span> · <span class="${t.failed ? 'bad' : ''}">${t.failed} failed</span>`;
   const n = [0, 1, 2].map(L => t.segs.filter(s => s[5] === L).length);
   $('copper').textContent = `F ${n[0]} · B ${n[1]} · In2 ${n[2]} segs, ${t.vias.length} vias`;

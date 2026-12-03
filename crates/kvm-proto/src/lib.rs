@@ -1,6 +1,7 @@
 //! Wire formats shared by both firmwares and the host software (software.md §6–§8).
 //!
 //! - [`link`]: the 72-byte SPI frame between the RP2354B and each AT32F405, its go-back-N ARQ and messages.
+//! - [`ext`]: the LINK bus to the extension devices (switch boxes, input devices, displays; link-protocol.md).
 //! - [`descset`]: the descriptor set the RP2354B sends to an AT32F405 (what a PC enumerates).
 //! - [`ctrl`]: the control protocol spoken over the vendor HID interface by `odkvmctl`.
 //! - [`rpimage`]: the RP2350 image metadata an RP2354B update image must carry, and the RP2354B's flash layout.
@@ -10,6 +11,7 @@
 pub mod crc;
 pub mod ctrl;
 pub mod descset;
+pub mod ext;
 pub mod link;
 pub mod modimage;
 pub mod rpimage;

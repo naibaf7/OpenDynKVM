@@ -18,16 +18,23 @@ power rails are sized for the 0.5 oz inner layer they partly run on (§5).
 Generate them from `hardware/` on the final board (the zip and `fab/` are not in git):
 
 ```sh
-uv run tools/make_fab.py
+uv run tools/make_fab.py [--board kvm|typeA|typeB]
+uv run tools/jlc_cpl_check.py --board kvm
 ```
+
+The gerbers are also not in git; the CPL is checked mechanically (not by eye) by `jlc_cpl_check.py`: it re-computes
+every row with `make_fab.py`'s own formula, then places the EasyEDA land pattern at that row and compares every
+pad against the board's copper pads. It passes the committed board: 290/290 KVM parts at worst 0.261 mm
+(the socket, whose correction residual is that size; marginal PASS, not a failure), 145/145 Type A and 143/143
+Type B, with the documented per-part residuals as the tolerance. Parts whose pad numbers differ between KiCad and EasyEDA (the USB-C connectors, the USB-A sockets, the MX hot-swap socket, the video receptacles, the side button) are checked by geometry instead of by pad number.
 
 | Upload | File | Content |
 |---|---|---|
-| PCB | `kvm_gerbers.zip` | 4 copper, 2 mask, 2 paste, 2 silkscreen, outline, plated + non-plated drill, job file (with the stack-up) |
-| BOM | `bom/jlcpcb_bom.csv` | 45 lines (0.19.0), every part with an LCSC number (with the Bluetooth module) |
-| CPL | `bom/jlcpcb_cpl.csv` | 269 parts: 222 top, 47 bottom (0.19.0: the six status LEDs and their caps are on the bottom), JLC rotation/offset corrections applied |
-| BOM, no Bluetooth | `bom/jlcpcb_bom_nobt.csv` | 44 lines: the module U1601 and its passives (Fit = BT) left out |
-| CPL, no Bluetooth | `bom/jlcpcb_cpl_nobt.csv` | 262 parts: 216 top, 46 bottom |
+| PCB | `kvm_gerbers.zip` (in `fab/kvm/`) | 4 copper, 2 mask, 2 paste, 2 silkscreen, outline, plated + non-plated drill, job file (with the stack-up) |
+| BOM | `bom/kvm/jlcpcb_bom.csv` | 45 lines (0.19.0), every part with an LCSC number (with the Bluetooth module) |
+| CPL | `bom/kvm/jlcpcb_cpl.csv` | 269 parts: 222 top, 47 bottom (0.19.0: the six status LEDs and their caps are on the bottom), JLC rotation/offset corrections applied |
+| BOM, no Bluetooth | `bom/kvm/jlcpcb_bom_nobt.csv` | 44 lines: the module U1601 and its passives (Fit = BT) left out |
+| CPL, no Bluetooth | `bom/kvm/jlcpcb_cpl_nobt.csv` | 262 parts: 216 top, 46 bottom |
 
 Upload one BOM/CPL pair.  Without the module the board works as 0.15.0 does: the firmware finds no module at boot and
 offers no Bluetooth (design.md §16); the module's pads and its antenna keep-out stay bare.

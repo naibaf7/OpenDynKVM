@@ -115,6 +115,35 @@
    }
   ]
  },
+ "C3662789": {
+  "footprint": "CustomFootprints:TI_RPW0010A_VQFN-HR-10_2x2mm_P0.45mm",
+  "easyeda": "VQFN-10_L2.0-W2.0-P0.45-TL",
+  "uuid": "262834a5342148ebb2da8f3848ec58ce",
+  "bottom": false,
+  "box": [
+   -1.01,
+   1.0,
+   -1.0,
+   1.0,
+   0.0,
+   1.0
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C3662789.step",
+    "offset": [
+     -0.0051,
+     0.0,
+     0.05
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ]
+ },
  "C39843328": {
   "footprint": "Package_DFN_QFN:QFN-80-1EP_10x10mm_P0.4mm_EP3.4x3.4mm",
   "easyeda": "QFN-80_L10.0-W10.0-P0.40-TL-EP3.4",
@@ -253,6 +282,267 @@
      0.0,
      0.0,
      180.0
+    ]
+   }
+  ]
+ },
+ "C406162": {
+  "footprint": "CustomFootprints:TC-1102N_C-DL-B",
+  "easyeda": "SW-TH_TC-1102N-C-DL-B",
+  "uuid": "e55d2495d5984c868331df41b19b0630",
+  "bottom": false,
+  "box": [
+   -4.2,
+   4.2,
+   -10.22,
+   2.63,
+   -3.9,
+   7.0
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C406162.step",
+    "offset": [
+     0.0,
+     -1.85,
+     7.0
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ]
+ },
+ "C43693991": {
+  "footprint": "CustomFootprints:TI_TQFN-40_6.0x3.0mm_P0.4mm",
+  "easyeda": "TQFN-40_L6.0-W3.0-P0.40-BL-EP",
+  "uuid": "cc1429d86b5e4da79caac31f2bf572b8",
+  "bottom": false,
+  "box": [
+   -3.0,
+   3.0,
+   -1.5,
+   1.5,
+   0.0,
+   0.76
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C43693991.step",
+    "offset": [
+     0.0,
+     0.0001,
+     0.02
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ]
+ },
+ "C7527520": {
+  "footprint": "CustomFootprints:Video_Receptacle_XDPF-0205-20S",
+  "easyeda": "HDMI-SMD_XDPF-0205-20S",
+  "uuid": "90790fd79b5a42c9a70d709809a6d031",
+  "bottom": false,
+  "box": [
+   -8.89,
+   8.89,
+   -9.89,
+   5.0,
+   -2.0,
+   6.75
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C7527520.step",
+    "offset": [
+     0.0025,
+     -1.2189,
+     9.1201
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ]
+ },
+ "C132554": {
+  "footprint": "CustomFootprints:Texas_RWB0012A_X2QFN-12-1.6x1.6mm_P0.4mm",
+  "easyeda": "X2QFN-12_L1.6-W1.6-P0.40-TL",
+  "uuid": "1b341723808e45ea90bc8e964704cc30",
+  "bottom": false,
+  "box": [
+   -0.8,
+   0.8,
+   -0.8,
+   0.8,
+   0.0,
+   0.4
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C132554.step",
+    "offset": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ]
+ },
+ "C324071": {
+  "footprint": "Package_SON:Texas_DRC0010J",
+  "easyeda": "VSON-10_L3.0-W3.0-P0.50-TL-EP_TPS62410DRCR",
+  "uuid": "8dabb9c4812942d9a9738a1b03d26cd4",
+  "bottom": false,
+  "box": [
+   -1.51,
+   1.51,
+   -1.51,
+   1.51,
+   0.0,
+   0.61
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C324071.step",
+    "offset": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     90.0
+    ]
+   }
+  ]
+ },
+ "C5151728": {
+  "footprint": "CustomFootprints:Video_Receptacle_A19F-S-D",
+  "easyeda": "HDMI-SMD_FHD22-FSB300K6M",
+  "uuid": "6608a32dbfcf4d81b3e1999a52b55b89",
+  "bottom": false,
+  "box": [
+   -7.5,
+   7.5,
+   -7.97,
+   3.88,
+   -1.7,
+   6.14
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C5151728.step",
+    "offset": [
+     0.0,
+     -2.05,
+     3.355
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ]
+ },
+ "C2675180": {
+  "footprint": "CustomFootprints:Diodes_TQFN-32-1EP_3x6mm_P0.4mm",
+  "easyeda": "TQFN-32_L6.0-W3.0-P0.40-TL-EP",
+  "uuid": "9e42a475163742e4a42737959418d305",
+  "bottom": false,
+  "box": [
+   -1.5,
+   1.5,
+   -3.0,
+   3.0,
+   0.0,
+   0.75
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C2675180.step",
+    "offset": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ]
+ },
+ "C49454029": {
+  "footprint": "CustomFootprints:Diodes_X1-QFN-32-1EP_2.9x4.5mm_P0.4mm",
+  "easyeda": "QFN-32_L4.5-W2.9-P0.40-TL-EP_PI2DPX1217XUAEX",
+  "uuid": "0e0764c5a4fc4394bbef2c578f8f84f8",
+  "bottom": false,
+  "box": [
+   -1.46,
+   1.46,
+   -2.26,
+   2.26,
+   0.0,
+   0.37
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C49454029.step",
+    "offset": [
+     0.0,
+     0.0,
+     0.01
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ]
+ },
+ "C48260": {
+  "footprint": "Package_SON:Texas_DPY0002A_0.6x1mm_P0.65mm",
+  "easyeda": "X1SON-2_L1.0-W0.6-P0.65-BI-1",
+  "uuid": "f6b37c6d5ddb4dd6a33fc5b67c867f96",
+  "bottom": false,
+  "box": [
+   -0.51,
+   0.51,
+   -0.31,
+   0.31,
+   0.0,
+   0.39
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C48260.step",
+    "offset": [
+     0.0001,
+     0.0001,
+     0.02
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     0.0
     ]
    }
   ]

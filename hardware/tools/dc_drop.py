@@ -15,7 +15,7 @@ Load case: the SOURCE pads sit at 0 V and every SINK draws its current at the sa
     an inner-layer segment the internal chart (k = 0.024) is printed too: it assumes a trace with no copper around
     it and wildly overstates one that runs inside a plane layer (IPC-2152), so it is an upper bound, not an estimate.
 
-Run from hardware/:   uv run tools/dc_drop.py NET SOURCE SINK[=AMPS] ... [--outer UM] [--inner UM] [--top N]
+Run from hardware/:   uv run tools/dc_drop.py NET SOURCE SINK[=AMPS] ... [--outer UM] [--inner UM] [--top N] [--board NAME]
   SOURCE  comma list of REF.PIN, tied together (e.g. U402.1,U402.8: the TPS2121's OUT pins)
   SINK    REF (all its pads on NET, tied) or a comma list of REF.PIN; AMPS defaults to 1
 Example (jlcpcb.md, copper weight; three front ports at 0.5 A and the 3.3 V buck at 0.5 A):
@@ -45,7 +45,12 @@ IPC_K = {'outer': 0.048, 'inner': 0.024}
 
 
 def args():
+    global PCB
     a = sys.argv[1:]
+    if '--board' in a:                  # another board of this repo (a switch box: --board typeB), as route.py takes it
+        i = a.index('--board')
+        PCB = os.path.join(HERE, f'{a[i + 1]}.kicad_pcb')
+        del a[i:i + 2]
     opts = {'--outer': None, '--inner': None, '--top': '8'}
     for o in list(opts):
         if o in a:

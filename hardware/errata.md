@@ -10,6 +10,7 @@ has to stay in the firmware.
 | [E1](#e1-dd-crossed-between-the-rp2354b-and-hub-0) | D+/D− crossed between the RP2354B and Hub-0 | 0.8.0 – 0.12.0 | RP2354B firmware swaps the pair in its USB PHY | 0.15.0 (designed, not yet ordered) |
 | [E2](#e2-the-service-port-needs-svc_sel-held-high-by-hand) | The service port needs SVC_SEL held high by hand: R510 (100k) loses to the RP2350's pad pull-down | 0.8.0 – 0.16.0 | Firmware updates over a PC port; for the boot ROM, bridge R510 or fit 10k | 0.17.0 (designed, not yet ordered) |
 | [E3](#e3-the-side-leds-shine-into-the-board) | The five side LEDs shine into the board, not out of the front edge | every board up to 0.16.0 | None (the light still shows, dimmer, around the parts) | 0.17.0 (designed, not yet ordered) |
+| [E4](#e4-vbus-spikes-on-pc1-and-pc2-can-exceed-the-lm66200s-rating) | Hot-plug spikes on PC1 / PC2 VBUS can exceed the LM66200's 6 V absolute maximum | every board up to 0.19.0 | Prefer USB-C to USB-C cables to the PCs; no firmware workaround | 0.20.0 (designed, not yet ordered) |
 
 ## E1: D+/D− crossed between the RP2354B and Hub-0
 
@@ -322,3 +323,62 @@ brightness setting.
   0 unrouted nets). DRC with schematic parity, `check_copper.py`, `check_spacing.py`, `check_aux.py` and
   `check_usb_si.py` pass; the USB pairs come out as on 0.16.0, and the +5 V feed drops 85 / 74 / 54 mV at the
   USB-rated load (0.16.0: 84 / 74 / 49 mV). Live view and numbers: [debug/v17-full/](debug/v17-full/).
+
+## E4: VBUS spikes on PC1 and PC2 can exceed the LM66200's rating
+
+**Affects:** every board up to 0.19.0. The LM66200 (U401) has been the PC1/PC2 OR since
+the first design (2026-10-22); 0.12.0 is the board that was ordered. Found on 2026-11-30 by review and simulation; not
+yet seen on a board.
+
+### What is wrong
+
+- **The part:** the LM66200 takes PC1's and PC2's VBUS straight from the connectors on VIN1/VIN2. Every pin is rated
+  6 V absolute maximum, 5.5 V operating (lm66200.pdf §6.1, §6.3).
+- **What protects it:** at each PC connector an SMF5.0A (D102 / D202), the USBLC6's VBUS pin and 1 µF, and another
+  1 µF at the mux pin. That cannot keep it under 6 V.
+  - The SMF5.0A stands off 5.0 V and starts to conduct only at its breakdown, 6.4–7.07 V. It clamps at 9.2 V at
+    21.7 A.
+  - No TVS that stands off a 5.25 V rail holds a 6 V part.
+- **The event: a cable whose VBUS is already live** is plugged into PC1 or PC2.
+  - This happens with an A-to-C cable on a USB-A port, which keeps VBUS on, or a hub or charger that does the same.
+  - The 5 V step meets the cable's inductance and about 2 µF of ceramic, an under-damped LC that overshoots.
+  - Simulated in ngspice with a 5.25 V source, 0.5–2 µH and 0.1–0.3 Ω of cable, and the two 0402 1 µF at 60 % of
+    their value under DC bias. The LM66200's input peaks at **6.7–7.9 V** with the SMF5.0A and 6.8–9.3 V without it.
+    The model is [debug/v20-vbus-protection/hotplug.py](debug/v20-vbus-protection/hotplug.py).
+  - Damping within USB's 10 µF input limit got it no lower than 7.07 V (5 µF + 1 Ω at the connector).
+  - A PC's USB-C port does not do this: it switches VBUS on only after it has seen the KVM's Rd, and with a ramp.
+- **Overvoltage that lasts is not stopped before the LM66200 either.**
+  - The TPS2121's cut-off watches VBUS_PCS, behind the LM66200 (OV2). A faulty source above 6 V on a PC port reaches
+    the LM66200 anyway, and the SMF5.0A carries it until it fails.
+  - The OV dividers (47k/10k) trip at VREF × 5.7. With VREF at 1.01–1.10 V that is 5.76–6.27 V, so up to 6.27 V can
+    reach +5V (TLV62569: 6 V absolute maximum).
+
+### Effect
+
+- **Each such hot-plug takes the LM66200 1–2 V past its absolute maximum for a few microseconds.** One event need not
+  harm it, but the datasheet promises nothing there.
+- **Damage would show in one of two ways:**
+  - a PC that no longer powers the KVM (a channel open);
+  - PC1's and PC2's VBUS joined (a channel shorted), so one PC's port feeds the other's.
+- **The PWR/SERVICE port is not affected:** it lands on the TPS2121's IN1, rated 24 V.
+
+### Workaround
+
+- **Connect the PCs with USB-C to USB-C cables** wherever the PC has a USB-C port.
+- **On a USB-A port, plug the cable in while the port's power is off,** if the PC switches it off (shut down).
+  Don't replug it over and over while it is live.
+- **Powering the KVM from PWR/SERVICE does not help:** the PC ports' VBUS still lands on the LM66200.
+- **Firmware:** nothing it can do.
+
+### Fix in 0.20.0
+
+- **U401 is a TPS2121** (`kvm/board.py` block 4), rated 24 V on IN1/IN2/OUT. The same hot-plug leaves about 16 V of
+  margin, and its own OV1/OV2 cut off each PC input.
+  - It is configured like the main mux U402 (XCOMP): PC1 while it is above 0.853 × PC2, PC2 otherwise or when PC1 is
+    absent, with the 5 µs fast switchover.
+  - The VCOMP mode ("the higher input wins") was rejected for two reasons. It switches in 100 µs and only once the
+    falling input is 0–600 mV below the other. And two near-equal PCs could swap back and forth on their own cable drop.
+- **OV dividers are 22k/5.1k** on all four TPS2121 inputs, cutting off at 5.37–5.85 V: above USB 2.0's 5.25 V, under
+  the 6 V of the parts on +5V.
+- **0.20.0's first draft also had an LM66100 (6 V) on the new LINK port's VBUS.** That is now a TPS259472A eFuse,
+  whose output is rated 21–28 V (design.md, 0.20.0 changes).
