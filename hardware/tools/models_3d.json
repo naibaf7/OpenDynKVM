@@ -546,5 +546,63 @@
     ]
    }
   ]
+ },
+ "C106794": {
+  "footprint": "CustomFootprints:TI_USON-10_2.5x1.0mm_P0.5mm",
+  "easyeda": "USON-10_L2.5-W1.0-P0.50-BL",
+  "uuid": "df0eca6a71854020b6cf420855c3797f",
+  "bottom": false,
+  "box": [
+   -1.25,
+   1.25,
+   -0.51,
+   0.51,
+   0.0,
+   0.61
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C106794.step",
+    "offset": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     270.0
+    ]
+   }
+  ]
+ },
+ "C138714": {
+  "footprint": "CustomFootprints:TI_USON-10_2.5x1.0mm_P0.5mm",
+  "easyeda": "USON-10_L2.5-W1.0-P0.50-BL",
+  "uuid": "df0eca6a71854020b6cf420855c3797f",
+  "bottom": false,
+  "box": [
+   -1.25,
+   1.25,
+   -0.51,
+   0.51,
+   0.0,
+   0.61
+  ],
+  "models": [
+   {
+    "file": "${KIPRJMOD}/3dmodels/C138714.step",
+    "offset": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "rotate": [
+     0.0,
+     0.0,
+     270.0
+    ]
+   }
+  ]
  }
 }

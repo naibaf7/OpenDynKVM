@@ -648,5 +648,25 @@
   "rms_mm": 0.1225,
   "matched_by": "number",
   "note": ""
+ },
+ "C106794": {
+  "footprint": "TI_USON-10_2.5x1.0mm_P0.5mm",
+  "easyeda": "USON-10_L2.5-W1.0-P0.50-BL",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0,
+  "matched_by": "number",
+  "note": ""
+ },
+ "C138714": {
+  "footprint": "TI_USON-10_2.5x1.0mm_P0.5mm",
+  "easyeda": "USON-10_L2.5-W1.0-P0.50-BL",
+  "theta": 0,
+  "dx": 0.0,
+  "dy": 0.0,
+  "rms_mm": 0.0,
+  "matched_by": "number",
+  "note": ""
  }
 }

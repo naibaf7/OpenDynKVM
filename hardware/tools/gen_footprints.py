@@ -64,6 +64,11 @@ FROM_EASYEDA = {
     # (X-TC-1102N-C-DL-B rev A1) and EasyEDA's 3D model put the legs 2.70 mm behind; both holes take 0.2 mm.
     'TC-1102N_C-DL-B': ('C406162', 'TC-1102N-C-DL-B right-angle 6x6 mm tactile switch with bracket, through-hole; '
                         'JLC land pattern', None),
+    # The boxes' video ESD (2026-12-03): TI DQA USON-10, 2.5 x 1.0 mm, 0.5 mm pitch - TPD4E02B04 (C106794) on the lanes
+    # and TPD4E05U06 (C138714) on the sidebands, the same package.  Pins 1-5 on one long side (IO1 IO2 GND IO3 IO4),
+    # 10-6 opposite them (NC NC GND NC NC): the lanes run straight across, pin 1 to pin 10 (flow-through).
+    'TI_USON-10_2.5x1.0mm_P0.5mm': ('C106794', 'TI DQA USON-10 2.5 x 1.0 mm, 0.5 mm pitch, flow-through (TPD4E02B04 / '
+                     'TPD4E05U06); JLC land pattern', (2.5, 1.0)),
     'Diodes_X1-QFN-32-1EP_2.9x4.5mm_P0.4mm': ('C49454029', 'Diodes XEA32 X1-QFN2845-32 2.9 x 4.5 mm, 0.4 mm pitch, thermal '
                      'pad 1.75 x 3.4 mm (PI3HDX12311XEAEX); JLC land pattern', None),
 }
@@ -110,6 +115,13 @@ def add_rect(fp, layer, x0, y0, x1, y1, w):
         add_line(fp, layer, a, b, w)
 
 
+# Courtyard margin per footprint where the default 0.25 mm (IPC nominal) is too much: the boxes' video ESD sits in a
+# row of four behind each receptacle's pad row, 3.0 mm apart and as close to the pads as it can (2026-12-03), so the
+# ESD and both receptacles take IPC's least-density 0.1 mm.
+CRTYD_MARGIN = {'TI_USON-10_2.5x1.0mm_P0.5mm': 0.1, 'Video_Receptacle_A19F-S-D': 0.1,
+                'Video_Receptacle_XDPF-0205-20S': 0.1}
+
+
 def finish(fp, name, desc, extent, body=None):
     """Reference/value text, fab body, courtyard around pads + body."""
     x0, y0, x1, y1 = extent
@@ -117,7 +129,7 @@ def finish(fp, name, desc, extent, body=None):
         bx0, by0, bx1, by1 = body
         add_rect(fp, pcbnew.F_Fab, bx0, by0, bx1, by1, 0.1)
         x0, y0, x1, y1 = min(x0, bx0), min(y0, by0), max(x1, bx1), max(y1, by1)
-    c = 0.25
+    c = CRTYD_MARGIN.get(name, 0.25)
     cx0, cy0, cx1, cy1 = [round(v / 0.05) * 0.05 for v in (x0 - c, y0 - c, x1 + c, y1 + c)]
     add_rect(fp, pcbnew.F_CrtYd, cx0, cy0, cx1, cy1, 0.05)
     fp.SetFPID(pcbnew.LIB_ID('CustomFootprints', name))

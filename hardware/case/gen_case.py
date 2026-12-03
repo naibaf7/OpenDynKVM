@@ -110,10 +110,12 @@ TOP_PARTS = {                   # footprint name prefix: height above the board 
     'Video_Receptacle_XDPF-0205-20S': 6.75, 'Video_Receptacle_A19F-S-D': 6.15, 'TC-1102N_C-DL-B': 7.0,
     'Diodes_TQFN-32-1EP_3x6mm': 0.8, 'Diodes_X1-QFN-32-1EP': 0.4, 'TI_TQFN-40_6.0x3.0mm': 0.8,
     'Texas_DRC0010J': 0.65, 'Texas_DPY0002A': 0.4, 'Fuse_0805': 1.0,
+    'TI_USON-10_2.5x1.0mm': 0.65,  # the boxes' video ESD (TPD4E02B04 / TPD4E05U06, DQA: 0.6 max; JLC's model 0.61)
 }
 UNDER_PARTS = {                 # on the bottom side
     'LED_SK6812MINI-E': 2.0, 'LED_SK6812SIDE-A': 2.0, 'C_0402': 0.6, 'C_0603': 0.9, 'R_0402': 0.4,
     'D_SOD-323': 1.2, 'TestPoint': 0.0, 'Texas_DPY0002A': 0.4,
+    'SOT-23': 1.45,               # Type A's PC C HPD FET (Q403), on the bottom since 2026-12-03
 }
 LEADS = {'USB_A_Molex_67643': 2.5,            # through-hole leads under the board
          'TC-1102N_C-DL-B': 2.4, 'Video_Receptacle_XDPF-0205-20S': 0.45, 'Video_Receptacle_A19F-S-D': 0.15}

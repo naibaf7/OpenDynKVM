@@ -923,8 +923,11 @@ def main():
     shutil.rmtree(fab, ignore_errors=True)
     os.makedirs(fab)
     layers = 'F.Cu,In1.Cu,In2.Cu,B.Cu,F.Paste,B.Paste,F.Silkscreen,B.Silkscreen,F.Mask,B.Mask,Edge.Cuts'
+    src, tmpdir = make_fab.dnp_paste_free(check, out)      # no stencil openings on the DNP parts' pads
     subprocess.run(['kicad-cli', 'pcb', 'export', 'gerbers', '--use-drill-file-origin', '-l', layers,
-                    '-o', fab + '/', out], check=True, capture_output=True)
+                    '-o', fab + '/', src], check=True, capture_output=True)
+    if tmpdir:
+        shutil.rmtree(tmpdir, ignore_errors=True)
     subprocess.run(['kicad-cli', 'pcb', 'export', 'drill', '--drill-origin', 'plot', '--excellon-separate-th',
                     '-o', fab + '/', out], check=True, capture_output=True)
     shutil.make_archive(os.path.join(HERE, f'{spec["name"]}_gerbers'), 'zip', fab)

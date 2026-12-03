@@ -27,6 +27,7 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
 
 import pcbnew
 
@@ -48,6 +49,28 @@ def on_bottom(fp):
         return True
     pads = [p for p in fp.Pads() if p.GetAttribute() != pcbnew.PAD_ATTRIB_NPTH]
     return bool(pads) and not any(p.IsOnLayer(pcbnew.F_Cu) for p in pads)
+
+
+def dnp_paste_free(board, pcb):
+    """The file to plot the gerbers from: ``pcb`` itself, or - when the board has DNP footprints (Type A's redriver
+    strap pads) - a copy with the paste taken off their pads, in a temporary directory (returned too, for removal).
+    KiCad 10 still plots a DNP footprint's paste (measured on Type A: 814 paste flashes with or without the DNP flag,
+    802 with the six parts' paste removed); the stencil must leave no solder on pads nothing is placed on.  Changes
+    ``board`` (the loaded copy)."""
+    dnp = [fp for fp in board.GetFootprints() if fp.IsDNP()]
+    if not dnp:
+        return pcb, None
+    tmpdir = tempfile.mkdtemp()
+    src = os.path.join(tmpdir, os.path.basename(pcb))
+    for fp in dnp:
+        for pad in fp.Pads():
+            ls = pad.GetLayerSet()
+            ls.RemoveLayer(pcbnew.F_Paste)
+            ls.RemoveLayer(pcbnew.B_Paste)
+            pad.SetLayerSet(ls)
+    pcbnew.SaveBoard(src, board)
+    print(f'gerbers: paste off the pads of {len(dnp)} DNP parts ({" ".join(sorted((f.GetReference() for f in dnp), key=natural))})')
+    return src, tmpdir
 
 
 def jlc_place(fp, lcsc, corr):
@@ -147,8 +170,11 @@ def main():
     shutil.rmtree(FABDIR, ignore_errors=True)
     os.makedirs(FABDIR)
     layers = 'F.Cu,In1.Cu,In2.Cu,B.Cu,F.Paste,B.Paste,F.Silkscreen,B.Silkscreen,F.Mask,B.Mask,Edge.Cuts'   # B.Paste: bottom stencil
+    src, tmpdir = dnp_paste_free(board, PCB)
     subprocess.run(['kicad-cli', 'pcb', 'export', 'gerbers', '--use-drill-file-origin', '-l', layers,
-                    '-o', FABDIR + '/', PCB], check=True)
+                    '-o', FABDIR + '/', src], check=True)
+    if tmpdir:
+        shutil.rmtree(tmpdir, ignore_errors=True)
     subprocess.run(['kicad-cli', 'pcb', 'export', 'drill', '--drill-origin', 'plot', '--excellon-separate-th',
                     '-o', FABDIR + '/', PCB], check=True)
     shutil.make_archive(os.path.join(HERE, f'{name}_gerbers'), 'zip', FABDIR)

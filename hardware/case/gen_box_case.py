@@ -69,7 +69,9 @@ BUTTON_SLOT = 3.6               # slot width round it
 
 # ── Posts and pins ──────────────────────────────────────────────────────────────────────────────────────────────────
 POST_R = 3.2                    # the two posts: Type B's DP shell legs are 3.65 mm from each hole's centre
-SUPPORT_PINS = ((166.0, 115.5), (165.5, 140.0), (144.0, 126.0))   # KiCad x, y: under the east half, clear on both
+SUPPORT_PINS = ((164.5, 112.5), (165.5, 140.0), (144.0, 126.0))   # KiCad x, y: under the east half, clear on both
+# (pin 1 3.35 mm north-west of (166.0, 115.5) since 2026-12-03: Type A's PC C HPD FET Q403 moved under the board there,
+#  off the deeper sideband row; this is the nearest spot clear of both boards' underside parts and pads)
 SUPPORT_D = 4.0
 CLEAR = 0.3                     # posts and pins to the underside's parts and through-hole pads
 SPACER_CLEAR = 0.0              # spacers to the top's courtyards (the KVM case wants 0.2): Type B's DP receptacles'

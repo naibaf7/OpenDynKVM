@@ -10,6 +10,7 @@ board.py, which imports this as its base.
 Positions are in mm, board origin (100, 100), same as Type B / Type A.
 """
 
+import math
 import os
 from types import SimpleNamespace
 
@@ -22,7 +23,7 @@ X1, Y1 = X0 + W, Y0 + H
 EDGE_MIN = 1.0
 GAP = 0.35
 HW_VERSION = '0.1.0'
-VERSION_AT = (159.6, 116.5)   # 2026-12-02: from (166.5, 116.5), where Type A's PC C HPD FET sits now; free on both boxes
+VERSION_AT = (159.6, 118.0)   # 2026-12-03: 1.5 mm south (was 116.5), off PC C's video ESD row; from (166.5, 116.5) on 2026-12-02 (Type A's PC C HPD FET); free on both boxes
 
 # -- shared south-edge / east-side geometry -------------------------------------------------
 USB_C_S_Y = 160.50   # rot 0, face flush at y = 164 (courtyard 9.5 mm deep)
@@ -205,10 +206,13 @@ class BoardLib:
         self._counters[key] = self._counters.get(key, 0) + 1
         return f'{prefix}{self._block[0] * 100 + self._counters[key]}'
 
-    def part(self, prefix, lib_id, value, fp, pins, rot=0, unit=1, lcsc='', mpn='', in_bom=True, refdes=None):
+    def part(self, prefix, lib_id, value, fp, pins, rot=0, unit=1, lcsc='', mpn='', in_bom=True, refdes=None,
+             dnp=False):
+        """dnp: a footprint left unfitted (2026-12-03, the redriver's strap pads): out of the BOM and the placement
+        files, marked DNP on the schematic and the board, and its pads get no paste (tools/gen_pcb.py DNP)."""
         r = refdes or self.ref(prefix)
         self.parts.append(dict(ref=r, lib_id=lib_id, value=value, fp=fp, rot=rot, unit=unit, pins=pins,
-                              lcsc=lcsc, mpn=mpn, in_bom=in_bom, block=self._block[0], fit=None))
+                              lcsc=lcsc, mpn=mpn, in_bom=in_bom and not dnp, block=self._block[0], fit=None, dnp=dnp))
         return r
 
     def R(self, value, n1, n2):
@@ -323,27 +327,50 @@ class BoardLib:
           * The input: a power-only USB-C sink - VBUS, Rd 5.1k on each CC (a charger gives 5 V, up to 3 A), D+/D- not
             connected, so a charger's D+/D- short (BC1.2) never reaches the LINK bus (analysis 1.1).  SMF5.0A and 10 uF
             on VBUS as on the ports; no CC clamp (CC only sees two 5.1k to GND).
-          * TPS2121 #2: IN1 = VBUS_PWR, IN2 = SYS_IN (TPS2121 #1's output, the chain), OUT = SYS_5V.  VREF priority mode
-            (CP2 to GND): IN1 while PR1 >= VREF, i.e. VBUS_PWR above 1.06 V x 45/12 = 3.98 V (3.79-4.12 V); below that,
-            or with nothing plugged in (under its UVLO), SYS_IN.  OV1 cuts the input off above 5.37-5.85 V like every
-            port; OV2 to GND (SYS_IN has its cut-off at the ports already).  ILM 47k = 2.4 A, SS 100 nF, ST open.
+          * TPS2121 #2: IN1 = VBUS_PWR, IN2 = SYS_IN (TPS2121 #1's output, the chain), OUT = SYS_5V.  XCOMP mode, set up
+            like the KVM's U402 (2026-12-03): PR1 = VBUS_PWR x 10/32 (22k/10k), CP2 = SYS_IN x 12/45 (33k/12k), so the
+            box's own supply wins while VBUS_PWR > 0.853 x SYS_IN (4.0 V against a 4.7 V chain), and when it is pulled
+            the mux falls back to SYS_IN with the 5 us fast switchover (t_FSW, needs CP2 >= VREF: SYS_IN above
+            3.79-4.12 V).  Until then CP2 was tied to GND (VREF mode): SYS_5V sagged with VBUS_PWR to about 3.9 V and
+            then had no supply for up to 100 us (t_SW), the failure analysis.md #2 found on the KVM.  With no chain (or
+            one under 3.8-4.1 V, CP2 < VREF) it is VREF mode on PR1: VBUS_PWR above 3.23-3.52 V.  OV1 cuts the input
+            off above 5.37-5.85 V like every port; OV2 to GND (SYS_IN has its cut-off at the ports already).  ILM 47k =
+            2.4 A, SS 100 nF, ST open.
         Returns the references the placement needs (a namespace)."""
         jack = self.usb_c('VBUS_PWR', 'CC1_PWR', 'CC2_PWR', None, None)
         rd = [self.R('5.1k', 'CC1_PWR', 'GND'), self.R('5.1k', 'CC2_PWR', 'GND')]
         tvs = self.vbus_tvs('VBUS_PWR')
         bulk = self.C('10uF', 'VBUS_PWR')                  # with the 1 uF below: 11 uF, USB's 10 uF at plug-in
         pmux = self.part('U', 'KVM:TPS2121RUX', 'TPS2121', 'CustomFootprints:TI_RUX0012A_VQFN-HR-12_2x2.5mm_P0.5mm',
-                         {'7': 'VBUS_PWR', '2': 'SYS_IN', '1': 'SYS_5V', '8': 'SYS_5V', '6': 'PR1_PWR', '3': 'GND',
+                         {'7': 'VBUS_PWR', '2': 'SYS_IN', '1': 'SYS_5V', '8': 'SYS_5V', '6': 'PR1_PWR', '3': 'CP2_PWR',
                           '5': 'OV1_PWR', '4': 'GND', '9': None, '10': 'ILM_PWR', '11': 'SS_PWR', '12': 'GND'},
                          lcsc='C485916', mpn='TPS2121RUXR')
         cin = [self.C('1uF', 'VBUS_PWR'), self.C('1uF', 'SYS_IN')]
-        pr1 = (self.R('33k', 'VBUS_PWR', 'PR1_PWR'), self.R('12k', 'PR1_PWR', 'GND'))    # PR1 = VBUS_PWR x 12/45
+        pr1 = (self.R('22k', 'VBUS_PWR', 'PR1_PWR'), self.R('10k', 'PR1_PWR', 'GND'))    # PR1 = VBUS_PWR x 10/32
         ov1 = (self.R('22k', 'VBUS_PWR', 'OV1_PWR'), self.R('5.1k', 'OV1_PWR', 'GND'))   # cut-off VREF x 27.1/5.1
         ilm = self.R('47k', 'ILM_PWR', 'GND')
         ss = self.C('100nF', 'SS_PWR')
         cout = self.C('1uF', 'SYS_5V')
+        # last, so the block's earlier references stay put (R908 / R909)
+        cp2 = (self.R('33k', 'SYS_IN', 'CP2_PWR'), self.R('12k', 'CP2_PWR', 'GND'))      # CP2 = SYS_IN x 12/45
         return SimpleNamespace(JACK=jack, RD=rd, TVS=tvs, BULK=bulk, PMUX=pmux, CIN=cin, PR1=pr1, OV1=ov1, ILM=ilm,
-                               SS=ss, COUT=cout)
+                               SS=ss, COUT=cout, CP2=cp2)
+
+    def video_esd(self, kind, rec_pins):
+        """The video ESD behind one receptacle (2026-12-03, see VIDEO ESD below): three TPD4E02B04 on the lanes and a
+        TPD4E05U06 on the sideband lines.  rec_pins: the receptacle's pin -> net map.  Returns [(ref, centre slot)]."""
+        g = REC_GEOM[kind]
+        out = []
+        packs = [(c, ESD_LANE) for c in ESD_LANE_SLOTS] + ([(g['side_slot'], ESD_SIDE)] if g['side_slot'] else [])
+        for c, part in packs:
+            pins = {}
+            for j, pin in zip(range(-2, 3), (5, 4, 3, 2, 1)):
+                if pin == 3:
+                    pins['3'] = pins['8'] = 'GND'
+                else:
+                    pins[str(pin)] = pins[str(11 - pin)] = esd_slot_net(rec_pins, c + j, g['spare'])
+            out.append((self.part('U', part[0], part[1], ESD_FP, pins, lcsc=part[2], mpn=part[3]), c))
+        return out
 
     def mounting_holes(self):
         """The two M3 mounting holes (HOLE_FP at HOLE_POS), out of the BOM like the KVM's.  Returns their refs."""
@@ -517,6 +544,7 @@ U701_POS = (166.0, 134.75, 0)       # the LED's 5 V data buffer (2026-12-02): no
                                     # the SWD Tag-Connect (y <= 132.5) and the LED, next to the AT32's LED_DATA - its line to the
                                     # LED no longer crosses the south-east corner the power input's rails run through
 U901_POS = (160.75, 150.2, 270)     # TPS2121 #2, between Port B's macro and the button: IN2 (SYS_IN) west, IN1 east
+PWR_CP2_POS = ((158.9, 150.35, 90, 'B'), (157.7, 150.35, 90, 'B'))     # its CP2 divider: the 33k from SYS_IN, the 12k
 
 
 
@@ -566,6 +594,9 @@ def east_placement(pp, ic, pw):
         pw.SS: (160.3, 147.55, 0), pw.ILM: (162.15, 146.6, 90),
         pw.PR1[0]: (159.2, 152.6, 0, 'B'), pw.PR1[1]: (161.5, 152.6, 0, 'B'),
         pw.OV1[0]: (159.2, 153.95, 0, 'B'), pw.OV1[1]: (161.5, 153.95, 0, 'B'),
+        # the CP2 divider (2026-12-03, XCOMP mode): on B.Cu under the SYS_IN / SYS_5V 1 uF, between SYS_IN and the
+        # chip's south-west pin 3, tap pads south towards the via that takes CP2 up to the pin (court_taps)
+        pw.CP2[0]: PWR_CP2_POS[0], pw.CP2[1]: PWR_CP2_POS[1],
         'D701': LED_POS, 'SW701': BTN_POS,
         'R701': (165.5, 137.95, 0),     # the LED's 100R, between its buffer (U701_POS) and the LED
     }
@@ -590,6 +621,7 @@ POWER_CURRENT = {'SYS_5V': 2.4, 'SYS_IN': 2.4, 'VBUS_A': 2.4, 'VBUS_B': 2.4, 'VB
 # thin branches, not rail-wide spurs (2026-12-01): VBUS's 909k detect resistors and the TPS2121's divider taps, SYS_5V's
 # logic loads (the CC controllers, the ID pull-ups, the LED and its buffer)
 LIGHT_LOADS = {'VBUS_A': ('R101', 'R201', 'R205'), 'VBUS_B': ('R801', 'R203', 'R207'), 'VBUS_PWR': ('R903', 'R905'),
+               'SYS_IN': ('R908',),                                         # U901's CP2 divider (2026-12-03)
                'SYS_5V': ('D105', 'D805', 'D701', 'U701', 'C701', 'C702')}   # D105 / D805: the CC controllers' supply
 # The power section (2026-12-02): everything south of the AT32 court's passive row and east of the buck - the TPS2121
 # court, the buck, the USB interconnect, both USB-C port macros, the power input, the LED and the button.  A box's
@@ -737,7 +769,22 @@ def court_taps():
             k = abs(p - y)
             path = [seg(vx, y, vx - k, p), seg(vx - k, p, ex, p)]
         out.append((net, link + path))
-    return out
+    return out + pwr_cp2_tap()
+
+
+def pwr_cp2_tap():
+    """U901's CP2 (2026-12-03, XCOMP mode): pin 3, the south-west corner of its south row, down out of its pad on F.Cu
+    and west to a via 0.7 mm in front of the row - clear of SYS_IN's pin 2 and its 1 uF (C903) on F.Cu and of the PR1
+    row's pads on B.Cu (0.2 mm) - then on B.Cu up to the 33k's tap pad and across to the 12k's (PWR_CP2_POS).  Pin 4
+    (GND), which used to share pin 3's GND via, gets its own from the router."""
+    seg = lambda x0, y0, x1, y1, L: ('seg', (round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3), 0.15, L))
+    px, py = U901_POS[0] - 0.75, U901_POS[1] + 1.15                     # pin 3's pad centre (160.0, 151.35)
+    vx, vy = px - 0.7, py + 0.45                                        # the via (159.3, 151.8)
+    (tx, ty), x12 = (PWR_CP2_POS[0][0], PWR_CP2_POS[0][1] + 0.51), PWR_CP2_POS[1][0]   # the taps, south pads
+    return [('CP2_PWR', [seg(px, py + 0.15, px - 0.3, vy, 0), seg(px - 0.3, vy, vx, vy, 0),
+                         ('via', (round(vx, 3), round(vy, 3))),
+                         seg(vx, vy, tx, vy - (vx - tx), 1), seg(tx, vy - (vx - tx), tx, ty, 1),
+                         seg(tx, ty, x12, ty, 1)])]
 
 
 def shared_tie_vias(mux_refs):
@@ -826,3 +873,117 @@ def mux_bundle_rows(net, mux_refs, lane_pitch=LANE_PITCH, mux2_turn=MUX2_TURN):
                  (3, mux2_top - 0.5 + pitch)):
         rows[net('PORT_C', k)] = (mux_refs[1], [(g(xa), g(y), 0, E), (g(xb), g(y), 0, E)])
     return rows
+
+
+# -- video ESD (2026-12-03) ------------------------------------------------------------------------------------------
+# Every video receptacle (both boxes, all four ports) gets IEC 61000-4-2 protection right behind its pad row: three
+# TPD4E02B04 (C106794, 0.25 pF, 3.6 V; TI's HDMI 2.0 / USB 3.1 part) on the eight lane lines and a TPD4E05U06 (C138714,
+# 5.5 V) on the slow lines.  Both are TI's DQA USON-10 flow-through package: pins 1-5 on one long side (IO IO GND IO IO),
+# 10-6 opposite them (NC NC GND NC NC); a line enters on its IO pin and runs straight across to the NC pin opposite,
+# which carries the same net (TI: the NC pins are there for straight-through routing).
+# The receptacles' pins are 0.5 mm apart in P, GND, N groups (1/2/3, 4/5/6, 7/8/9, 10/11/12) - the package's own pitch.
+# So each package is centred on a receptacle *slot* (slot s = pin s's position along the row, slot 0 one pitch beyond
+# pin 1) with its GND pin on a slot that is ground or free, and every line runs dead straight from its pad into the
+# package: lane packages on slots -1, 5 and 11 (pin 1 / pins 3 4 6 7 / pins 9 10 12; each lane line through exactly one
+# TPD4E02B04 channel, so P and N see the same load), the sideband one on Type A's GND pin 17 (SCL 15, SDA 16, +5 V 18,
+# HPD 19) and Type B's GND pin 16 (AUX+ 15, AUX- 17, HPD 18).  Packages 3.0 mm apart: 0.5 mm between bodies, courtyards
+# at 0.1 mm (tools/gen_footprints.py CRTYD_MARGIN).  An ESD's GND pins (3 and 8) are tied across the package and
+# straight onto the receptacle's GND pin in line with them, so a strike returns to the connector it came in on;
+# the slot -1 package has no GND pin in line and goes to the receptacle's shell leg on that side instead.  The lanes leave the far row in
+# the receptacle's own pattern, so they are routed from there as they were from the pads.
+ESD_FP = 'CustomFootprints:TI_USON-10_2.5x1.0mm_P0.5mm'
+ESD_LANE = ('Power_Protection:TPD4E02B04DQA', 'TPD4E02B04', 'C106794', 'TPD4E02B04DQAR')
+ESD_SIDE = ('Power_Protection:TPD4E05U06DQA', 'TPD4E05U06', 'C138714', 'TPD4E05U06DQAR')
+ESD_LANE_SLOTS = (-1, 5, 11)
+# per receptacle footprint (local coordinates, the pads' far end towards -y): pin 1's x, the pads' inner end, the ESD
+# row's centre, the sideband package's centre slot and how much deeper its row is
+# (courtyards measured as tools/check_spacing.py does, line width included, 0.11 mm apart (its MIN_COURTYARD_GAP 0.1):
+# the receptacle's pad side at -4.845 / -6.045,
+# the ESD's half height 0.845).  Type B's sideband package centres on pin 16, only 2.5 mm from the lane package on pin
+# 11, so it sits a row deeper (side_dy) - its lines (pins 15 / 17 / 18) pass the lane package 0.6 mm clear of its
+# courtyard; Type A's, on pin 17, stays in the row (3.0 mm).
+REC_GEOM = {'A': dict(pad1_x=4.5, pad_end=-4.69, esd_y=-5.80, side_slot=17, side_dy=0.0, sh=(7.25, -2.59), spare={}),
+            'B': dict(pad1_x=5.5, pad_end=-5.89, esd_y=-7.00, side_slot=None, side_dy=0.0, sh=(8.25, -2.09),
+                      spare={'15': 13, '17': -2, '18': -3})}
+# (the far package's outer two channels, -3 and -2, for the two lines that cross: slot 0, next to the pin-1 lane, left
+# PORT_C_AUX_N no way out in two full runs, 2026-12-03 - J403's lanes come in from the west, past that package)
+# spare (2026-12-03, the user): Type B's slow lines are 3.3 V (AUX+ / AUX- / HPD), within the TPD4E02B04's 3.6 V, so
+# they take the lane packages' free channels - AUX+ the pin-11 package's slot 13 beside it, AUX- and HPD the pin-1
+# package's slots -2 and -3 (they cross under the lanes anyway: the mux has AUX- on its west end) - and Type B has three
+# packages a port.  Type A's are 5 V (DDC, HPD, +5 V): above the TPD4E02B04's 3.6 V (breakdown 5.5 V minimum), so they
+# keep their own TPD4E05U06 (5.5 V) and Type A has four.  An IO pin's line is a branch here: the stub runs across the
+# package from the IO pin to the NC pin opposite, and the router joins the line there from the board side.
+# (sh: the shell leg on pin 1's side, rear - the slot -1 package's ground: straight back beside pin 1's pad, then
+# 45 degrees into the leg's plated slot, 0.6 mm inside its end; 0.86 mm clear of pin 1's pad)
+
+
+def esd_slot_net(rec_pins, slot, spare=None):
+    """The receptacle net a package pin on `slot` carries: the pin's own net, but no ground (an IO pin over a GND slot
+    stays free) and nothing past the row's ends; or a slow line given a spare channel there (spare: receptacle pin ->
+    slot)."""
+    for pin, s in (spare or {}).items():
+        if s == slot:
+            return rec_pins.get(pin)
+    n = rec_pins.get(str(slot))
+    return None if n in (None, 'GND') or str(slot) in (spare or {}) else n
+
+
+def _rec_xy(rec_pos, lx, ly):
+    X, Y, rot = rec_pos
+    a = math.radians(rot)
+    return (round(X + lx * math.cos(a) + ly * math.sin(a), 4), round(Y - lx * math.sin(a) + ly * math.cos(a), 4))
+
+
+def _esd_y(g, c):
+    """A package's centre row (receptacle-local y): the lane row, or the sideband's own (side_dy deeper)."""
+    return g['esd_y'] + (g['side_dy'] if c == g['side_slot'] else 0.0)
+
+
+def esd_place(kind, rec_pos, esds):
+    """{ref: (x, y, rot)} for the packages video_esd made: each on its slot, as the receptacle is turned."""
+    g = REC_GEOM[kind]
+    return {ref: _rec_xy(rec_pos, g['pad1_x'] - 0.5 * (c - 1), _esd_y(g, c)) + (rec_pos[2],) for ref, c in esds}
+
+
+def esd_stubs(kind, rec_pos, rec_pins, esds, line_w, lanes=None):
+    """The fixed copper from the receptacle's pads through the ESD (route_spec lane_stubs): [(net, items)].  Each line
+    straight from inside its pad across the package to the far pad's centre; each package's GND pins tied across and
+    to the receptacle's GND pin in line (or, the slot -1 package, its shell leg), one entry per package.  lanes: net ->
+    width for the lines (default line_w); the +5 V and GND take 0.2 mm, the other slow lines 0.15."""
+    g = REC_GEOM[kind]
+    y_pad = g['pad_end'] + 0.15
+    seg = lambda a, b, w: ('seg', _rec_xy(rec_pos, *a) + _rec_xy(rec_pos, *b) + (w, 0))
+    lines, gnd = {}, []
+    for ref, c in esds:
+        y_in, y_out = _esd_y(g, c) + 0.4, _esd_y(g, c) - 0.4
+        for j in range(-2, 3):
+            s = c + j
+            x = g['pad1_x'] - 0.5 * (s - 1)
+            if j == 0:
+                items = [seg((x, y_in), (x, y_out), 0.2)]
+                if rec_pins.get(str(s)) == 'GND':
+                    items.append(seg((x, y_pad), (x, y_in), 0.2))
+                else:
+                    sx, sy = g['sh']
+                    yk = sy - 0.6 - (sx - x)
+                    items += [seg((x, y_in), (x, yk), 0.2), seg((x, yk), (sx, sy - 0.6), 0.2)]
+                gnd.append(('GND', items))
+                continue
+            net = esd_slot_net(rec_pins, s, g['spare'])
+            if net:
+                w = (lanes or {}).get(net, line_w if net.endswith(('_P', '_N')) else 0.2 if net.endswith('_5V') else 0.15)
+                branch = s in g['spare'].values()          # a slow line on a spare channel: across the package only
+                lines.setdefault(net, []).append(seg((x, y_in if branch else y_pad), (x, y_out), w))
+                d = g.get('spare_via', {}).get(s) if branch else None
+                if d:
+                    lines[net] += [seg((x, y_out), (x, y_out - d), w), ('via', _rec_xy(rec_pos, x, y_out - d))]
+    return list(lines.items()) + gnd
+
+
+def esd_skip(esds, rec_ref, rec_pins):
+    """The pads a lane link must not start from (route_spec lane_skip): the receptacle's lane pads and the packages'
+    near-row pins - the lanes start at the far row."""
+    skip = {f'{rec_ref}.{p}' for p, n in rec_pins.items() if n and n.endswith(('_P', '_N'))}
+    for ref, _ in esds:
+        skip |= {f'{ref}.{p}' for p in ('1', '2', '4', '5')}
+    return skip

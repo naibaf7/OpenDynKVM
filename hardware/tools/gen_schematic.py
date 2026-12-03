@@ -158,11 +158,11 @@ def label(net, at, ang):
              effects(justify=just)]]
 
 
-def instance(ref, unit, lib_id, value, pos, rot, props, pins, in_bom=True, key=None):
+def instance(ref, unit, lib_id, value, pos, rot, props, pins, in_bom=True, key=None, dnp=False):
     key = key or (ref, unit)
     node = ['symbol', ['lib_id', Q(lib_id)], ['at', pos[0], pos[1], rot], ['unit', unit],
             ['body_style', 1], ['exclude_from_sim', 'no'], ['in_bom', 'yes' if in_bom else 'no'],
-            ['on_board', 'yes'], ['in_pos_files', 'yes' if in_bom else 'no'], ['dnp', 'no'],
+            ['on_board', 'yes'], ['in_pos_files', 'yes' if in_bom else 'no'], ['dnp', 'yes' if dnp else 'no'],
             uid('sym', *key)]
     node += props
     node += [['pin', Q(n), uid('pin', *key, n)] for n in sorted(pins)]
@@ -275,7 +275,7 @@ def main():
         if p['fit']:
             props.append(sym_prop('Fit', p['fit'], p['pos'], hide=True))
         items.append(instance(p['ref'], p['unit'], p['lib_id'], p['value'], p['pos'], p['rot'],
-                              props, list(pins), in_bom=p['in_bom']))
+                              props, list(pins), in_bom=p['in_bom'], dnp=p.get('dnp', False)))
 
         done = set()
         for num, net in p['pins'].items():

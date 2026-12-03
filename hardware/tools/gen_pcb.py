@@ -7,7 +7,7 @@ from the board module's PLACEMENT table; every other part (passives, crystals' l
 placed automatically next to the IC pin it serves, radially outward from that IC, at the first spot whose
 courtyard is clear.  Footprints are linked to their schematic symbols.
 
-Run from hardware/:   uv run tools/gen_pcb.py [--force | --stackup | --models | --badge] [--board NAME]
+Run from hardware/:   uv run tools/gen_pcb.py [--force | --stackup | --models | --badge | --voids] [--board NAME]
 """
 
 import json
@@ -194,6 +194,7 @@ def box_ok(bb, placed, gap=GAP):
     return not any(overlaps(bb, o, gap) for o in placed)
 
 
+FIXED_PIN_CAPS = set()     # pin caps at a board's PIN_CAP_AT spot: their supply pad stays on the tie via
 POWER_NETS = set(globals().get('POWER_NETS', {'GND', '+3V3', '+5V', '+1V1'}))   # a board's own (build_pcb) or the KVM's
 
 
@@ -205,6 +206,10 @@ def main():
     if '--badge' in sys.argv:
         n = write_badge()
         print(f'placed {n} logos on {PCB} (routing untouched)')
+        return
+    if '--voids' in sys.argv:
+        n = write_voids()
+        print(f'placed {n} plane voids on {PCB}, zones refilled (routing untouched)')
         return
     if '--models' in sys.argv:
         n = write_models()
@@ -260,6 +265,11 @@ def main():
             if key == 'exclude_from_pos_files':
                 fp.SetAttributes(fp.GetAttributes() | pcbnew.FP_EXCLUDE_FROM_POS_FILES)
         set_models(fp, models)
+        if ref in globals().get('DNP', ()):
+            # a footprint left unfitted (the board's DNP list, 2026-12-03): marked DNP; its pads keep their paste here
+            # (the board's copy stays the library's - DRC lib_footprint_mismatch otherwise), make_fab.py takes it off
+            # the stencil (KiCad 10 plots paste for DNP footprints)
+            fp.SetDNP(True)
         if ref.startswith(FAB_REF_PREFIX):
             fp.Reference().SetLayer(pcbnew.F_Fab)
             fp.Reference().SetTextSize(pcbnew.VECTOR2I_MM(0.5, 0.5))
@@ -560,6 +570,24 @@ def main():
             under_dists = tuple(round(d0 + 0.2 * k, 2) for k in range(len(PIN_CAP_UNDER)))
 
             spot, how = None, ''
+            # PIN_CAP_AT (2026-12-03): a board can fix the spot of a pin's cap, {'CHIP.PIN': (x, y)} - Type A's redriver
+            # input caps sit between their tie via and the chip, the supply pad on the via; the rotation is the one
+            # computed above (the supply pad towards the pin's side of the cap)
+            at = globals().get('PIN_CAP_AT', {}).get(f'{cref}.{pin.GetNumber()}')
+            if at is not None:
+                if sgn < 0:                               # an outward chip: turn the supply pad round to face outward
+                    for rot in (0, 90, 180, 270):
+                        fp.SetOrientationDegrees(rot)
+                        fp.SetPosition(pcbnew.VECTOR2I_MM(0, 0))
+                        q = rail_pad.GetPosition()
+                        if pcbnew.ToMM(q.x) * n[0] + pcbnew.ToMM(q.y) * n[1] > 0.1:
+                            rot0 = rot
+                            break
+                fp.SetOrientationDegrees(rot0)
+                fp.SetPosition(pcbnew.VECTOR2I_MM(*at))
+                under_dists = ()
+                spot, how = bbox(fp), 'fixed'
+                FIXED_PIN_CAPS.add(ref)                   # the face pass below leaves its orientation alone
             for d in under_dists:
                 # the cap goes *out* of the body past the pin (toward the lanes): past the pin, leaving VIA_GAP of
                 # bare laminate between the chip's pad and the cap's own pad -- the cap's via has a home exactly there
@@ -751,7 +779,7 @@ def main():
         turned = []
         for f in board.GetFootprints():
             pads = [p for p in f.Pads() if p.GetNetname()]
-            if f.GetReference()[0] not in 'RCL' or len(pads) != 2:
+            if f.GetReference()[0] not in 'RCL' or len(pads) != 2 or f.GetReference() in FIXED_PIN_CAPS:
                 continue
             nets = [p.GetNetname() for p in pads]
             xy = [(pcbnew.ToMM(p.GetPosition().x), pcbnew.ToMM(p.GetPosition().y)) for p in pads]
@@ -795,6 +823,7 @@ def main():
 
     place_badge(board)
     place_antenna_keepout(board)
+    place_plane_voids(board)
 
     # place/drill origin at the bottom-left corner: CPL and gerbers share it (tools/make_fab.py)
     board.GetDesignSettings().SetAuxOrigin(pcbnew.VECTOR2I_MM(X0, Y1))
@@ -838,6 +867,74 @@ def place_antenna_keepout(board):
     board.Add(keep)
 
 
+PLANE_VOID_PREFIX = 'void '
+
+
+def place_plane_voids(board):
+    """PLANE_VOIDS ({layer: [refs]}, a board's own; none on the KVM): the reference plane cut out under each pad of
+    each listed part, as a board-level rule area the pad's size - no zone fill and no tracks on that layer, vias and
+    pads allowed.  For Type B's DP coupling caps (2026-12-03): an 0402 pad over In1.Cu 0.0994 mm down solves to a
+    42.5 ohm pair (tools/zsolve.py, the lane is 99.8), over In2.Cu (the cut-out) to 123 ohm - before the cap body's
+    own capacitance, which pulls it back toward 100.  Rule areas survive route.py's write_board.
+    PLANE_VOID_GUARD = (layer, margin mm): the plane the pads see instead keeps tracks out under each void, grown by
+    the margin (its fill stays) - the first run with the voids had COM_AUX_N on In2.Cu right under two of the pads."""
+    n = 0
+
+    def area(name, layer, bb, grow, fill_ok):
+        z = pcbnew.ZONE(board)
+        z.SetIsRuleArea(True)
+        z.SetZoneName(name)
+        z.SetDoNotAllowZoneFills(not fill_ok)
+        z.SetDoNotAllowTracks(True)
+        z.SetDoNotAllowVias(False)
+        z.SetDoNotAllowPads(False)
+        z.SetDoNotAllowFootprints(False)
+        z.SetLayer(layer)
+        o = z.Outline()
+        o.NewOutline()
+        g = pcbnew.FromMM(grow)
+        x0, y0, x1, y1 = bb.GetLeft() - g, bb.GetTop() - g, bb.GetRight() + g, bb.GetBottom() + g
+        for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+            o.Append(x, y)
+        board.Add(z)
+
+    guard = globals().get('PLANE_VOID_GUARD')
+    for lname, refs in globals().get('PLANE_VOIDS', {}).items():
+        layer = board.GetLayerID(lname)
+        for ref in refs:
+            fp = board.FindFootprintByReference(ref)
+            for pad in fp.Pads():
+                bb = pad.GetBoundingBox()
+                area(f'{PLANE_VOID_PREFIX}{ref}.{pad.GetNumber()}', layer, bb, 0.0, False)
+                n += 1
+                if guard:
+                    area(f'{PLANE_VOID_PREFIX}guard {ref}.{pad.GetNumber()}', board.GetLayerID(guard[0]), bb,
+                         guard[1], True)
+    return n
+
+
+def write_voids():
+    """Re-place just the PLANE_VOIDS rule areas on an existing (routed) board and refill its zones; tracks, vias and
+    every part stay as they are (the old voids are dropped from the file first, as write_badge does the logos)."""
+    def is_void(n):
+        return isinstance(n, list) and n and n[0] == 'zone' and any(
+            isinstance(v, list) and v and v[0] == 'name' and str(v[1]).startswith(PLANE_VOID_PREFIX) for v in n)
+    tree = [n for n in parse(open(PCB).read()) if not is_void(n)]
+    tmp = tempfile.NamedTemporaryFile(suffix='.kicad_pcb', delete=False).name
+    with open(tmp, 'w') as f:
+        f.write(dump(tree) + '\n')
+    board = pcbnew.LoadBoard(tmp)
+    n = place_plane_voids(board)
+    pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    board.SetFileName(PCB)
+    pro = PCB.replace('.kicad_pcb', '.kicad_pro')
+    keep = open(pro).read()          # SaveBoard rewrites the project file; keep ours
+    pcbnew.SaveBoard(PCB, board)
+    with open(pro, 'w') as f:
+        f.write(keep)
+    return n
+
+
 def place_badge(board):
     """The logos and the version (LOGOS), board-only footprints that stay out of the BOM and the CPL."""
     place_logos(board)
@@ -878,20 +975,23 @@ def place_logos(board):
 
 
 def write_badge():
-    """Re-place just the LOGOS footprints on an existing (routed) board: the old ones are dropped from the file, the
-    board loaded and the logos added by pcbnew; tracks, vias, zones and every other part stay as they are."""
+    """Re-place just the badge (place_badge: the LOGOS footprints and the version text) on an existing (routed) board:
+    the old ones are dropped from the file, the board loaded and the badge added by pcbnew; tracks, vias, zones and
+    every other part stay as they are."""
     refs = {ref for ref, *_ in LOGOS}
 
-    def is_logo(n):
+    def is_badge(n):
+        if isinstance(n, list) and n and n[0] == 'gr_text' and str(n[1]) == f'V{HW_VERSION}':
+            return True
         return isinstance(n, list) and n and n[0] == 'footprint' and any(
             isinstance(v, list) and v and v[0] == 'property' and str(v[1]) == 'Reference' and str(v[2]) in refs
             for v in n)
-    tree = [n for n in parse(open(PCB).read()) if not is_logo(n)]
+    tree = [n for n in parse(open(PCB).read()) if not is_badge(n)]
     tmp = tempfile.NamedTemporaryFile(suffix='.kicad_pcb', delete=False).name
     with open(tmp, 'w') as f:
         f.write(dump(tree) + '\n')
     board = pcbnew.LoadBoard(tmp)
-    place_logos(board)
+    place_badge(board)
     board.SetFileName(PCB)
     pro = PCB.replace('.kicad_pcb', '.kicad_pro')
     keep = open(pro).read()          # SaveBoard rewrites the project file; keep ours

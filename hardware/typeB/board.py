@@ -19,8 +19,12 @@ Board: 70 x 64 mm 3:1 Type B box.
     at 48 MHz HICK (internal calibrated oscillator) in device mode.  Its pin map is shared with the Type A box
     (one firmware for both, the PC14 strap tells them apart: low = Type B, high = Type A)
   - PI3DPX1203B linear redriver (2026-12-01, was a TUSB1044) between MUX 1's common side and the monitor receptacle,
-    AC-coupled on both sides (220 nF at the inputs and at the outputs, which drive the monitor as a source does); no
-    AUX snoop - it has no AUX pin - so it is transparent to link training, VRR, MST and DSC
+    AC-coupled at its outputs only (100 nF 0402, which drive the monitor as a source does; the inputs see the PC's own
+    caps - block 5), the GND plane cut out under those caps' pads (PLANE_VOIDS, 2026-12-03); no AUX snoop - it has no
+    AUX pin - so it is transparent to link training, VRR, MST and DSC
+  - Video ESD (2026-12-03, extension_base VIDEO ESD): on every receptacle three TPD4E02B04 (C106794, 0.2 pF, flow-through
+    USON-10) on the four main-link pairs, AUX+/- and HPD on the far package's spare channels, in a row right behind
+    the receptacle's pads, each lane straight through its package
   - Power: TPS2121 priority mux (VBUS_A/VBUS_B -> SYS_5V), 2 x TPS2552 (current-limited output
     switches to each USB-C port), 2 x TUSB320LAI (CC controller), TLV62569 3.3 V buck -> AT32 + TMUXHS4612
     + PI3DPX1203B (243 mA typ, 290 mA max) + THVD1406
@@ -178,6 +182,12 @@ lib.block(4)
 TB_FP = 'CustomFootprints:Video_Receptacle_XDPF-0205-20S'
 
 
+# Each receptacle's video ESD (extension_base VIDEO ESD, 2026-12-03): {receptacle ref: (its pin map, [(ESD ref,
+# centre slot)])}, made right after the receptacle; the placement and the router's stubs read it.
+VIDEO_ESD = {}
+GND_PINS = {str(k): 'GND' for k in (2, 5, 8, 11, 16)}
+
+
 def type_b_sink(net):
     """A PC-facing receptacle: the PC's lanes arrive in the sink order."""
     pins = {'12': f'{net}_ML0_P', '10': f'{net}_ML0_N', '9': f'{net}_ML1_P', '7': f'{net}_ML1_N',
@@ -185,7 +195,9 @@ def type_b_sink(net):
             '13': None, '14': None,
             '15': f'{net}_AUX_P', '17': f'{net}_AUX_N', '18': f'{net}_HPD',
             '19': 'GND', '20': None, 'SH': 'GND', '[2,5,8,11,16]': 'GND'}
-    return lib.part('J', 'Connector:DP_Sink', 'Type B Sink', TB_FP, pins, lcsc='C7527520', mpn='XDPF-0205-20S')
+    ref = lib.part('J', 'Connector:DP_Sink', 'Type B Sink', TB_FP, pins, lcsc='C7527520', mpn='XDPF-0205-20S')
+    VIDEO_ESD[ref] = ({**pins, **GND_PINS}, lib.video_esd('B', {**pins, **GND_PINS}))
+    return ref
 
 
 for net in ('PORT_A', 'PORT_B', 'PORT_C'):
@@ -198,7 +210,8 @@ pins = {'1': 'MON_ML0_P', '3': 'MON_ML0_N', '4': 'MON_ML1_P', '6': 'MON_ML1_N',
         '13': None, '14': None,
         '15': 'COM_AUX_P', '17': 'COM_AUX_N', '18': 'COM_HPD',
         '19': 'GND', '20': None, 'SH': 'GND', '[2,5,8,11,16]': 'GND'}
-lib.part('J', 'Connector:DP_Source', 'Type B Source', TB_FP, pins, lcsc='C7527520', mpn='XDPF-0205-20S')
+_mon = lib.part('J', 'Connector:DP_Source', 'Type B Source', TB_FP, pins, lcsc='C7527520', mpn='XDPF-0205-20S')
+VIDEO_ESD[_mon] = ({**pins, **GND_PINS}, lib.video_esd('B', {**pins, **GND_PINS}))
 
 # HPD (extensions_plan.md §8.1): 100 kOhm pull-downs on each PC's HPD, so a PC the muxes disconnect reads a clean 0 V
 # (an unplugged monitor) instead of a floating line, and the PC that gets the monitor next sees a clean rising edge.
@@ -284,6 +297,13 @@ AC_OUT = {}    # (lane, 'P' | 'N') -> ref of its output coupling cap
 for lane in range(4):
     for leg in ('P', 'N'):
         AC_OUT[lane, leg] = lib.C('100nF', f'RD_OUT_ML{lane}_{leg}', f'MON_ML{lane}_{leg}')
+# the GND plane under them cut out (gen_pcb PLANE_VOIDS, 2026-12-03): an 0402 pad is 0.62 mm across, over In1.Cu
+# 0.0994 mm down a 42.5 ohm discontinuity in the 99.8 ohm pair, -14 ... -16 dB reflected at HBR3's 4.05 GHz Nyquist
+# (tools/zsolve.py); with In1.Cu cut out the size of each pad they see In2.Cu 1.38 mm down: 123 ohm bare, -29 ... -32
+# dB, less with the cap body's own capacitance.  Kept 0402 (X7R 16 V): a 0201 (59 ohm, -21 ... -23 dB) is X5R at
+# 100 nF, under DP's 75 nF at the outputs' ~3 V bias
+PLANE_VOIDS = {'In1.Cu': [AC_OUT[k] for k in sorted(AC_OUT)]}
+PLANE_VOID_GUARD = ('In2.Cu', 0.5)    # ... and no In2.Cu track under them (0.5 mm round each pad)
 # the straps (east end at rot 270, EQ3 north ... FG0 south), then the west end's
 RD_STRAPS = [lib.R('4.7k', 'RD_EQ3', 'GND'), lib.R('4.7k', 'RD_EQ2', '+3V3'), lib.R('4.7k', 'RD_EQ1', '+3V3'),
              lib.R('4.7k', 'RD_FG1', '+3V3'), lib.R('4.7k', 'RD_FG0', 'GND')]
@@ -390,7 +410,7 @@ BLOCK_TITLES = {
     9: '9. Power input (power-only USB-C, TPS2121 local-first)',
 }
 
-LAYOUT = {1: (20, 30), 8: (20, 140), 2: (20, 250), 3: (20, 400), 4: (350, 30), 5: (350, 190),
+LAYOUT = {1: (20, 30), 8: (20, 140), 2: (20, 250), 3: (20, 400), 4: (350, 30), 5: (350, 330),
           6: (690, 30), 7: (690, 220), 9: (690, 330)}
 COLUMN_W = 280.0
 
@@ -466,10 +486,14 @@ for _j, _lane in enumerate((3, 2, 1, 0)):
 _mux1, _mux2 = MUX_REFS
 _rx, _ry = RD_XY
 
+REC_POS = {'J401': (PC_X[0], TB_N_Y, 180), 'J402': (PC_X[1], TB_N_Y, 180), 'J403': (PC_X[2], TB_N_Y, 180),
+           'J404': (MON_X, TB_S_Y, 0)}
 PLACEMENT = {
     # north: the PC receptacles (Port A west, Port B centre, Port C east); south-west: the monitor's
     'J401': (PC_X[0], TB_N_Y, 180), 'J402': (PC_X[1], TB_N_Y, 180), 'J403': (PC_X[2], TB_N_Y, 180),
     'J404': (MON_X, TB_S_Y, 0),
+    # each receptacle's video ESD in a row right behind its pads (extension_base esd_place)
+    **{r: xy for j, (_p, esds) in VIDEO_ESD.items() for r, xy in EB.esd_place('B', REC_POS[j], esds).items()},
     # (the LED and the button: on the east edge since 2026-12-02, extension_base.east_placement)
     # the M3 holes in the corridor east of the west receptacles, 4 mm in from the north / south edge
     **dict(zip(MOUNT_HOLES, EB.HOLE_POS)),
@@ -614,7 +638,7 @@ def build_pcb():
               HORIZONTAL_FIRST=HORIZONTAL_FIRST, FAB_REF_PREFIX=FAB_REF_PREFIX,
               DRC_RULES=DRC_RULES, STACKUP_NAME=STACKUP_NAME, STACKUP=STACKUP,
               SILK_TEXT=SILK_TEXT, LOGOS=LOGOS, HW_VERSION=HW_VERSION, VERSION_AT=VERSION_AT,
-              TITLE_NAME=TITLE_NAME, TITLE_COMMENT=TITLE_COMMENT,
+              PLANE_VOIDS=PLANE_VOIDS, PLANE_VOID_GUARD=PLANE_VOID_GUARD, TITLE_NAME=TITLE_NAME, TITLE_COMMENT=TITLE_COMMENT,
               SCH=os.path.join(HERE, 'typeB.kicad_sch'),
               PCB=os.path.join(HERE, 'typeB.kicad_pcb'),
               FPLIBS={'CustomFootprints': os.path.join(HERE, 'CustomFootprints.pretty')},
@@ -709,6 +733,11 @@ TIE_VIAS = {
 }
 
 
+def _esd_refs(rec):
+    """A receptacle's lane ESD packages (where its lanes now start)."""
+    return tuple(r for r, c in VIDEO_ESD[rec][1] if c in EB.ESD_LANE_SLOTS)
+
+
 def route_spec():
     """The router's spec for this board (tools/route.py --board typeB)."""
     return dict(
@@ -721,14 +750,23 @@ def route_spec():
         pair_order=[r'MUX2_COM', r'PORT_A', r'PORT_B', r'PORT_C', r'COM', r'RD_OUT', r'MON'],
         # each lane group's start part (route.py box_links): the direction the passing runs of 2026-12-02 routed
         # them in - the board file's order, which gen_pcb shuffles, used to decide it
-        lane_from={'COM': 'U501', 'MON': 'J404', 'MUX2_COM': 'U501', 'PORT_A': 'J401', 'PORT_B': 'U502',
-                   'PORT_C': 'U502', 'RD_OUT': 'U503'},
+        lane_from={'COM': 'U501', 'MON': _esd_refs('J404'), 'MUX2_COM': 'U501', 'PORT_A': _esd_refs('J401'),
+                   'PORT_B': 'U502', 'PORT_C': 'U502', 'RD_OUT': 'U503'},
+        # the video ESD (2026-12-03): each line's stub from its receptacle pad across its ESD, laid before the lanes;
+        # the lanes start at the ESD's far row
+        lane_stubs=[it for j, (pins, esds) in VIDEO_ESD.items()
+                    for it in EB.esd_stubs('B', REC_POS[j], pins, esds, EB.PAIR_W)],
+        lane_skip=set().union(*(EB.esd_skip(esds, j, pins) for j, (pins, esds) in VIDEO_ESD.items())),
+        esd_gnd_pads={f'{r}.{p}' for _, esds in VIDEO_ESD.values() for r, _ in esds for p in ('3', '8')},
         # no corridor reservation in front of the lane terminals: the lanes leave their parts side by side (0.8 mm apart
         # at the muxes), and each lane's corridor sat on its neighbour's start - 30 of 32 links "no pair path" with them,
         # every redriver link routed once they were gone (2026-12-01)
         corridor_w=0.0,
         pair_layers=(0, 1), b_cost=2.0, stitch_pitch=2.5,
-        lane_wps=_bundle_rows(),
+        # PORT_B ML2 (2026-12-03): with the video ESD row the lanes leave J402 4.2 mm from MUX 2's pins (5.7 before) and
+        # ML2 must move 3.0 mm east - only a 45-degree run straight from its legs' merge (y 116.94) gets it there before
+        # the pins; the router squeezed it out between ML3 (into the corner) and ML1 without this point on that diagonal
+        lane_wps={**_bundle_rows(), 'PORT_B_ML2_P': ('U502', [(133.0, 118.45, 0, (-1, -1))])},
         # The supply rails run inside the board (2026-12-01): each USB-C port's D+/D- leave the connector's middle pins
         # north-east for the TS3USB221 while VBUS leaves its outer pins north through the TVS and the TPS2552 to the
         # TPS2121 - they must cross, and USB stays on the outer layers.  On F.Cu / B.Cu like the signals, the rails

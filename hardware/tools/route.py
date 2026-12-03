@@ -4213,6 +4213,68 @@ def cleanup_dangling_vias(B, log):
     log.append(f'dangling vias: {gone} dropped, {stubbed} connected by a stub to their own pad')
 
 
+def merge_close_vias(B, log):
+    """Two vias of one net whose drills are closer than HOLE_CLR (DRC hole_to_hole): one through via already reaches
+    every layer, so the second is a layer change the path did not need.  Measured: Type B's sixth ESD run took SYS_IN
+    F.Cu -> via (156.65, 152.1) -> a 0.46 mm B.Cu jog -> via (156.30, 152.40) -> In1.Cu, drills 0.161 mm apart (the
+    search checks a via against the board's holes, not against the path's own earlier via).  One via is dropped with
+    the jog between them; each other track that ended on it is bridged to the kept via on its own layer and width -
+    only if that bridge passes the router's own clearance test (else both stay, and the pair is logged)."""
+    lim = HOLE_CLR + VIA_DRILL - EPS
+    merged, left = 0, []
+    done = False
+    while not done:
+        done = True
+        vias = [t for t in B.tracks if t[1] == 'via']
+        pairs = [(a, b) for k, a in enumerate(vias) for b in vias[k + 1:]
+                 if a[0] == b[0] and math.hypot(a[2][0] - b[2][0], a[2][1] - b[2][1]) < lim]
+        for a, b in pairs:
+            if (a, b) in left:
+                continue
+            name = a[0]
+            ok = False
+            for keep, drop in ((a, b), (b, a)):
+                (kx, ky), (dx, dy) = keep[2][:2], drop[2][:2]
+                span = (kx, ky, dx, dy)
+                segs = [t for t in B.tracks if t[0] == name and t[1] == 'seg']
+                jog = [t for t in segs if _on_seg(t[2][0], t[2][1], span)[0] and _on_seg(t[2][2], t[2][3], span)[0]]
+                ends = [t for t in segs if t not in jog
+                        and (math.hypot(t[2][0] - dx, t[2][1] - dy) <= G or math.hypot(t[2][2] - dx, t[2][3] - dy) <= G)]
+                widest = {}
+                for t in ends:
+                    L = int(t[2][5])
+                    widest[L] = max(widest.get(L, 0.0), t[2][4])
+                # never wider than the via it replaces (that was all the copper there): SYS_IN's 1.39 mm In1.Cu
+                # track bridged at full width came 0.685 mm from other copper (needs 0.845), at 0.6 it clears
+                bridges = [(name, 'seg', (kx, ky, dx, dy, min(w, VIA_D), L)) for L, w in sorted(widest.items())]
+                gone = [drop] + jog
+                was_fixed = [g for g in gone if g in B.fixed]
+                B.tracks = [t for t in B.tracks if t not in gone]
+                B.fixed = [t for t in B.fixed if t not in gone]
+                B.rebuild()
+                if items_legal(B, name, bridges, strict=True):
+                    B.changes += [item_box(g[1], g[2]) for g in gone]
+                    for _n, k, d in bridges:
+                        B.add_track(name, k, d)
+                    log.append(f'  merged {name} via ({dx:.2f}, {dy:.2f}) into ({kx:.2f}, {ky:.2f}): '
+                               f'{len(jog)} jog segments dropped, {len(bridges)} bridges')
+                    merged += 1
+                    ok = True
+                    break
+                B.tracks += gone
+                B.fixed += was_fixed
+                B.rebuild()
+            if ok:
+                done = False
+                break
+            left.append((a, b))
+    log.append(f'close vias merged: {merged}' + (f', left (hole to hole < {HOLE_CLR} mm): '
+                                                 + ', '.join(f'{a[0]} ({a[2][0]:.2f}, {a[2][1]:.2f})' for a, _ in left)
+                                                 if left else ''))
+    print(log[-1], flush=True)
+    return merged
+
+
 def cleanup_dangling(B, log):
     pad_sh = {n: [s for _, sh in B.pads[n] for s in sh] for n in B.pads}
     changed, trimmed = True, 0
@@ -4244,8 +4306,13 @@ def cleanup_dangling(B, log):
                         on, tt = _on_seg(qx, qy, d)
                         if on:
                             frac = tt if end == 0 else 1 - tt
+                            # the cut goes on this segment's own line (the junction projected onto it), not onto the
+                            # other copper's point, which _on_seg lets lie up to G off it: Type A's second ESD run
+                            # trimmed MUX_EN's planned escape to the router's end 0.025 mm off the line, a slant that
+                            # came 0.130 mm from MUX1_AB_SEL (DRC clearance, 2026-12-03); the overlap still connects
+                            cx, cy = d[0] + tt * (d[2] - d[0]), d[1] + tt * (d[3] - d[1])
                             if frac > 1e-6 and (best is None or frac < best[0]):
-                                best = (frac, qx, qy)
+                                best = (frac, round(cx, 4), round(cy, 4))
                 if best is None:
                     B.tracks[idx] = (name, 'gone', d)
                 else:
@@ -6133,6 +6200,7 @@ def main():
         DESPERATE = False
     cleanup_dangling(B, log)
     cleanup_dangling_vias(B, log)
+    merge_close_vias(B, log)
     left = [n for n in names if len(terminals(B, n)) > 1]
     # A pair that did not route is exactly as unrouted as a signal, but ``names`` deliberately holds no pair nets -
     # the signal stage must not route them as singles behind the pair machinery.  So the count is measured over *all*
@@ -6163,12 +6231,15 @@ def box_links(B, hs):
     pad pair at one end to the pad pair at the other.  Both lines on one part make a 'pads' terminal, one line on each
     of two parts (a lane's two coupling caps) a 'padpair' terminal."""
     links = []
+    # SPEC['lane_skip']: pads a lane starts beyond (2026-12-03, the boxes' video ESD: the receptacle's pads and the ESD's
+    # near row carry the line's fixed stub, SPEC['lane_stubs'], and the link starts at the ESD's far row)
+    skip = set(SPEC.get('lane_skip', ()))
     for p in sorted(n for n in B.pads if re.match(hs, n) and n.endswith('_P')):
         n = p[:-2] + '_N'
         if n not in B.pads:
             continue
-        pp = [k.split('.') for k, _ in B.pads[p]]
-        pn = [k.split('.') for k, _ in B.pads[n]]
+        pp = [k.split('.') for k, _ in B.pads[p] if k not in skip]
+        pn = [k.split('.') for k, _ in B.pads[n] if k not in skip]
         if len(pp) != 2 or len(pn) != 2:
             raise SystemExit(f'{p}/{n}: a lane net must join exactly two pads ({pp} / {pn})')
         refs_n = {r for r, _ in pn}
@@ -6176,15 +6247,26 @@ def box_links(B, hs):
         terms = [('pads', r, next(k for rr, k in pp if rr == r), next(k for rr, k in pn if rr == r)) for r in common]
         rest_p = [(r, k) for r, k in pp if r not in common]
         rest_n = [(r, k) for r, k in pn if r not in common]
-        if rest_p:
-            terms.append(('padpair', rest_p[0][0], rest_p[0][1], rest_n[0][0], rest_n[0][1]))
+        # the rest pairs up by proximity: one line on each of two parts at an end (coupling caps, and since 2026-12-03
+        # the video ESD, where a lane's P and N can sit on neighbouring packages) - both ends can be such a pair
+        def at(r, k):
+            q = B.padobj[f'{r}.{k}'][0][0].GetPosition()
+            return MM(q.x), MM(q.y)
+        rest_n = list(rest_n)
+        for r, k in rest_p:
+            if not rest_n:
+                break
+            m = min(rest_n, key=lambda rn: math.dist(at(r, k), at(*rn)))
+            rest_n.remove(m)
+            terms.append(('padpair', r, k, m[0], m[1]))
         # Which end a link is routed from must not depend on the board file: KiCad saves the footprints in UUID order,
         # and gen_pcb gives every footprint a new UUID, so each regeneration shuffled the pads' order here and with it
         # the lanes' direction (2026-12-02: Type A's PORT_C routed U502 -> J403 in the passing runs, J403 -> U502 after
         # a regeneration, and failed in all 24 orders).  SPEC['lane_from'] names each group's start part; without an
         # entry, the alphabetically first part starts.
         frm = SPEC.get('lane_from', {}).get(re.sub(SPEC['lane_re'], '_', p)[:-2])
-        terms = sorted(terms[:2], key=lambda t: (t[1] != frm, t[1], t[2]))
+        frm = set(frm) if isinstance(frm, (tuple, list, set, frozenset)) else {frm}     # one part or several
+        terms = sorted(terms[:2], key=lambda t: (t[1] not in frm, t[1], t[2]))
         links.append((p, n, terms[0], terms[1]))
     return links
 
@@ -6825,6 +6907,26 @@ def main_box():
                    f'{sum(len(it) for _, it in usb_fanout_items)} ({len(usb_fanout_items)} groups)')
         print(log[-1], flush=True)
         B.rebuild()
+    # The video ESD's stubs (SPEC['lane_stubs'], 2026-12-03): each line from its receptacle pad straight across its ESD,
+    # the ESDs' GND ties; fixed before the lanes, which start at the ESD's far row (SPEC['lane_skip']).
+    stubs = SPEC.get('lane_stubs', ())
+    if stubs:
+        n0, n_items = len(B.tracks), 0
+        for name, items in stubs:
+            its = [(name, k, d) for k, d in items]
+            n_items += len(items)
+            if name not in B.netcode:
+                log.append(f'lane stub {name}: no such net on the board')
+            elif not items_legal(B, name, its):
+                log.append(f'lane stub {name}: not laid, {items_conflict(B, name, its)}')
+            else:
+                for k, d in items:
+                    B.add_track(name, k, d, fixed=True)
+                continue
+            print(log[-1], flush=True)
+        log.append(f'lane stubs: {len(B.tracks) - n0} items laid of {n_items} ({len(stubs)} nets)')
+        print(log[-1], flush=True)
+        B.rebuild()
     links = [l for l in box_links(B, hs) if not (l[0] in planned_nets and l[1] in planned_nets)]
     order = SPEC.get('pair_order', [])
     rank = lambda l: next((k for k, pre in enumerate(order) if re.match(pre, l[0])), len(order))
@@ -6851,7 +6953,7 @@ def main_box():
     end_key = lambda t: (f'{t[1]}.{t[2]}' if t[0] != 'handoff'
                          else f'handoff@{round(t[1][0], 2)},{round(t[1][1], 2)}')
     between = set()
-    plane_pad = {key for key, _ in B.pads.get('GND', [])}
+    plane_pad = {key for key, _ in B.pads.get('GND', [])} - set(SPEC.get('esd_gnd_pads', ()))
     for P, N, ta, tb in links:
         for t in (ta, tb):
             if t[0] == 'pads':
@@ -7045,6 +7147,7 @@ def main_box():
         print(log[-1], flush=True)
     cleanup_dangling(B, log)
     cleanup_dangling_vias(B, log)
+    merge_close_vias(B, log)
     left = sorted({n for n in names if len(terminals(B, n)) > 1} | {n for n in B.pair_of if len(terminals(B, n)) > 1})
     if LIVE is not None:
         LIVE.unrouted = list(left)

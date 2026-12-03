@@ -26,6 +26,11 @@ Board: 70 x 64 mm 3:1 Type A box.
   - +5 V to the monitor's pin 18 from SYS_5V through a 0.2 A PTC (the monitor's EDID chip, its HPD pull-up); each PC's
     pin 18 feeds that port's 47k DDC pull-ups (the sink side's, TI table 8-1)
   - CEC (pin 13) and the utility pin (14) unconnected (§9.1 point 4)
+  - Video ESD (2026-12-03, extension_base VIDEO ESD): on every receptacle three TPD4E02B04 (C106794, 0.2 pF, flow-through
+    USON-10) on the TMDS pairs and a TPD4E05U06 (C138714, 5.5 V working) on DDC / HPD / +5 V, in a row right behind
+    the receptacle's pads, each lane straight through its package
+  - The redriver's EQLS / EQHS / FG straps (pins 12 / 13 / 28) each get a pull-up and a pull-down pad, DNP (R508-R513:
+    marked DNP, out of the BOM / CPL, no stencil openings - tools/make_fab.py): open = "F", the datasheet default
 
 CABLE ORIENTATION: the Type A cable is straight, so a north receptacle (rot 180) lists D2+ ... CK- from west to east
 and the monitor's (rot 0) CK- ... D2+, the mirror image.  Every part on the path passes the order through unchanged -
@@ -131,12 +136,22 @@ lib.block(4)
 TA_FP = 'CustomFootprints:Video_Receptacle_A19F-S-D'
 
 
+# Each receptacle's video ESD: {receptacle ref: (its pin map, [(ESD ref, centre slot)])}; the placement and the
+# router's stubs read it.
+VIDEO_ESD = {}
+GND_PINS = {str(k): 'GND' for k in (2, 5, 8, 11, 17)}
+
+
 def type_a(net, five_v, hpd):
     pins = {'1': f'{net}_D2_P', '3': f'{net}_D2_N', '4': f'{net}_D1_P', '6': f'{net}_D1_N',
             '7': f'{net}_D0_P', '9': f'{net}_D0_N', '10': f'{net}_CK_P', '12': f'{net}_CK_N',
             '2': 'GND', '5': 'GND', '8': 'GND', '11': 'GND', '17': 'GND', 'SH': 'GND',
             '13': None, '14': None, '15': f'{net}_SCL', '16': f'{net}_SDA', '18': five_v, '19': hpd}
-    return lib.part('J', 'Connector:HDMI_A', 'Type A', TA_FP, pins, lcsc='C5151728', mpn='HDMI-A-19F-S-D')
+    ref = lib.part('J', 'Connector:HDMI_A', 'Type A', TA_FP, pins, lcsc='C5151728', mpn='HDMI-A-19F-S-D')
+    # its video ESD (extension_base VIDEO ESD, 2026-12-03): three TPD4E02B04 on the lanes, a TPD4E05U06 on the 5 V
+    # slow lines (SCL, SDA, +5 V, HPD) - four a port on this board
+    VIDEO_ESD[ref] = ({**pins, **GND_PINS}, lib.video_esd('A', {**pins, **GND_PINS}))
+    return ref
 
 
 # PC-facing: the box is the PC's sink.  The PC's +5 V (pin 18) feeds this port's 47k DDC pull-ups (the sink side's, TI
@@ -222,7 +237,7 @@ MUX_PULLS = [_en_pull] + _sel_pulls
 RD_CH = {'D2': ('1', '2', '27', '26'), 'D1': ('4', '5', '24', '23'), 'D0': ('7', '8', '21', '20'),
          'CK': ('10', '11', '18', '17')}       # lane: (input P, input N, output P, output N)
 rd = {'3': '+3V3', '6': '+3V3', '9': '+3V3', '22': '+3V3', '14': 'GND', '30': 'GND', '33': 'GND',
-      '12': None, '13': None, '28': None, '15': None, '16': None,     # EQLS, EQHS, FG, SW, MODE open ("F")
+      '12': 'RD_EQLS', '13': 'RD_EQHS', '28': 'RD_FG', '15': None, '16': None,   # EQLS, EQHS, FG: strap pads; SW, MODE open ("F")
       '25': None, '29': None,                                          # N1SW0 / N1SW1: their pull-downs ("L")
       '19': 'RD_HPD', '32': 'RD_SCL', '31': 'RD_SDA'}
 for lane, (ip, in_, op, on) in RD_CH.items():
@@ -234,6 +249,12 @@ RD_SHIFT = [lib.part('Q', 'Transistor_FET:BSS138', 'BSS138', SOT23, {'1': '+3V3'
 RD_PULLS = [lib.R('22k', 'RD_SCL', '+3V3'), lib.R('22k', 'RD_SDA', '+3V3')]
 # one 100 nF per VDD pin, 4.7 uF bulk (its application schematic and figure 4); placed at the chip's ends (PCB spec)
 RD_DECOUPLE = [lib.C('100nF', '+3V3') for _ in range(4)]
+# Strap pads, unfitted (2026-12-03, Diodes' reference design PI3HDX12311_HDMI2P1_SRC_APP_SCH_REVD: "RSVD" pull-up and
+# pull-down on every strap): the equaliser and flat-gain straps stay at "F" (open) as above, but a link that fails at
+# bring-up can be tuned with a resistor instead of a wire on a 0.4 mm QFN - 0 ohm up = "1", 0 ohm down = "0", 68k down
+# = "R" (the datasheet's 4-level table).  EQLS (pin 12), EQHS (13) and FG (28): a pull-up and a pull-down each.
+RD_STRAP_PADS = [lib.part('R', 'Device:R', 'DNP', R0402, {'1': net, '2': rail}, dnp=True)
+                 for net in ('RD_EQLS', 'RD_EQHS', 'RD_FG') for rail in ('+3V3', 'GND')]
 RD_BULK = lib.C('4.7uF', '+3V3')
 
 # ══ 6. AT32F405 (crystal-less 48 MHz HICK) ═══════════════════════════════════
@@ -301,7 +322,7 @@ BLOCK_TITLES = {
     9: '9. Power input (power-only USB-C, TPS2121 local-first)',
 }
 
-LAYOUT = {1: (20, 30), 8: (20, 140), 2: (20, 250), 3: (20, 400), 4: (350, 30), 5: (350, 190),
+LAYOUT = {1: (20, 30), 8: (20, 140), 2: (20, 250), 3: (20, 400), 4: (350, 30), 5: (350, 440),
           6: (690, 30), 7: (690, 220), 9: (690, 330)}
 COLUMN_W = 280.0
 
@@ -342,12 +363,28 @@ MUX1_XY, MUX2_XY = EB.MUX1_XY, EB.MUX2_XY
 # monitor receptacle's order, so the outputs meet it straight; RD_X centres its pairs on the receptacle's (109.0 ...
 # 113.5, 1.5 mm apart).  RD_Y: as far south as the output side allows (the VDD 22 tie via 0.39 mm short of the
 # receptacle's pads), for the reversal above it (_com_reversal) and the input caps' room on B.Cu behind their vias.
-RD_X, RD_Y = 111.25, 147.65
-RD_VIA_DY = 3.1         # the VDD ties' via rows (input and output side) from the chip's centre
+# 2026-12-03: 1.54 mm north (was 147.65) for the monitor's video ESD row between it and the receptacle; on the output
+# side the via row (the VDD 22 tie and RD_HPD's via, between the pairs) moves 0.2 mm closer to the chip
+# (RD_VIA_DY_OUT), 0.15 mm before the legs spread to the ESD's pads.  The output pairs turn after RD_LEAD_OUT (not
+# RD_LEAD) and RD_HPD's via sits 0.04 mm north of the tie's: between the CK pair's two bends (its 0.45 mm fan west, then
+# its P leg east onto the ESD) there was 8 um too little room for a 0.6 mm via - full run 1 left RD_HPD unrouted, its
+# planned escape blocked by MON_CK_P (now 0.17 mm clear, track and via).
+RD_X, RD_Y = 111.25, 146.11
+RD_VIA_DY = 3.1         # the VDD ties' via row on the input side, from the chip's centre
+RD_VIA_DY_OUT = 2.9     # the output side's (the VDD 22 tie)
+RD_HPD_VIA_DY = 2.86    # RD_HPD's via
 RD_LEAD = 0.25          # straight run past the redriver's pins (0.3 mm out) before a lane turns
+RD_LEAD_OUT = 0.15      # the same on the output side (the monitor's fan-in)
 # its four 100 nF on B.Cu behind the tie vias of VDD pins 3 / 6 / 9 / 22 (PIN_CAP_CHIPS), as on Type B: 2.0 mm of
 # laminate between the VDD pin and the cap's pad holds the via
 PIN_CAP_VIA_GAP = {RD_REF: 2.0}
+# 2026-12-03: the input side's three (VDD 9 / 6 / 3) sit between their tie via and the chip instead (gen_pcb PIN_CAP_AT):
+# behind the via their GND end and its via reached into the reversal network's last B.Cu rows once the redriver moved
+# north for the monitor's video ESD.  Each lies along its via's column on B.Cu, the supply pad towards the via (its edge
+# 0.35 mm from the via's centre: route.py keeps vias out of SMD pads), the GND pad under the input pins, joined by the
+# B.Cu pour to the exposed pad's GND vias 1 mm south.
+PIN_CAP_AT = {f'{RD_REF}.{pin}': (RD_X + dx, round(RD_Y - RD_VIA_DY + 1.1, 3))
+              for pin, dx in (('9', -1.5), ('6', 0.0), ('3', 1.5))}
 
 # ── the HDMI sideband macro (2026-12-02) ──
 # Each receptacle's sideband pins sit at its end (pin 15 SCL, 16 SDA, 17 GND, 18 +5 V, 19 HPD, 0.5 mm apart, 2.5 ...
@@ -358,8 +395,8 @@ PIN_CAP_VIA_GAP = {RD_REF: 2.0}
 # pull-up, 10k to +3V3; the monitor's 5 V cap).  A PC port's 2N7002 sits beside its receptacle (ANCHOR_REF).  The +5 V pin reaches both
 # pull-ups' far pads between the SDA pull-up and the HPD pull-down.  The row sits 0.1 mm clear of the receptacle's
 # courtyard (5.0 mm from its origin).  Until 2026-12-02 PC B's set sat 10 mm away beside MUX 2.
-SB_ROW = 7.1             # 2026-12-02: 1 mm further from every receptacle (was 6.1, 0.1 mm off its courtyard): room for
-#                          the receptacle pins' escapes
+SB_ROW = 7.8             # 2026-12-03: behind the video ESD row (0.15 mm off the sideband ESD's courtyard); 7.1 since
+#                          2026-12-02 (1 mm further than 6.1, for the receptacle pins' escapes)
 SB_DX = (2.5, 3.65, 4.8, 5.95)
 
 
@@ -376,11 +413,15 @@ for _k, _net in enumerate(('PORT_A', 'PORT_B', 'PORT_C')):
     SB_PLACE.update(sb_macro(PC_X[_k], TA_N_Y, 1, (_scl, _sda, _hpd, _gate)))
 SB_PLACE.update(sb_macro(MON_X, TA_S_Y, -1, MON_SIDEBAND + [MON_CAP]))
 
+REC_POS = {'J401': (PC_X[0], TA_N_Y, 180), 'J402': (PC_X[1], TA_N_Y, 180), 'J403': (PC_X[2], TA_N_Y, 180),
+           'J404': (MON_X, TA_S_Y, 0)}
 PLACEMENT = {
     # north: 3 x PC-side receptacles (Port A left, Port B centre, Port C right), 25 mm apart, face 1.0 mm beyond
     # the north edge - the same position as Type B's DP receptacles; south-west: the monitor's
     'J401': (PC_X[0], TA_N_Y, 180), 'J402': (PC_X[1], TA_N_Y, 180), 'J403': (PC_X[2], TA_N_Y, 180),
     'J404': (MON_X, TA_S_Y, 0),
+    # each receptacle's video ESD in a row right behind its pads (extension_base esd_place)
+    **{r: xy for j, (_p, esds) in VIDEO_ESD.items() for r, xy in EB.esd_place('A', REC_POS[j], esds).items()},
     # (the LED and the button: on the east edge since 2026-12-02, extension_base.east_placement)
     # the M3 holes in the corridor east of the west receptacles, 4 mm in from the north / south edge
     **dict(zip(MOUNT_HOLES, EB.HOLE_POS)),
@@ -389,6 +430,17 @@ PLACEMENT = {
     RD_REF: (RD_X, RD_Y, 270),
     # its 4.7 uF bulk west of it, beside the GND pin 14 on its west end
     RD_BULK: (RD_X - 3.6, RD_Y - 1.05, 90),          # 1.05 mm north of the chip's centre: clear of the monitor's sideband row
+    # the DNP strap pads (2026-12-03), placed so the two west straps never cross: EQLS (pin 12, the north one) runs
+    # straight north between the bulk cap and the pins to its pair north of the cap (net pads east, toward it); EQHS
+    # (pin 13) round the cap's south end and up its west side to its pair there (net pads south), its +3V3 pad beside
+    # the cap's.  Left to the auto-placer they interleaved (EQLS's pull-down west, on EQHS's way): two full runs of
+    # three left RD_EQHS unrouted, the third took 3 vias on it.  FG's two east, by pin 28.
+    RD_STRAP_PADS[0]: (RD_X - 4.15, RD_Y - 3.01, 180),   # EQLS - +3V3
+    RD_STRAP_PADS[1]: (RD_X - 3.85, RD_Y - 4.81, 180),   # EQLS - GND
+    RD_STRAP_PADS[2]: (RD_X - 5.15, RD_Y - 0.81, 90),    # EQHS - +3V3
+    RD_STRAP_PADS[3]: (RD_X - 6.05, RD_Y - 3.81, 90),    # EQHS - GND
+    RD_STRAP_PADS[4]: (RD_X + 4.15, RD_Y + 1.89, 0),     # FG - +3V3
+    RD_STRAP_PADS[5]: (RD_X + 4.15, RD_Y - 3.06, 90),    # FG - GND
     # the DDC listener east, by its pins (32 SCL / 31 SDA, the east end's north half): the two 22k lying flat at the
     # pins, the BSS138s east of them, their drains (the monitor's DDC) further east
     RD_PULLS[0]: (RD_X + 4.0, RD_Y - 1.05, 0), RD_PULLS[1]: (RD_X + 4.0, RD_Y + 0.15, 0),
@@ -402,7 +454,9 @@ PLACEMENT = {
     HPD_FETS['PORT_B']: (143.5, 114.3, 90),
     # PC C's (2026-12-02) between its sideband row (y <= 114.0) and the SWD Tag-Connect (y >= 118.4), by hand since the
     # Tag-Connect moved north into the spot the placer had used
-    HPD_FETS['PORT_C']: (164.5, 116.9, 0),
+    # 2026-12-03: on B.Cu right under its sideband row, which moved 0.7 mm south behind the video ESD and left it no room
+    # on top (the Tag-Connect's through holes start at y 118.4)
+    HPD_FETS['PORT_C']: (164.5, 116.6, 0, 'B'),
     # the LED's 5 V data buffer beside the LED
     'U701': EB.U701_POS,
     # the east half: two USB-C port macros on the south edge, the USB interconnect between them, the power court north
@@ -478,10 +532,12 @@ TITLE_NAME = 'Type A 3:1 Extension Box'
 TITLE_COMMENT = 'Stack-up JLC04161H-3313, impedance controlled (TMDS lanes 100 ohm differential), ENIG'
 
 SILK_TEXT = [
-    ('PC A', (PC_X[0], 113.0), 0), ('PC B', (PC_X[1], 113.0), 0), ('PC C', (PC_X[2], 113.0), 0),
+    # (the PC labels 1.5 mm south of 113.0 since 2026-12-03, off the receptacles' video ESD rows)
+    ('PC A', (PC_X[0], 114.5), 0), ('PC B', (PC_X[1], 114.5), 0), ('PC C', (PC_X[2], 114.5), 0),
     # the monitor's label upright west of the redriver (2026-12-02: at (MON_X, 150) it lay over the sideband row)
-    # (MONITOR: 1.5 mm north of 146.4 since 2026-12-02, clear of the moved sideband row)
-    ('MONITOR', (MON_X - 3.6, 144.9), 90), ('USB/LINK', (133.0, 161.5), 0), ('LINK', (149.0, 161.5), 0),
+    # (MONITOR: 1.5 mm north of 146.4 since 2026-12-02, clear of the moved sideband row; 4.25 mm west of MON_X - 3.6
+    # since 2026-12-03, by the west edge: the redriver's DNP strap pads took its old spot)
+    ('MONITOR', (MON_X - 7.85, 144.9), 90), ('USB/LINK', (133.0, 161.5), 0), ('LINK', (149.0, 161.5), 0),
     ('5V IN', (EB.PWR_X, 161.5), 0),
 ]
 
@@ -502,12 +558,12 @@ def build_pcb():
                 KEEP_FREE_CIRCLES=KEEP_FREE_CIRCLES, PIN_CAP_CHIPS=PIN_CAP_CHIPS,
                 PIN_CAP_UNDER=PIN_CAP_UNDER, PIN_CAP_OUT=PIN_CAP_OUT, PIN_CAP_OUT_OK=PIN_CAP_OUT_OK,
                 PIN_CAP_STICK=PIN_CAP_STICK, PIN_CAP_SPREAD=PIN_CAP_SPREAD, PIN_CAP_OUTWARD=PIN_CAP_OUTWARD,
-                VIA_GAP=VIA_GAP, PIN_CAP_VIA_GAP=PIN_CAP_VIA_GAP, FACE_PINS=True, FACE_RAILS=FACE_RAILS,
+                VIA_GAP=VIA_GAP, PIN_CAP_VIA_GAP=PIN_CAP_VIA_GAP, PIN_CAP_AT=PIN_CAP_AT, FACE_PINS=True, FACE_RAILS=FACE_RAILS,
                 PIN_FIRST=PIN_FIRST, ESCAPE_RING=ESCAPE_RING, SPREAD=SPREAD, POWER_NETS=POWER_NETS,
                 ANCHOR_REF=ANCHOR_REF, EP_KEEPOUT=EP_KEEPOUT, MACRO_TWINS=MACRO_TWINS,
                 HORIZONTAL_FIRST=HORIZONTAL_FIRST, FAB_REF_PREFIX=FAB_REF_PREFIX,
                 DRC_RULES=DRC_RULES, STACKUP_NAME=STACKUP_NAME, STACKUP=STACKUP,
-                SILK_TEXT=SILK_TEXT, LOGOS=LOGOS, HW_VERSION=HW_VERSION, VERSION_AT=VERSION_AT,
+                SILK_TEXT=SILK_TEXT, LOGOS=LOGOS, HW_VERSION=HW_VERSION, VERSION_AT=VERSION_AT, DNP=set(RD_STRAP_PADS),
                 TITLE_NAME=TITLE_NAME, TITLE_COMMENT=TITLE_COMMENT,
                 SCH=os.path.join(HERE, 'typeA.kicad_sch'),
                 PCB=os.path.join(HERE, 'typeA.kicad_pcb'),
@@ -778,9 +834,11 @@ def _mon_fanin():
     via row), then each leg out to its pad (the receptacle has a shield pad between a pair's two pins, 1.0 mm apart)."""
     out = []
     pin_y = RD_Y + 1.3525
-    lead_y = RD_Y + 1.9 + RD_LEAD
-    pad_y = TA_S_Y - 3.3674                  # the receptacle's pads (centres; 2.65 mm long)
-    pad_top = pad_y - 1.325
+    lead_y = RD_Y + 1.9 + RD_LEAD_OUT
+    # since 2026-12-03 the legs end on the monitor's video ESD (its far row: pads 0.565 mm long, in line with the
+    # receptacle's); the stubs from there across the ESD to the receptacle's pads are the ESD's (_mon_stubs)
+    pad_y = EB._rec_xy(REC_POS['J404'], 0.0, EB.REC_GEOM['A']['esd_y'] - 0.4)[1]
+    pad_top = pad_y - 0.2825
     for k, lane in enumerate(('CK', 'D0', 'D1', 'D2')):
         pc, fc = RD_X + (k - 1.5) * 1.2, FAN_C[k]
         y0 = lead_y + 0.035
@@ -814,7 +872,7 @@ def _rd_hpd():
     """The redriver's HPD (pin 19, between the CK and D0 outputs): straight out between the pairs to a via at the via
     row, between them (as the VDD ties do), on to the AT32 from there."""
     px = RD_X - 1.2
-    vx, vy = RD_X - 1.5, RD_Y + RD_VIA_DY
+    vx, vy = RD_X - 1.5, RD_Y + RD_HPD_VIA_DY
     return [('RD_HPD', [('seg', (_g(px), _g(RD_Y + 1.3525), _g(px), _g(RD_Y + 1.9), 0.15, 0)),
                         ('seg', (_g(px), _g(RD_Y + 1.9), _g(vx), _g(vy), 0.15, 0)), ('via', (_g(vx), _g(vy)))])]
 
@@ -834,9 +892,22 @@ def _mux_escapes():
 TIE_VIAS = {
     **{f'{RD_REF}.{pin}': (RD_X + dx, RD_Y - RD_VIA_DY, RD_X + px, RD_Y - 1.9)
        for pin, dx, px in (('9', -1.5, -1.2), ('6', 0.0, 0.0), ('3', 1.5, 1.2))},
-    f'{RD_REF}.22': (RD_X, RD_Y + RD_VIA_DY, RD_X, RD_Y + 1.9),
+    f'{RD_REF}.22': (RD_X, RD_Y + RD_VIA_DY_OUT, RD_X, RD_Y + 1.9),
     **EB.shared_tie_vias(MUX_REFS),     # each mux's VCC pin 36, the TS3USB221's VCC
 }
+
+
+def _esd_refs(rec):
+    """A receptacle's lane ESD packages (where its lanes now start)."""
+    return tuple(r for r, c in VIDEO_ESD[rec][1] if c in EB.ESD_LANE_SLOTS)
+
+
+def _esd_stubs():
+    """Every receptacle's video ESD stubs (extension_base esd_stubs)."""
+    return [it for j, (pins, esds) in VIDEO_ESD.items() for it in EB.esd_stubs('A', REC_POS[j], pins, esds, PAIR_W)]
+
+
+MON_LANE_NETS = {f'MON_{lane}_{leg}' for lane in LANES for leg in 'PN'}
 
 
 def route_spec():
@@ -851,13 +922,18 @@ def route_spec():
         pair_order=[r'MUX2_COM', r'PORT_A', r'PORT_B', r'PORT_C'],
         # each lane group's start part (route.py box_links): the direction the passing runs of 2026-12-02 routed
         # them in - the board file's order, which gen_pcb shuffles, used to decide it
-        lane_from={'MUX2_COM': 'U502', 'PORT_A': 'J401', 'PORT_B': 'U502', 'PORT_C': 'U502'},
+        lane_from={'MUX2_COM': 'U502', 'PORT_A': _esd_refs('J401'), 'PORT_B': 'U502', 'PORT_C': 'U502'},
+        # the video ESD (2026-12-03): each line's stub from its receptacle pad across its ESD, laid before the lanes
+        # (the monitor's lanes are planned whole: their stubs are in planned_lanes); the lanes start at the far row
+        lane_stubs=[it for it in _esd_stubs() if it[0] not in MON_LANE_NETS],
+        lane_skip=set().union(*(EB.esd_skip(esds, j, pins) for j, (pins, esds) in VIDEO_ESD.items())),
+        esd_gnd_pads={f'{r}.{p}' for _, esds in VIDEO_ESD.values() for r, _ in esds for p in ('3', '8')},
         corridor_w=0.0,
         pair_layers=(0, 1), b_cost=2.0, stitch_pitch=2.5,
         lane_wps=EB.mux_bundle_rows(lambda seg, c: f'{seg}_{LANES[c]}_P', MUX_REFS),
         # the reversal and the redriver's fan-in are planned whole (tools/route.py planned_lanes): laid before the
         # lanes, their links never routed
-        planned_lanes=_com_reversal() + _mon_fanin(),
+        planned_lanes=_com_reversal() + _mon_fanin() + [it for it in _esd_stubs() if it[0] in MON_LANE_NETS],
         net_layer_cost=EB.NET_LAYER_COST,
         planned_copper=_mux_escapes() + EB.court_taps() + _rd_hpd(),
         # the port connector fan-out, laid before the lanes so the USB pairs (the port A -> switch -> AT32 path, the
