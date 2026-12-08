@@ -24,7 +24,7 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// Whether PC `k`'s hub has failed to reset its AT32F405 although the PC powers it. Unknown (false) without a link.
 fn hub_missing(k: usize) -> bool {
-    kvm::with(|e| e.pc_usb_status(Pc::from_index(k))).is_some_and(|s| {
+    kvm::with(|e| e.pc_usb_status(Pc::of_link(k, false))).is_some_and(|s| {
         s.vbus_mv >= 4000 && s.resets == 0 && matches!(s.usb_state, UsbState::Powered | UsbState::Detached)
     })
 }
@@ -70,6 +70,7 @@ fn findings(started: Instant) -> (u32, bool) {
         }
     }
     bits |= bt_bits();
+    bits |= crate::board::SELFTEST.load(Ordering::Relaxed);
     // A module still starting or being programmed (up to ~20 s) is judged later, after the deadline if need be.
     if matches!(bt::state(), bt::State::Unknown | bt::State::Starting | bt::State::Programming) {
         settled = false;
@@ -125,7 +126,7 @@ pub async fn run() -> ! {
             let link_bit = [selftest::LINK1, selftest::LINK2][k];
             if hub_missing(k) {
                 bits |= bit;
-            } else if kvm::with(|e| e.pc_usb_status(Pc::from_index(k))).is_some_and(|s| s.resets > 0) {
+            } else if kvm::with(|e| e.pc_usb_status(Pc::of_link(k, false))).is_some_and(|s| s.resets > 0) {
                 bits &= !bit;
             }
             let check = link::fw_check(k);

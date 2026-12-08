@@ -1,5 +1,10 @@
-//! Power source, the PWR port's advertised current, the front ports' VBUS switches (software.md §4.7) and the
-//! standby plan (§4.12).
+//! Power source, its advertised current, the front ports' VBUS switches (software.md §4.7) and the standby plan
+//! (§4.12).
+//!
+//! - **0.12.0:** the PWR port's VBUS and CC on the ADC, and PWR_ST (high = the PWR port feeds the board).
+//! - **0.21.0:** the +5V rail on the ADC, the middle mux's ST (low = its IN2, the right side: PC2 / PC4) and which
+//!   ports have VBUS. Which port feeds the KVM is inferred from those, the preference given to the three muxes
+//!   ([`apply_preference`]) and the middle ports' sink gates (scratch/4USB.md §3.5).
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -8,11 +13,12 @@ use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_rp::adc::{Adc, Async, Channel};
 use embassy_rp::gpio::{Flex, Input, Level};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Ticker, Timer};
 use kvm_core::engine::PowerInfo;
 use kvm_core::standby::PowerPlan;
-use kvm_proto::ctrl::{Advertised, PORTS, Port, PowerSource};
+use kvm_proto::ctrl::{Advertised, MiddleState, PORTS, Pc, Port, PowerSource};
 
 use crate::kvm;
 use crate::uartlog::uart_log;
@@ -34,6 +40,17 @@ pub static PORT_SELFTEST: AtomicU8 = AtomicU8::new(0);
 pub static POWER_SELFTEST: AtomicU8 = AtomicU8::new(0);
 /// FAULT must stay high this long after the first switch-on (TPS2553 deglitch ≈ 7.5 ms, plus inrush).
 const FIRST_ON_WATCH: Duration = Duration::from_millis(100);
+/// Front ports are switched on one at a time, this far apart, so their inrush currents never add up on the +5V bulk
+/// (a PC port's 5 V sagged when all of them came on together).
+const STAGGER: Duration = Duration::from_millis(15);
+static SWITCH_ON: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+
+/// Switches front port `index` on, after the one before it has had [`STAGGER`] to charge.
+async fn switch_on(index: usize) {
+    let _turn = SWITCH_ON.lock().await;
+    kvm::with_board(|b| b.ports[index].power(true));
+    Timer::after(STAGGER).await;
+}
 
 /// Whether each front port may have VBUS under the standby plan; [`port_power`] follows it.
 static PORT_ALLOWED: [AtomicBool; PORTS] = [const { AtomicBool::new(true) }; PORTS];
@@ -65,14 +82,44 @@ fn mv(raw: u16) -> u32 {
     raw as u32 * 3300 / 4095
 }
 
+/// What tells the board's supply apart, per board.
+pub enum Sense {
+    /// 0.12.0: the PWR port's CC lines (through 10 kOhm) and PWR_ST.
+    Legacy { cc1: Channel<'static>, cc2: Channel<'static>, pwr_st: Input<'static> },
+    /// 0.21.0: the middle mux's ST (open drain, 10 kOhm up): low while it takes IN2 (5V_R).
+    Rear4 { st_m: Input<'static> },
+}
+
 pub struct Inputs {
     pub adc: Adc<'static, Async>,
+    /// VSNS: the PWR port's VBUS (0.12.0) or the +5V rail (0.21.0), × 47/147.
     pub vsns: Channel<'static>,
-    pub cc1: Channel<'static>,
-    pub cc2: Channel<'static>,
     /// The die's temperature sensor (for the diagnostics).
     pub temp: Channel<'static>,
-    pub pwr_st: Input<'static>,
+    pub sense: Sense,
+}
+
+/// 0.21.0: the port that feeds the KVM, as far as can be told. The middle mux takes the side ST names; that side's
+/// half mux takes its PC1 / PC2 input while it has VBUS (it is the priority input, and has no gate), else the middle
+/// port if that has VBUS and its gate lets it; a preference (`prefer`) on that half mux comes first where its input
+/// can feed.
+fn source_rear4(right: bool, prefer: Option<Pc>, hub_vbus: [bool; 2], middle_feeds: [bool; 2]) -> PowerSource {
+    let (hub, mid, k) = if right { (Pc::Pc2, Pc::Pc4, 1) } else { (Pc::Pc1, Pc::Pc3, 0) };
+    let (hub_ok, mid_ok) = (hub_vbus[k], middle_feeds[k]);
+    let pick = match prefer {
+        Some(p) if p == mid && mid_ok => Some(mid),
+        Some(p) if p == hub && hub_ok => Some(hub),
+        _ if hub_ok => Some(hub),
+        _ if mid_ok => Some(mid),
+        _ => None,
+    };
+    pick.map_or(PowerSource::Unknown, PowerSource::pc)
+}
+
+/// Gives the power muxes the config's preference (0.21.0; nothing elsewhere).
+pub fn apply_preference(prefer: Option<Pc>) {
+    kvm::with_board(|b| b.prefer(prefer));
+    info!("power preference: {}", prefer);
 }
 
 /// The temperature sensor's reading in tenths of a °C: 0.706 V at 27 °C, falling 1.721 mV/°C (datasheet §12.4.6).
@@ -85,24 +132,51 @@ fn temp_dc(raw: u16) -> i16 {
 pub async fn monitor(mut i: Inputs) -> ! {
     let mut ticker = Ticker::every(PERIOD);
     let mut readings = 0u8;
+    let mut preference = None;
     loop {
         ticker.next().await;
-        // VSNS_PWR = VBUS × 47k / (100k + 47k).
-        let vbus = i.adc.read(&mut i.vsns).await.map_or(0, |r| mv(r) * 147 / 47) as u16;
-        let cc1 = i.adc.read(&mut i.cc1).await.map_or(0, mv) as u16;
-        let cc2 = i.adc.read(&mut i.cc2).await.map_or(0, mv) as u16;
+        // VSNS = VBUS (or +5V) × 47k / (100k + 47k).
+        let vsns = i.adc.read(&mut i.vsns).await.map_or(0, |r| mv(r) * 147 / 47) as u16;
         if let Ok(raw) = i.adc.read(&mut i.temp).await {
             crate::diag::TEMP_DC.store(temp_dc(raw), Ordering::Relaxed);
         }
-        crate::diag::PWR_CC_MV.store(cc1.max(cc2), Ordering::Relaxed);
-        let source = if i.pwr_st.is_high() && vbus > 4000 { PowerSource::PwrPort } else { PowerSource::PcBus };
-        let adv = if vbus > 4000 { Advertised::from_cc_mv(cc1.max(cc2)) } else { Advertised::None };
-        kvm::with(|e| e.set_power(PowerInfo { source, adv_pwr: adv, vbus_pwr_mv: vbus }));
-        // Judge the fifth reading (1 s in): the power path and the PWR adapter have settled by then.
         readings = readings.saturating_add(1);
-        if readings == 5 {
-            let ok = power_plausible(i.pwr_st.is_high(), vbus, cc1.max(cc2));
-            POWER_SELFTEST.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        match &mut i.sense {
+            Sense::Legacy { cc1, cc2, pwr_st } => {
+                let cc1 = i.adc.read(cc1).await.map_or(0, mv) as u16;
+                let cc2 = i.adc.read(cc2).await.map_or(0, mv) as u16;
+                crate::diag::PWR_CC_MV.store(cc1.max(cc2), Ordering::Relaxed);
+                let source = if pwr_st.is_high() && vsns > 4000 { PowerSource::PwrPort } else { PowerSource::PcBus };
+                let adv = if vsns > 4000 { Advertised::from_cc_mv(cc1.max(cc2)) } else { Advertised::None };
+                kvm::with(|e| e.set_power(PowerInfo { source, adv_pwr: adv, rail_mv: vsns }));
+                // Judge the fifth reading (1 s in): the power path and the PWR adapter have settled by then.
+                if readings == 5 {
+                    let ok = power_plausible(pwr_st.is_high(), vsns, cc1.max(cc2));
+                    POWER_SELFTEST.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+                }
+            }
+            Sense::Rear4 { st_m } => {
+                let right = st_m.is_low();
+                let prefer = kvm::with(|e| e.config().power_prefer);
+                if readings == 1 || prefer != preference {
+                    preference = prefer;
+                    apply_preference(prefer);
+                }
+                let fed = |s: u8| s == MiddleState::Pc as u8 || s == MiddleState::Charger as u8;
+                let middle_feeds = [0, 1].map(|k| fed(crate::middle::STATE[k].load(Ordering::Relaxed)));
+                let source = kvm::with(|e| {
+                    let hub_vbus = [Pc::Pc1, Pc::Pc2].map(|pc| e.pc_info(pc).is_some_and(|p| p.vbus_mv >= 4000));
+                    let source = source_rear4(right, prefer, hub_vbus, middle_feeds);
+                    e.set_power(PowerInfo { source, adv_pwr: Advertised::None, rail_mv: vsns });
+                    source
+                });
+                if readings == 5 {
+                    // The rail behind the muxes, whatever feeds it.
+                    let ok = (4400..=5600).contains(&vsns);
+                    POWER_SELFTEST.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+                    uart_log!("power: +5V {} mV from {:?}", vsns, source);
+                }
+            }
         }
     }
 }
@@ -114,7 +188,7 @@ pub async fn port_power(port: Port, mut fault: Flex<'static>) -> ! {
     // Self-test: FAULT is released while the switch is off, and stays released through the first switch-on.
     Timer::after_millis(1).await;
     let mut bad = fault.is_low();
-    kvm::with_board(|b| b.ports[index].power(true));
+    switch_on(index).await;
     if !bad {
         bad = matches!(select(fault.wait_for_low(), Timer::after(FIRST_ON_WATCH)).await, Either::First(()));
     }
@@ -123,7 +197,7 @@ pub async fn port_power(port: Port, mut fault: Flex<'static>) -> ! {
         kvm::with(|e| e.port_fault(port));
         kvm::with_board(|b| b.ports[index].power(false));
         Timer::after(FAULT_BACKOFF).await;
-        kvm::with_board(|b| b.ports[index].power(true));
+        switch_on(index).await;
         Timer::after_millis(20).await;
     }
     loop {
@@ -175,7 +249,7 @@ pub async fn port_power(port: Port, mut fault: Flex<'static>) -> ! {
                 continue;
             }
         }
-        kvm::with_board(|b| b.ports[index].power(true));
+        switch_on(index).await;
         // Let FAULT settle after inrush before watching it again.
         Timer::after_millis(20).await;
     }

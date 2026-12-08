@@ -16,6 +16,7 @@ mod flash;
 mod host;
 mod kvm;
 mod link;
+mod middle;
 mod modstream;
 mod power;
 mod selftest;
@@ -32,25 +33,25 @@ use embassy_rp::adc::{self, Adc};
 use embassy_rp::block::{self, Architecture, Block, Security};
 use embassy_rp::flash::Flash;
 use embassy_rp::gpio::{Flex, Input, Level, Output, Pull};
+use embassy_rp::i2c::{self, I2c};
 use embassy_rp::interrupt;
 use embassy_rp::multicore::{Stack, spawn_core1};
-use embassy_rp::peripherals::{PIO0, SPI0, SPI1, UART0};
+use embassy_rp::peripherals::{I2C0, PIO0, SPI0, SPI1, UART0};
 use embassy_rp::pio::{self, Pio};
 use embassy_rp::pio_programs::ws2812::{PioWs2812, PioWs2812Program};
 use embassy_rp::spi::{self, Spi};
 use embassy_rp::uart::{self, BufferedUart, UartTx};
 use embassy_rp::{bind_interrupts, dma, pac};
-use kvm_proto::ctrl::{Info, Port, caps};
+use kvm_proto::ctrl::{Info, Port, caps, selftest as st};
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
 
-use crate::board::{At32Lines, Board, FrontPort, Router};
+use crate::board::{At32Lines, Board, FrontPort, Kind, Router};
 
 const VERSION: (u8, u8, u8) = kvm_proto::FIRMWARE_VERSION;
 pub const FW_VERSION: u32 = kvm_proto::version_u32(VERSION.0, VERSION.1, VERSION.2);
+/// The first board the image runs on (`FwId`: `odkvmctl update` checks the major version only).
 const HW: (u8, u8, u8) = kvm_proto::HARDWARE_VERSION;
-/// The first board with the Aux 1 port: what `Info` reports where [`board::has_aux1`] finds it.
-const HW_AUX1: (u8, u8, u8) = kvm_proto::HARDWARE_VERSION_AUX1;
 
 /// Which firmware and board this image is: `odkvmctl update` refuses an image for another board.
 #[used]
@@ -70,6 +71,7 @@ static IMAGE_DEF: Block<3> = Block::new([
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => pio::InterruptHandler<PIO0>;
     UART0_IRQ => uart::BufferedInterruptHandler<UART0>;
+    I2C0_IRQ => i2c::InterruptHandler<I2C0>;
     ADC_IRQ_FIFO => adc::InterruptHandler;
     DMA_IRQ_0 => dma::InterruptHandler<embassy_rp::peripherals::DMA_CH0>,
         dma::InterruptHandler<embassy_rp::peripherals::DMA_CH1>,
@@ -151,27 +153,91 @@ async fn main(spawner: Spawner) {
     let mut uart_cfg = uart::Config::default();
     uart_cfg.baudrate = uartlog::BAUD;
     spawner.spawn(unwrap!(uartlog::run(UartTx::new(p.UART1, p.PIN_36, p.DMA_CH5, Irqs, uart_cfg))));
-    // Which board: the Aux 1 port's FAULT line has a pull-up from 0.19.0 on, before its power switch is ever on.
+    // Which board (scratch/4USB_firmware_plan.md §2). Nothing whose meaning differs between the boards is driven
+    // before this: until GPIO0 and GPIO1 are set below, a 0.21.0 board's USB switches sit on their pull-downs, the
+    // recovery path PC4 <-> RP2354B, as with a blank chip or the boot ROM.
     let mut aux1_fault = Flex::new(p.PIN_10);
-    let aux1 = board::has_aux1(&mut aux1_fault).await;
-    let (v, hw) = (VERSION, if aux1 { HW_AUX1 } else { HW });
+    let straps = {
+        let mut gpio0 = Flex::new(p.PIN_0.reborrow());
+        let mut gpio4 = Flex::new(p.PIN_4.reborrow());
+        let mut gpio5 = Flex::new(p.PIN_5.reborrow());
+        board::straps(&mut gpio0, &mut gpio4, &mut gpio5, &mut aux1_fault).await
+    };
+    // S2: the TUSB320s, only behind a 0.21.0 strap (on 0.12.0 GPIO4/5 are unconnected and stay inputs).
+    let mut tusb = None;
+    let mut found = [false; 2];
+    if straps.rear4() {
+        let mut cfg = i2c::Config::default();
+        cfg.frequency = 100_000;
+        // 4.7 kOhm on the board.
+        cfg.sda_pullup = false;
+        cfg.scl_pullup = false;
+        let mut bus = I2c::new_async(p.I2C0, p.PIN_5, p.PIN_4, Irqs, cfg);
+        found = middle::probe(&mut bus).await;
+        tusb = Some(bus);
+    }
+    let kind = straps.kind(found[0], found[1]);
+    // GPIO0 to Hub-0 now: low on 0.12.0, high on 0.21.0. GPIO1: PWR_ST (an input) on 0.12.0; PC4_SEL high (PC4 to
+    // AT32F405 #2) on a 0.21.0 board whose middle ports answered, never driven on a degraded one.
+    let svc_sel = Output::new(p.PIN_0, Board::hub0_level(kind));
+    let hw = kind.hardware();
+    let v = VERSION;
     uartlog::uart_log!(
-        "OpenDynKVM RP2354B firmware {}.{}.{}, hardware {}.{}.{}{}",
+        "OpenDynKVM RP2354B firmware {}.{}.{}, hardware {}.{}.{} ({:?}, straps {:?})",
         v.0,
         v.1,
         v.2,
         hw.0,
         hw.1,
         hw.2,
-        if aux1 { " (Aux 1 port found)" } else { " or later before 0.19.0 (no Aux 1 port)" }
+        kind,
+        straps
     );
+    if kind.degraded() {
+        uartlog::uart_log!("0.21.0 strap but no TUSB320 answers: PC3 and PC4 are off");
+    }
+    let mut board_bits = 0;
+    if !straps.consistent() {
+        board_bits |= st::BOARD;
+    }
+    if kind.rear4() {
+        if kind.degraded() {
+            board_bits |= st::BOARD;
+        }
+        if !found[0] {
+            board_bits |= st::MIDDLE3;
+        }
+        if !found[1] {
+            board_bits |= st::MIDDLE4;
+        }
+    }
+    board::SELFTEST.store(board_bits, core::sync::atomic::Ordering::Relaxed);
 
-    // Hub-0 out of reset and told that its upstream is powered; the RP2354B's USB goes to Hub-0 (SVC_SEL low = Hub-0: the
-    // service connector sits on the switch's USB2 channel since rev 8, so SEL0 is inverted - gen_schematic.py block 6).
-    let mut svc_sel = Output::new(p.PIN_0, Level::High);
+    // The pins that differ, per board: the power readings, the mux preferences, PC4_SEL.
+    let (sense, pmux, pc4_sel) = match kind {
+        Kind::Legacy { .. } => (
+            power::Sense::Legacy {
+                cc1: adc::Channel::new_pin(p.PIN_41, Pull::None),
+                cc2: adc::Channel::new_pin(p.PIN_42, Pull::None),
+                pwr_st: Input::new(p.PIN_1, Pull::None),
+            },
+            None,
+            None,
+        ),
+        Kind::Rear4 { .. } if kind.degraded() => {
+            (power::Sense::Rear4 { st_m: Input::new(p.PIN_42, Pull::None) }, None, None)
+        }
+        Kind::Rear4 { .. } => (
+            power::Sense::Rear4 { st_m: Input::new(p.PIN_42, Pull::None) },
+            Some([Flex::new(p.PIN_30), Flex::new(p.PIN_31), Flex::new(p.PIN_41)]),
+            Some(Output::new(p.PIN_1, Level::High)),
+        ),
+    };
+    let aux1 = kind.aux1();
+
+    // Hub-0 out of reset and told that its upstream is powered.
     let hub0_rst = Output::new(p.PIN_2, Level::High);
     let hub0_vbus = Output::new(p.PIN_3, Level::High);
-    svc_sel.set_low();
 
     // Routers on Hub-0 (the KVM path), as the board's straps hold them at power-up: SEL1/SEL0 = 1/0 = MHL
     // (`FrontPort::route`, TS3USB3031 Table 6-1). The engine starts from that and routes a port only when it leaves it.
@@ -193,7 +259,7 @@ async fn main(spawner: Spawner) {
             en: Output::new(p.PIN_32, Level::Low),
         },
     ];
-    let board = Board { ports, hub0_rst, _hub0_vbus: hub0_vbus, svc_sel };
+    let board = Board::new(kind, ports, hub0_rst, hub0_vbus, svc_sel, pmux);
 
     flash::init(Flash::new_blocking(p.FLASH));
     // The partition table first: it says whether the data and module partitions are this firmware's.
@@ -210,6 +276,7 @@ async fn main(spawner: Spawner) {
             | caps::PASSTHROUGH
             | caps::VIAL
             | if aux1 { caps::AUX1 } else { 0 }
+            | if kind.rear4() { caps::PCS4 } else { 0 }
             | if updates { caps::FW_UPDATE } else { 0 }
             | if modstream::available() { caps::BT_UPDATE } else { 0 },
         bt_fw: 0,
@@ -231,8 +298,8 @@ async fn main(spawner: Spawner) {
     storage::load_at32_record(&store, link::image_crc(), held);
 
     // Core 1: the two SPI links, each with its AT32F405's reset and boot lines and its PC hub's reset.
-    let at1 = At32Lines::new(Flex::new(p.PIN_13), Output::new(p.PIN_14, Level::Low), Flex::new(p.PIN_6));
-    let at2 = At32Lines::new(Flex::new(p.PIN_39), Output::new(p.PIN_43, Level::Low), Flex::new(p.PIN_35));
+    let at1 = At32Lines::new(Flex::new(p.PIN_13), Output::new(p.PIN_14, Level::Low), Flex::new(p.PIN_6), None);
+    let at2 = At32Lines::new(Flex::new(p.PIN_39), Output::new(p.PIN_43, Level::Low), Flex::new(p.PIN_35), pc4_sel);
     let mut spi_cfg = spi::Config::default();
     spi_cfg.frequency = link::SPI_HZ;
     let spi0 = Spi::new(p.SPI0, p.PIN_18, p.PIN_19, p.PIN_16, p.DMA_CH0, p.DMA_CH1, Irqs, spi_cfg.clone());
@@ -309,12 +376,14 @@ async fn main(spawner: Spawner) {
     let inputs = power::Inputs {
         adc,
         vsns: adc::Channel::new_pin(p.PIN_40, Pull::None),
-        cc1: adc::Channel::new_pin(p.PIN_41, Pull::None),
-        cc2: adc::Channel::new_pin(p.PIN_42, Pull::None),
         temp: adc::Channel::new_temp_sensor(p.ADC_TEMP_SENSOR),
-        pwr_st: Input::new(p.PIN_1, Pull::None),
+        sense,
     };
     spawner.spawn(unwrap!(power::monitor(inputs)));
+    // The middle ports (0.21.0): their CC controllers' interrupt, open drain, wired-OR.
+    if let Some(bus) = tusb.filter(|_| found.iter().any(|f| *f)) {
+        spawner.spawn(unwrap!(middle::run(bus, Input::new(p.PIN_7, Pull::Up), found)));
+    }
     // Each port's FAULT line (inputs, with their 10 kΩ pull-ups on the board): Aux 1's only where the board has it.
     let faults =
         [(Port::Keyboard, Flex::new(p.PIN_23)), (Port::Mouse, Flex::new(p.PIN_27)), (Port::Aux2, Flex::new(p.PIN_33))];

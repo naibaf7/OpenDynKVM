@@ -1,6 +1,6 @@
 [package]
 name = "kvm-at32f405"
-description = "OpenDynKVM firmware for the two PC-facing AT32F405s (software.md §5)"
+description = "OpenDynKVM firmware for the two PC-facing AT32F405s: an HS device behind each PC hub, and the middle rear port as an FS device or a host for LINK boxes (software.md §5)"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 kvm-proto = { path = "../../crates/kvm-proto", features = ["defmt"] }
 kvm-usbdev = { path = "../../crates/kvm-usbdev", features = ["defmt"] }
+kvm-usbhost = { path = "../../crates/kvm-usbhost", features = ["defmt"] }
 at32f4xx-pac = { version = "0.4", features = ["at32f405", "rt", "critical-section"] }
 cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-single-core"] }
 cortex-m-rt = "0.7.5"
@@ -18,7 +19,7 @@ embassy-time-driver = { version = "0.2.2", features = ["tick-hz-1_000"] }
 embassy-time-queue-utils = "0.3"
 embassy-futures = "0.1.2"
 embassy-usb-driver = "0.2.2"
-embassy-usb-synopsys-otg = { version = "0.4", features = ["defmt"] }
+embassy-usb-synopsys-otg = { version = "0.4", features = ["defmt", "host"] }
 critical-section = "1.2"
 heapless = "0.9"
 static_cell = "2.1"

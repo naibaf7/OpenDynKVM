@@ -14,8 +14,9 @@ use kvm_proto::ext::msg::NO_INPUT;
 use crate::board::{self, Board};
 use crate::edid;
 
-/// A Type B or Type A source reads an HPD low of at least this long as an unplug and trains the link afresh.
-const RETRAIN_LOW: Duration = Duration::from_millis(100);
+/// A Type B or Type A source reads an HPD low of at least this long as an unplug and trains the link afresh. The
+/// master may ask for a longer one (`VIDEO_SELECT.hpd_low`): [`State::hpd_low_ms`].
+const RETRAIN_LOW_MS: u16 = kvm_proto::ext::msg::HPD_LOW_DEFAULT_MS;
 /// The monitor's HPD must hold a level this long to count.
 const HPD_DEBOUNCE: Duration = Duration::from_millis(20);
 /// Type A: the redriver's HPD low for longer than its THPD_UNPLUG (2-4 ms, PI3HDX12311.pdf) resets it: unplug mode,
@@ -38,6 +39,8 @@ pub struct State {
     pub inputs_hpd: u8,
     /// A video state change the master hasn't been told of (`STATUS.flags`).
     pub changed: bool,
+    /// The HPD pulse: the master's last `VIDEO_SELECT.hpd_low`, or the default.
+    pub hpd_low_ms: u16,
 }
 
 pub static STATE: Mutex<RefCell<State>> = Mutex::new(RefCell::new(State {
@@ -46,11 +49,12 @@ pub static STATE: Mutex<RefCell<State>> = Mutex::new(RefCell::new(State {
     monitor: false,
     inputs_hpd: 0,
     changed: false,
+    hpd_low_ms: RETRAIN_LOW_MS,
 }));
 
 #[derive(Clone, Copy)]
 pub enum Cmd {
-    Select { input: u8, retrain: bool },
+    Select { input: u8, retrain: bool, hpd_low_ms: u16 },
     /// Type A: read the monitor's EDID again.
     Learn,
 }
@@ -85,7 +89,7 @@ fn type_a_outputs(input: u8, bits: u8, edid_on: bool) {
 }
 
 fn edid_valid() -> bool {
-    critical_section::with(|cs| edid::CACHE.borrow_ref(cs).valid)
+    critical_section::with(|cs| edid::CACHE.borrow_ref(cs).valid())
 }
 
 /// Type A: which inputs get HPD high. Once a monitor EDID is cached every input keeps it (the PCs keep their
@@ -111,7 +115,7 @@ async fn apply(board: Board, input: u8, retrain: bool) {
             } else if retrain {
                 // every input's HPD drops through its 100k while the muxes are off; the new PC then sees a rising edge
                 board::MUX_EN.set(false);
-                Timer::after(RETRAIN_LOW).await;
+                Timer::after(hpd_low()).await;
                 set_muxes(input);
                 board::MUX_EN.set(true);
             } else {
@@ -150,7 +154,7 @@ async fn apply(board: Board, input: u8, retrain: bool) {
             board::MUX_EN.set(true);
             board::RD_HPD.set(monitor);
             if retrain {
-                Timer::after(RETRAIN_LOW).await;
+                Timer::after(hpd_low()).await;
                 bits = type_a_hpd(input, monitor);
                 type_a_outputs(input, bits, edid_on);
             }
@@ -162,34 +166,66 @@ async fn apply(board: Board, input: u8, retrain: bool) {
     }
 }
 
+fn hpd_low() -> Duration {
+    Duration::from_millis(state(|s| s.hpd_low_ms) as u64)
+}
+
+/// What [`learn`] found.
+#[derive(PartialEq, Eq)]
+enum Learnt {
+    Failed,
+    Same,
+    /// The PCs without the monitor get another EDID than before.
+    Changed,
+}
+
 /// Type A: reads the monitor's EDID with the muxes off, so no PC talks on its DDC meanwhile.
-async fn learn() -> bool {
+async fn learn() -> Learnt {
     let input = state(|s| s.input);
     board::MUX_EN.set(false);
     Timer::after_millis(20).await;
-    let mut buf = [0u8; edid::LEN];
+    let mut buf = [0u8; edid::MAX_LEN];
     let got = edid::read_monitor(&mut buf).await;
     if input != NO_INPUT {
         board::MUX_EN.set(true);
     }
     match got {
-        Some(n) => {
-            critical_section::with(|cs| {
+        Some(good) => {
+            let (was, changed, blocks, cut) = critical_section::with(|cs| {
                 let mut c = edid::CACHE.borrow_ref_mut(cs);
-                c.data = buf;
-                if n == 128 {
-                    c.data[128..].fill(0);
-                }
-                c.valid = true;
+                let was = c.valid();
+                c.raw = buf;
+                let changed = c.settle();
+                (was, changed, c.blocks, c.cut)
             });
-            info!("monitor EDID cached: {} bytes", n);
-            true
+            info!("monitor EDID: {} good blocks, {} served{}", good, blocks, if cut { " (cut)" } else { "" });
+            if changed {
+                state(|s| s.changed = true);
+            }
+            if was && changed { Learnt::Changed } else { Learnt::Same }
         }
         None => {
             warn!("monitor EDID read failed");
-            false
+            Learnt::Failed
         }
     }
+}
+
+/// Type A: the inputs without the monitor read the EDID again (another monitor, or one whose EDID changed): their HPD
+/// low for the pulse, then back.
+async fn pulse_others() {
+    let (input, monitor) = state(|s| (s.input, s.monitor));
+    let edid_on = edid_valid();
+    let bits = type_a_hpd(input, monitor);
+    let own = if (input as usize) < 3 { bits & 1 << input } else { 0 };
+    type_a_outputs(input, own, edid_on);
+    state(|s| s.inputs_hpd = own);
+    Timer::after(hpd_low()).await;
+    type_a_outputs(input, bits, edid_on);
+    state(|s| {
+        s.inputs_hpd = bits;
+        s.changed = true;
+    });
 }
 
 /// Runs the video path: commands from the link and the button, and the monitor's HPD.
@@ -207,14 +243,21 @@ pub async fn run(board: Board) -> ! {
     let mut monitor = false;
     loop {
         match select(CMD.wait(), ticker.next()).await {
-            Either::First(Cmd::Select { input, retrain }) => {
-                info!("select input {} (retrain {})", input, retrain);
+            Either::First(Cmd::Select { input, retrain, hpd_low_ms }) => {
+                info!("select input {} (retrain {}, {} ms)", input, retrain, hpd_low_ms);
+                state(|s| s.hpd_low_ms = hpd_low_ms);
                 apply(board, input, retrain).await;
             }
             Either::First(Cmd::Learn) => {
-                if board == Board::TypeA && monitor && learn().await {
-                    let input = state(|s| s.input);
-                    apply(board, input, false).await;
+                if board == Board::TypeA && monitor {
+                    let learnt = learn().await;
+                    if learnt != Learnt::Failed {
+                        let input = state(|s| s.input);
+                        apply(board, input, false).await;
+                    }
+                    if learnt == Learnt::Changed {
+                        pulse_others().await;
+                    }
                 }
             }
             Either::Second(()) => {}
@@ -238,10 +281,11 @@ pub async fn run(board: Board) -> ! {
                 s.changed = true;
             });
             let input = state(|s| s.input);
-            if board == Board::TypeA && monitor {
-                let _ = learn().await;
-            }
+            let learnt = if board == Board::TypeA && monitor { learn().await } else { Learnt::Failed };
             apply(board, input, board == Board::TypeA && monitor).await;
+            if learnt == Learnt::Changed {
+                pulse_others().await;
+            }
         }
     }
 }

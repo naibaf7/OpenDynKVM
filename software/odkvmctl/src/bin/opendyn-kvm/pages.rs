@@ -7,9 +7,9 @@ use kvm_core::config::{LONG_PRESS_RANGE_MS, TAP_MAX_MS};
 use kvm_core::engine::{LEARN_MS, UNLOCK_WAIT_MS};
 use kvm_core::hotkey::format_spec;
 use kvm_proto::ctrl::{
-    ConfigValue, Device, Hotkey, HotkeyAction, HotkeyBinding, HotkeyKind, KeyAction, LearnEnd, LinkState, MAX_HOTKEYS,
-    MAX_PROFILES, Pc, Polling, Port, PortMode, PortState, ProfileName, Rgb, Routing, Target, VialMode, caps, class,
-    diag, selftest, status_flags,
+    ConfigValue, Device, Host, Hotkey, HotkeyAction, HotkeyBinding, HotkeyKind, KeyAction, LearnEnd, LinkState,
+    MAX_HOTKEYS, MAX_PROFILES, Pc, Polling, Port, PortMode, PortState, ProfileName, Rgb, Routing, Target, VialMode,
+    caps, class, diag, selftest, status_flags,
 };
 use odkvmctl::client::{DeviceSlot, Snapshot};
 use odkvmctl::{autostart, fl, i18n, local, names};
@@ -18,7 +18,7 @@ use crate::look::{self, BAD, GOOD, WARN, card, chip, ink, note};
 use crate::worker::UiCmd;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::worker::{MirrorInfo, MirrorPick};
-use crate::{App, accent_of, config, pc_colors, switch_target};
+use crate::{App, accent_of, config, pc_colors, pcs_per_row, switch_target};
 
 /// How often the Firmware page reads the diagnostics while it is shown.
 const DIAG_EVERY: Duration = Duration::from_secs(2);
@@ -141,7 +141,10 @@ fn offered_actions(s: &Snapshot, now: HotkeyAction) -> Vec<HotkeyAction> {
             let wireless = matches!(a, HotkeyAction::NextHost | HotkeyAction::PrevHost)
                 || matches!(a, HotkeyAction::SelectHost(h) if h.bt_slot().is_some());
             let unused_profile = matches!(a, HotkeyAction::SelectProfile(n) if *n >= profiles);
-            *a == now || (*a != HotkeyAction::None && !(wireless && !s.has_bluetooth()) && !unused_profile)
+            // PC3 and PC4 only on a board that has them.
+            let missing_pc = matches!(a, HotkeyAction::SelectHost(h) if h.as_pc().is_some_and(|pc| !s.has_pc(pc)));
+            *a == now
+                || (*a != HotkeyAction::None && !(wireless && !s.has_bluetooth()) && !unused_profile && !missing_pc)
         })
         .collect()
 }
@@ -264,14 +267,9 @@ impl App {
                     _ => p.weak,
                 };
                 ui.label(RichText::new(names::link(link)).color(ink(ui, link_color)));
-                note(
-                    ui,
-                    fl!(
-                        "pc-vbus",
-                        volts = i18n::decimal(st.vbus_mv[k + 1] as f64 / 1000.0, 2),
-                        offers = names::advertised(st.adv_pc[k])
-                    ),
-                );
+                if let Some(info) = s.pc(pc) {
+                    note(ui, names::pc_line(info));
+                }
                 let switchable = st.flags & status_flags::SW_SWITCH_ALLOWED != 0;
                 let button =
                     egui::Button::new(RichText::new(if active { fl!("showing") } else { fl!("switch-here") }).strong())
@@ -291,9 +289,9 @@ impl App {
     pub(crate) fn switch_to(&self, t: Target) {
         if let Some(snap) = self.shared.lock().unwrap().snap.as_mut() {
             let st = &mut snap.status;
-            match t {
-                Target::Pc1 | Target::Pc2 => {
-                    st.active = if t == Target::Pc1 { Pc::Pc1 } else { Pc::Pc2 };
+            match t.host().and_then(Host::as_pc) {
+                Some(pc) => {
+                    st.active = pc;
                     // Leaving a Bluetooth host: the PC buttons light up now, not at the next refresh.
                     st.bt_active = 0;
                 }
@@ -308,10 +306,24 @@ impl App {
     }
 
     pub(crate) fn overview(&self, ui: &mut Ui, s: &Snapshot) {
-        ui.columns(2, |cols| {
-            self.pc_card(&mut cols[0], s, Pc::Pc1);
-            self.pc_card(&mut cols[1], s, Pc::Pc2);
-        });
+        // The PCs as the rear panel has them, left to right; four on two rows (PC1 PC3 / PC4 PC2), or the cards
+        // run past the page's right edge.
+        let pcs: Vec<Pc> = s.panel_pcs().collect();
+        let per_row = pcs_per_row(pcs.len());
+        for (i, row) in pcs.chunks(per_row).enumerate() {
+            if i > 0 {
+                ui.add_space(8.0);
+            }
+            ui.columns(per_row, |cols| {
+                for (col, pc) in cols.iter_mut().zip(row.iter().copied()) {
+                    self.pc_card(col, s, pc);
+                }
+            });
+        }
+        if s.degraded_board() {
+            ui.add_space(8.0);
+            note(ui, fl!("board-degraded-note"));
+        }
         self.overview_bt(ui, s);
         ui.add_space(8.0);
         card(ui, &fl!("front-ports"), |ui| {
@@ -1069,16 +1081,12 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     let colors = pc_colors(s);
-                    for (k, pc) in [Pc::Pc1, Pc::Pc2].into_iter().enumerate() {
+                    for pc in s.panel_pcs() {
+                        let k = pc.index();
                         ui.label(fl!("pc-colour", pc = pc.name().to_uppercase()));
                         let mut c = [colors[k].r, colors[k].g, colors[k].b];
                         if ui.color_edit_button_srgb(&mut c).changed() {
-                            let rgb = Rgb::new(c[0], c[1], c[2]);
-                            self.set(if pc == Pc::Pc1 {
-                                ConfigValue::ColorPc1(rgb)
-                            } else {
-                                ConfigValue::ColorPc2(rgb)
-                            });
+                            self.set(crate::pc_color_value(pc, Rgb::new(c[0], c[1], c[2])));
                         }
                         ui.add_space(12.0);
                     }

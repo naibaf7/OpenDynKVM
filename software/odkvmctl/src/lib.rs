@@ -6,6 +6,7 @@ pub mod ble;
 pub mod bootsel;
 pub mod client;
 pub mod ddc;
+pub mod direct;
 pub mod firmware;
 pub mod i18n;
 pub mod icon;

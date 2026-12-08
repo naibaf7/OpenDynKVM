@@ -279,21 +279,21 @@ mod tests {
         assert_eq!(d.sent, [mccs::set_vcp_request(0x60, 0x1B)]);
     }
 
-    use crate::local::DisplayMode::{self, Follow, Off, Pc1, Pc2};
+    use crate::local::DisplayMode::{self, Follow, Off, Pc1, Pc2, Pc4};
 
     fn b(id: &str, inputs: [Option<u16>; 2], profiles: [DisplayMode; 4]) -> DisplayBinding {
         DisplayBinding {
             id: id.into(),
             name: id.into(),
-            inputs,
+            inputs: inputs.to_vec(),
             profiles: profiles.to_vec(),
             bt_inputs: Default::default(),
         }
     }
 
-    /// PC `pc` (0 or 1) active in `profile`.
+    /// PC `pc` (an index) active in `profile`.
     fn at(pc: usize, profile: usize) -> KvmState {
-        KvmState { pc, bt: None, profile }
+        KvmState { pc, bt: None, profile, ..Default::default() }
     }
 
     /// The monitors `follow_with` sets, going `from` → `to`.
@@ -339,11 +339,22 @@ mod tests {
     }
 
     #[test]
+    fn pc3_and_pc4_have_inputs_of_their_own() {
+        let mut four = b("four", [Some(0x0F), Some(0x11)], [Follow, Pc4, Follow, Follow]);
+        *four.input_mut(3) = Some(0x12);
+        let bindings = [four, b("two", [Some(0x0F), Some(0x11)], [Follow; 4])];
+        // To PC4: only the monitor wired to it; the other one stays where it is.
+        assert_eq!(sets((0, 0), (3, 0), &bindings), [("four".to_string(), 0x12)]);
+        // Pinned to PC4 in profile 1, from PC2.
+        assert_eq!(sets((1, 0), (1, 1), &bindings), [("four".to_string(), 0x12)]);
+    }
+
+    #[test]
     fn a_monitor_with_an_input_for_a_bluetooth_host_follows_it_there_and_back() {
         let mut both = b("both", [Some(0x0F), Some(0x11)], [Follow; 4]);
         both.bt_inputs.insert("AA".into(), 0x12);
         let bindings = [both, b("pcs", [Some(0x0F), Some(0x11)], [Follow; 4])];
-        let host = KvmState { pc: 0, bt: Some("AA".into()), profile: 0 };
+        let host = KvmState { pc: 0, bt: Some("AA".into()), profile: 0, ..Default::default() };
         let other = KvmState { bt: Some("BB".into()), ..host.clone() };
         // PC1 → the host: only the monitor wired to it; the other stays on PC1 (it shows the home PC).
         assert_eq!(sets_s(&at(0, 0), &host, &bindings), [("both".to_string(), 0x12)]);

@@ -2,10 +2,14 @@
 Common base for the Type A / Type B switch-box boards (hardware/extension_base.py).
 
 This module holds everything the two extension boxes share: the board outline, the shared PCB geometry
-(connectors, LED, button, AT32 court, power court, USB-C interconnect, SWD, BOOT0), the stack-up, the DRC rules and
-the silk helper.  All common components are positioned here, at Type B's coordinates, so that a change moves both
-boards together.  Board-specific parts (the Video path, the AT32's role pins, the netlist) stay in each board's
-board.py, which imports this as its base.
+(connectors, LED, button, power court, the USB-C ports and their pairs to the AT32, the AT32 court with its crystal,
+SWD and BOOT0), the stack-up, the DRC rules and the silk helper.  All common components are positioned here, at Type
+B's coordinates, so that a change moves both boards together.  Board-specific parts (the video path, the AT32's video
+role pins, the netlist) stay in each board's board.py, which imports this as its base.
+
+USB (2026-12-08, scratch/4USB.md §4): no switch and no RS-485 any more.  Port A is the AT32's OTGHS1 (pins 26 / 27, a
+USB device: high speed to a PC, full speed to the KVM or the box before), Port B its OTGFS1 (PA11 / PA12, the host for
+the box behind); each port has a USBLC6-2SC6 behind its connector, the 12 MHz crystal on PF0 / PF1 clocks the HS PHY.
 
 Positions are in mm, board origin (100, 100), same as Type B / Type A.
 """
@@ -36,8 +40,8 @@ BTN_X = 165.0        # the bracket's legs' pads (x +-3.5, 2.2 mm) end 0.4 mm ins
 # 2026-12-02 (scratch/analysis.md 1.2): the box's own power input, a power-only USB-C, takes the button's spot on the
 # south edge, its courtyard (10.74 mm) ending at the east edge; the button and the status LED move to the east edge,
 # both facing east (rot 90), the LED north of the button: x 170 - 1.64 puts the LED's lens face flush with the edge,
-# x 170 - 0.15 - 1.25 - 2.40 the button's cover face 0.15 mm inside it.  The LED clears the BOOT0 pad (y <= 136.6) and
-# the button the THVD1406's RE/SHDN pull-up (y <= 142.6); the button ends 2.3 mm north of the power jack's courtyard.
+# x 170 - 0.15 - 1.25 - 2.40 the button's cover face 0.15 mm inside it.  The LED clears the BOOT0 pad (y <= 136.6); the
+# button ends 2.3 mm north of the power jack's courtyard.
 PWR_X = X1 - 5.37                                    # the power input's centre (164.63)
 LED_POS = (X1 - 1.64, 139.6, 90)                     # status LED, lens east
 BTN_POS = (X1 - 0.15 - 1.25 - 2.40, 148.0, 90)       # side button, actuator east
@@ -122,6 +126,7 @@ def silk_text(pc_x, monitor_x=109.5, monitor_y=161.5, usb_y=161.5):
     return [
         ('PC A', (pc_x[0], 103.0), 0), ('PC B', (pc_x[1], 103.0), 0), ('PC C', (pc_x[2], 103.0), 0),
         ('MONITOR', (monitor_x, monitor_y), 0),
+        # Port A: USB to a PC, or the link from the KVM / the box before; Port B: the link to the box behind
         ('USB/LINK', (PORT_X[1], usb_y), 0), ('LINK', (PORT_X[8], usb_y), 0), ('5V IN', (PWR_X, usb_y), 0),
     ]
 
@@ -164,6 +169,7 @@ SOT235 = 'Package_TO_SOT_SMD:SOT-23-5'
 SOT236 = 'Package_TO_SOT_SMD:SOT-23-6'
 HRO = 'CustomFootprints:USB_C_Receptacle_HRO_TYPE-C-31-M-12_Edge'
 QFN_48 = 'Package_QFP:LQFP-48_7x7mm_P0.5mm'
+XTAL = 'Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm'
 
 # value -> (LCSC, MPN); JLC library checked 2026-11-29 (all Basic unless noted)
 RES = {
@@ -179,6 +185,7 @@ RES = {
     '100R': ('C25076', '0402WGF1000TCE'),
 }
 CAP = {
+    '15pF': ('C1548', '0402CG150J500NT', C0402),       # the crystal's load caps (C0G), the KVM's part
     '100nF': ('C1525', 'CL05B104KO5NNNC', C0402),
     '220nF': ('C16772', 'CL05B224KO5NNNC', C0402),
     '1uF': ('C52923', 'CL05A105KA5NQNC', C0402),
@@ -290,33 +297,45 @@ class BoardLib:
                                OV_FETS=fets, OV_OFF_R=off, BUCK_REF=buck, BUCK_L=buck_l, BUCK_FB_TOP=fb_top,
                                BUCK_FB_BOT=fb_bot, BUCK_CIN=buck_cin, BUCK_COUT=buck_cout)
 
-    def interconnect(self):
-        """Block 3, the same on both boxes: the TS3USB221 (Port A's USB to the AT32 or to Port B) and the THVD1406
-        (RS-485 on Port B's D+/D-).  Returns the references the placement needs (a namespace)."""
-        # TS3USB221: 2-channel SPDT, bidirectional.  Common (pins 7/8) = Port A's D-/D+ (the USB-C Port A, the
-        # USB-mode entry).  1D+/1D- (pins 1/2) = AT32 native USB: PA12 = D+ (1D+), PA11 = D- (1D-).
-        # 2D+/2D- (pins 3/4) = Port B's D+/D-.  S (pin 9) = BUS_SEL: low = boot USB mode (Port A -> AT32 via 1D,
-        # Port B stays on the THVD1406), high = normal mode (Port A -> Port B via 2D, the RS-485 daisy-chain).
-        # OE (pin 6) = GND (switch on).  VCC (pin 10) = +3V3.
-        ts = self.part('U', 'KVM:TS3USB221', 'TS3USB221', 'Package_SON:Texas_DRC0010J',
-                       {'1': 'AT32_USB_DP', '2': 'AT32_USB_DM', '3': 'USB_B_DP', '4': 'USB_B_DM', '5': 'GND',
-                        '6': 'GND', '7': 'USB_A_DM', '8': 'USB_A_DP', '9': 'BUS_SEL', '10': '+3V3'},
-                       lcsc='C324071', mpn='TS3USB221DRCR')
-        self.C('100nF', '+3V3')
-        # THVD1406: half-duplex RS-485, auto-direction (RE/SHDN high).  A (pin 6) = Port B's D+ (shared bus side),
-        # B (pin 7) = Port B's D-.  D (pin 4) = AT32 TX (LINK_TX) drives the bus and hands the receiver control to it;
-        # R (pin 1) = AT32 RX (LINK_RX).  RE/SHDN (2/3) tied together to +3V3 = auto-direction mode.
-        rs = self.part('U', 'KVM:THVD1406', 'THVD1406', 'Package_SO:SOIC-8_3.9x4.9mm_P1.27mm',
-                       {'1': 'LINK_RX', '2': 'LINK_RESHDN', '3': 'LINK_RESHDN', '4': 'LINK_TX', '5': 'GND',
-                        '6': 'USB_B_DP', '7': 'USB_B_DM', '8': '+3V3'}, lcsc='C5215918', mpn='THVD1406DR')
-        reshdn = self.R('10k', 'LINK_RESHDN', '+3V3')      # RE/SHDN high: auto-direction mode
-        # mild bias pair (no terminator): A up to +3V3, B down to GND (same as the KVM's LINK port)
-        bias = [self.R('2.2k', 'USB_B_DP', '+3V3'), self.R('2.2k', 'USB_B_DM', 'GND')]
-        bus_sel = self.R('10k', 'BUS_SEL', 'GND')          # boot low = USB mode (Port A -> AT32)
-        tx_up = self.R('10k', '+3V3', 'LINK_TX')           # D idles high while the AT32 pad is not driving
-        rx_up = self.R('10k', '+3V3', 'LINK_RX')           # R floats while the transceiver transmits
-        return SimpleNamespace(TS=ts, RS485=rs, RESHDN_R=reshdn, BIAS_R=bias, BUS_SEL_R=bus_sel, TX_UP=tx_up,
-                               RX_UP=rx_up)
+    def at32(self, roles, strap_rail):
+        """Block 6, the same on both boxes: the AT32F405 with the shared pin map (AT32_PINS) plus the board's video
+        roles, its 12 MHz crystal and load caps, OTGHS1's 12k, BOOT0's pull-down and pad, the board strap (PC14 to
+        strap_rail: GND on Type B, +3V3 on Type A), the SWD Tag-Connect, the decoupling and the NRST cap.  The crystal's
+        parts come first, so the references are the same on both boxes (Y601, C601 / C602, R601).  Returns the
+        references the placement needs (a namespace)."""
+        at = {str(p): None for p in range(1, 49)}
+        at.update(AT32_PINS)
+        assert not set(roles) & {p for p, n in AT32_PINS.items() if n}, 'a board role on a shared AT32 pin'
+        at.update(roles)
+        ref = self.part('U', 'KVM:AT32F405CCT7', 'AT32F405CCT7', QFN_48, at, lcsc='C47115471', mpn='AT32F405CCT7')
+        # HEXT (2026-12-08): OTGHS1's PHY takes its 12 MHz (+-50 ppm) from HEXT (RM_AT32F402_405 21.3.2: "12M clock
+        # required for OTGHS PHY is provided by HEXT"), and a full-speed host needs an accurate 48 MHz too - the HICK
+        # (with ACC) is only for a device that trims itself on the host's SOF.  The KVM's AT32 part (ABM8-272-T3,
+        # CL 10 pF): 2 x CL - stray = 15 pF per side.
+        xtal = self.part('Y', 'Device:Crystal_GND24', '12MHz', XTAL, {'1': 'XI', '3': 'XO', '2': 'GND', '4': 'GND'},
+                         lcsc='C20625731', mpn='ABM8-272-T3')
+        xtal_c = [self.C('15pF', 'XI'), self.C('15pF', 'XO')]
+        # OTGHS1_R (pin 25): the HS PHY's reference, 12 kOhm 1 % to GND (DS_AT32F405 table 9 note 5; RREF 11.88-12.12
+        # kOhm in the OTGHS characteristics), as on the KVM's AT32s; RES['12k'] is a 1 % part
+        rref = self.R('12k', 'OTGHS1_R', 'GND')
+        # BOOT0 (pin 44, PF11): boot from flash by default (pull down).  The pad beside it lifts it for the ROM's DFU on
+        # Port A (OTGHS1, with HEXT fitted) on a board whose firmware is gone: updates come from a PC only.
+        boot0 = self.R('3.3k', 'BOOT0', 'GND')           # the datasheet's "3.3 kOhm or below" (pin table note 7)
+        self.part('TP', 'Connector:TestPoint', 'BOOT0', 'TestPoint:TestPoint_Pad_D1.0mm', {'1': 'BOOT0'}, in_bom=False)
+        # PC14 = the board strap (a straight tie would put a bidirectional pin on a flagged power net - an ERC warning)
+        strap = self.R('10k', 'BOARD_ID', strap_rail)
+        # SWD for factory flashing, the KVM's Tag-Connect with the log on pin 6
+        self.part('J', 'Connector:Conn_ARM_SWD_TagConnect_TC2030-NL', 'SWD AT32',
+                  'Connector:Tag-Connect_TC2030-IDC-NL_2x03_P1.27mm_Vertical',
+                  {'1': '+3V3', '2': 'SWDIO', '3': 'NRST', '4': 'SWCLK', '5': 'GND', '6': 'DBG_TX'}, in_bom=False)
+        self.C('100nF', '+3V3')                          # VDDA's 100 nF: on B.Cu under pin 9 (PIN_CAP_CHIPS)
+        vdda_bulk = self.C('1uF', '+3V3')
+        decouple = [self.C(v, '+3V3') for v in ('100nF', '100nF', '100nF', '100nF', '1uF')]   # the 100 nF: B.Cu, per pin
+        # NRST: the 100 nF only (DS_AT32F405 4.3.12 and figure 19: the pin has a permanent 65-130k pull-up); the button
+        # (PC13, low = pressed) on the AT32's own pull-up, which the firmware turns on
+        nrst = self.C('100nF', 'NRST')
+        return SimpleNamespace(REF=ref, XTAL=xtal, XTAL_C=xtal_c, RREF=rref, BOOT0_PULL=boot0, BOARD_STRAP=strap,
+                               VDDA_BULK=vdda_bulk, AT_DECOUPLE=decouple, NRST_CAP=nrst)
 
     def power_input(self):
         """Block 9, the same on both boxes (2026-12-02, scratch/analysis.md 1.2): the box's own 5 V input and the second
@@ -427,14 +446,15 @@ class BoardLib:
         self.C('100nF', f'VBUS_{n}')
         self.R('100k', f'FAULT_{n}', '+3V3')
         self.R('100k', f'ID_{n}', f'CC_VDD_{n}')       # ID may go to VDD + 0.3 V at most: pulled up to the TUSB320's own VDD
-        # ESD on the data pair (2026-12-02, scratch/analysis.md 2.5): Port A's D+/D- went to the TS3USB221 (and through
-        # it to the AT32's USB pins) with nothing in between, Port B's to the TS3USB221's 2D side as well as the
-        # THVD1406.  One TPD1E10B06 per line (bidirectional, +-5.5 V working, 12 pF, IEC 61000-4-2 +-30 kV contact):
-        # no rail pin, so an unpowered port's VBUS is never fed from the bus, and 12 pF is nothing to 250 kbaud RS-485
-        # or USB full speed.  D+'s on F.Cu at the front of its link, D-'s on B.Cu beside its B.Cu run.
-        for line in (f'USB_{n}_DP', f'USB_{n}_DM'):
-            self.part('D', 'Device:D_TVS', 'TPD1E10B06', 'Package_SON:Texas_DPY0002A_0.6x1mm_P0.65mm',
-                      {'1': line, '2': 'GND'}, lcsc='C48260', mpn='TPD1E10B06DPYR')
+        # ESD on the data pair (2026-12-08, scratch/4USB.md §4): a USBLC6-2SC6, the KVM's part, right behind the
+        # connector, D+ / D- flowing straight through it (1/6 = I/O1 = D-, 3/4 = I/O2 = D+).  Until then two
+        # TPD1E10B06 (12 pF each) - too much for Port A's high speed now that it is the AT32's OTGHS1; the USBLC6 has
+        # 2.5 pF a line (3.5 max, matched to 0.015 pF), IEC 61000-4-2 level 4 (8 kV contact).  Its VBUS pin (5) is the
+        # clamp's reference, on the port's VBUS: once the port has power, a strike on D+ / D- is steered into the 10 uF
+        # and the SMF5.0A as well as its own zener.
+        self.part('U', 'Power_Protection:USBLC6-2SC6', 'USBLC6-2SC6', SOT236,
+                  {'1': f'USB_{n}_DM', '6': f'USB_{n}_DM', '3': f'USB_{n}_DP', '4': f'USB_{n}_DP',
+                   '5': f'VBUS_{n}', '2': 'GND'}, lcsc='C7519', mpn='USBLC6-2SC6')
         # The TUSB320LAI's supply (2026-12-02, scratch/analysis-2.md 1.2): SYS_5V through a BAT54WS, about 0.2 V down at
         # its ~0.1 mA (240 mV max at 0.1 mA), so 4.5-5.0 V from SYS_5V's 4.7-5.25 V.  Its ID level then is that too: the
         # OV-off P-FET (AO3401A, source on SYS_5V, V_GS(th) -0.5 ... -1.3 V) sees about -0.2 V and stays off, and the
@@ -445,61 +465,37 @@ class BoardLib:
 # ══ Shared positions (taken from Type B, the routing board) ═══════════════════
 # The common components of both boards share one position.  Refs are per-board and differ; the positions of the
 # roles are shared here.
-# The USB-C ports' D+/D- leave the connector as a pair on B.Cu (2026-12-02, the user: on B.Cu, not F.Cu - on F.Cu they
-# blocked the AT32's south fan-out and crowded the power and USB sections).  port_fanout lays the pair's start, the
-# router (route.py, SPEC usb_links) takes it from USB_ESC_Y on, the two lines 0.33 mm apart (USB_FANOUT).
-USB_ESD_DM_Y = USB_C_S_Y - 5.9      # 154.6: D-'s ESD, the first one north of the connector
-USB_ESD_DP_Y = USB_C_S_Y - 7.0      # 153.5: D+'s, 1.1 mm further north (their courtyards 0.11 mm apart)
-USB_ESC_Y = USB_C_S_Y - 7.55        # 152.95: where the planned pair ends and the routed one begins
-# Per port with a B.Cu pair start: (D+ line dx, D- line dx, D+ via dx), the pair's centre on the router's 0.05 grid,
-# D+ east of D- as Port A's link to the TS3USB221's west pins wants it.  Port B (the LINK port: RS-485 to the THVD1406,
-# USB to the TS3USB221's other side) keeps the fan-out it had before (2026-12-02): routed as a pair its lines found no
-# way in - the OV-off FETs fill the F.Cu in front of the THVD1406's pins, the AT32 pair runs on B.Cu right under them,
-# and at the TS3USB221 the AT32 pins (1 / 2) sit south of Port B's (3 / 4) heading north-east, across its way.  It is
-# routed as two signals again, from D+ joined on F.Cu in front of the row and D- on B.Cu behind it.
-USB_FANOUT = {1: (0.065, -0.265, 0.30)}
-PORT_B_ESD = {'D{b}03': (0.9, 154.25, 0), 'D{b}04': (2.9, 155.6, 90, 'B')}   # Port B's ESD as before (see USB_FANOUT)
-PAIR_W, PAIR_S = 0.13, 0.20         # both boxes' 100 ohm pairs (tools/zsolve.py: Zdiff 99.8 ohm), the USB pair's too
+# The USB-C ports' D+/D- (2026-12-08, scratch/4USB.md §4.1): both ports alike, on F.Cu from the connector's pads straight
+# north through the port's USBLC6-2SC6 (U{b}03, right behind the pad row) to USB_ESC_Y, where the routed pair begins
+# (port_fanout lays the planned part, route.py SPEC usb_links routes the rest to the AT32): D- west, D+ east, the two
+# lines PAIR_W + PAIR_S apart there.  Until 2026-12-08 they left on B.Cu through two TPD1E10B06 a port, Port A's to the
+# TS3USB221 and Port B's as two signals to it and the THVD1406.
+USB_ESC_Y = 149.8                   # where the planned pair ends and the routed one begins
+PAIR_W, PAIR_S = 0.13, 0.20         # both boxes' 100 ohm pairs (tools/zsolve.py: Zdiff 99.8 ohm), the USB pairs' too
+USB_HANDOFF_DX = round((PAIR_W + PAIR_S) / 2, 3)     # each line's offset from the connector's centre at USB_ESC_Y
 PORT_MACRO = {   # ref template ({b} = the port's block): (dx from the connector's centre, y, rotation)
     'J{b}01': (0.0, USB_C_S_Y, 0),
-    'D{b}01': (-3.0, 152.1, 180),      # CC clamp right behind the CC pins
-    'D{b}02': (2.5, 152.1, 180),       # VBUS clamp
+    # the USBLC6 in the middle, right behind the pad row: D- through pins 1 / 6 (west), D+ through 3 / 4 (east), GND
+    # (pin 2) south towards its via, VBUS (pin 5) north
+    'U{b}03': (0.0, 152.5, 90),
+    'D{b}01': (-4.44, 152.95, 180),    # CC clamp, west of the USBLC6, by the CC1 pad
+    'D{b}02': (-8.0, 153.0, 90),       # VBUS clamp, west of the CC clamp (its old spot east of the pair is the TPS2552's)
     'U{b}01': (-3.0, 148.6, 90),       # TUSB320LAI: CC pins south, to the clamp; ID north-west
-    'U{b}02': (3.0, 147.8, 270),       # TPS2552: VBUS south-east, SYS_5V north-east, ID north-west
-    # the passives the placer put round them on Type B (2026-12-02: pinned, so both boxes get the same ones; Type A's
-    # placer had put the four resistors elsewhere, its west half being different)
-    'C{b}01': (6.15, 152.1, -90),      # 10 uF VBUS bulk
+    'U{b}02': (2.5, 148.0, 270),       # TPS2552: VBUS south-east, SYS_5V north-east, ID north-west
+    'C{b}01': (4.0, 152.0, 0),         # 10 uF VBUS bulk, east of the USBLC6
+    'C{b}02': (-6.48, 150.0, 180),     # the TUSB320LAI's 100 nF (CC_VDD), between it and its BAT54WS
     'C{b}03': (3.9, 154.2, 0),         # the TPS2552's 100 nF output cap
+    'D{b}03': (-7.5, 147.55, 90),      # BAT54WS: the TUSB320LAI's supply from SYS_5V
     'R{b}01': (-2.25, 146.35, 180),    # 909k VBUS detect
-    'R{b}02': (7.95, 150.8, -90),      # 22k ILIM
+    'R{b}02': (6.0, 147.0, 90),        # 22k ILIM
     'R{b}03': (-2.35, 144.8, 180),     # FAULT pull-up
     'R{b}04': (-4.3, 145.85, 90),      # ID pull-up
 }
 
 
-def usb_esd_spots(b):
-    """The data lines' ESD of port b (2026-12-02): both on B.Cu, in line with the D+/D- pair that leaves the connector
-    north on B.Cu (port_fanout).  Each signal pad sits on its own line, 0.05 mm off it outwards (a pad is 0.30 mm wide,
-    a line 0.13: centred, the pad would come 0.115 mm from the other line, here it is 0.165), GND pad outboard; the two
-    are staggered 1.1 mm along the pair, so the signal pads never face each other and the courtyards clear: D-'s first,
-    D+'s north of it.  (B.Cu rotation 0 puts pad 1 east, 180 west.)  A port without a B.Cu pair start keeps its ESD
-    where it was (PORT_B_ESD)."""
-    if b not in USB_FANOUT:
-        return {k.format(b=b): (PORT_X[b] + v[0],) + tuple(v[1:]) for k, v in PORT_B_ESD.items()}
-    xp, xm, _ = USB_FANOUT[b]
-    out = {}
-    for ref, x, other, y in (('D{b}03', xp, xm, USB_ESD_DP_Y), ('D{b}04', xm, xp, USB_ESD_DM_Y)):
-        s = 1 if x > other else -1                       # outward, away from the other line
-        out[ref.format(b=b)] = (round(PORT_X[b] + x + s * (0.05 + 0.35), 3), y, 180 if s > 0 else 0, 'B')
-    return out
-
-
 def port_place():
-    """Both ports' macro parts: PORT_MACRO at each connector, and each port's data-line ESD (usb_esd_spots)."""
-    out = {k.format(b=b): (PORT_X[b] + v[0],) + tuple(v[1:]) for b in PORT_X for k, v in PORT_MACRO.items()}
-    for b in PORT_X:
-        out.update(usb_esd_spots(b))
-    return out
+    """Both ports' macro parts: PORT_MACRO at each connector."""
+    return {k.format(b=b): (PORT_X[b] + v[0],) + tuple(v[1:]) for b in PORT_X for k, v in PORT_MACRO.items()}
 # the TPS2121 court's divider rows (PR1 / OV1 / OV2 / CP2), 1.2 mm apart.  Since 2026-12-02 each row's two resistors are
 # stacked in one column (as on the KVM's U401): the one to the input (VBUS_A / VBUS_B) on F.Cu, the one to GND on B.Cu
 # right under it, both tap pads west towards the chip, joined by one via between the column and the TPS2121
@@ -519,9 +515,32 @@ BUCK_L_POS = (130.3, 139.3, 180)
 BUCK_CIN_POS = (134.5, 137.4, 0)
 BUCK_COUT_POS = ((126.6, 138.15, 180), (126.6, 140.45, 180))
 BUCK_FB_POS = ((135.45, 143.2, 0), (135.45, 144.4, 0))
-U301_POS = (141.0, 147.0, 180)      # TS3USB221 (Port A -> AT32 / Port B RS-485)
-U302_POS = (157.6, 141.0, 180)      # THVD1406 (RS-485, Port B)
 U601_POS = (158.0, 129.5, 270)      # AT32F405
+# The AT32's pins both boxes use alike (LQFP-48, DS_AT32F405_402_V2.03 figure 3 / table 9), one firmware for both
+# (firmware/at32-box; PC14 says which board it is on); each board adds its video roles (BoardLib.at32):
+#   PF0 / PF1 (5 / 6)  XI / XO: the 12 MHz crystal (HEXT), OTGHS1's PHY clock
+#   OTGHS1_R / D- / D+ (25 / 26 / 27)  Port A, a device (2026-12-08: the USB-C Port A straight, no switch)
+#   PA11 / PA12 (32 / 33)  OTGFS1 D- / D+: Port B, the host for the box behind
+#   PA13 / PA14 SWDIO / SWCLK, PA9 USART1_TX = DBG_TX (the log; on the Tag-Connect's pin 6)
+#   PA1 MUX_EN, PA7 LED_DATA (the LED's bit stream; SPI1_MOSI if wanted)
+#   PB0 / PB1 / PB2 / PF6  MUX1_AB_SEL / MUX1_SB_SEL / MUX2_AB_SEL / MUX2_SB_SEL
+#   PB12 / PB13 FAULT_A / FAULT_B, PC13 BUTTON, PC14 BOARD_ID (10k to GND on Type B, to +3V3 on Type A)
+# Free on both since 2026-12-08: PA2 / PA3 (LINK_TX / RX, the RS-485's USART2) and PB5 (BUS_SEL); PA10, PF7, PC15.  The
+# boards' own roles: Type B PA0 COM_HPD, PA4 RD_PRSNT_N; Type A PA0 MON_HPD, PA4-PA6 the PCs' HPD, PA15 RD_HPD, the
+# I2C pins (PB6/PB7, PB10/PB3, PA8/PB4) for the PCs' DDC and PB8/PB9 for the monitor's.  Every pin but PC14 / PC15 /
+# PF0 / PF1 is 5 V tolerant (FT / FTa / FTf).
+AT32_PINS = {'1': '+3V3', '28': '+3V3', '48': '+3V3', '9': '+3V3', '8': 'GND', '23': 'GND', '47': 'GND',
+             '7': 'NRST', '44': 'BOOT0', '2': 'BUTTON', '3': 'BOARD_ID', '5': 'XI', '6': 'XO',
+             '11': 'MUX_EN', '17': 'LED_DATA',
+             '18': 'MUX1_AB_SEL', '19': 'MUX1_SB_SEL', '20': 'MUX2_AB_SEL', '35': 'MUX2_SB_SEL',
+             '22': 'FAULT_A', '24': 'FAULT_B', '30': 'DBG_TX', '34': 'SWDIO', '37': 'SWCLK',
+             '25': 'OTGHS1_R', '26': 'USB_A_DM', '27': 'USB_A_DP', '32': 'USB_B_DM', '33': 'USB_B_DP'}
+# its crystal (2026-12-08) north-west of the chip, west of the north passive row, the load caps either side of it and
+# XI / XO into pins 5 / 6 from the north-west; OTGHS1's 12k west of the south pin row, its line along the row from pin 25
+# (the south side has 1.3 mm to its passives, no room under the pin)
+XTAL_POS = (150.1, 122.65, 0)
+XTAL_CAP_POS = ((147.0, 122.5, 90), (153.0, 122.5, -90))       # XI's 15 pF, XO's
+OTGHS_R_POS = (151.5, 134.2, -90)
 J601_POS = (166.6, 122.3, 90)       # SWD Tag-Connect (2026-12-02: 6.7 mm north, y 129.0 -> 122.3, clear of the AT32's
                                     # east pin row (y 126.75-132.25) for its fan-out; south of Type A's PC C HPD FET)
 TP601_POS = (166.0, 135.5, 0, 'B')  # BOOT0 pad (B.Cu)
@@ -532,10 +551,11 @@ AT32_NORTH_ROW = ((155.25, 121.6, 90), (156.6, 121.6, 90), (157.95, 121.6, 90), 
 # tips, the deepest via row, the spread beyond the end pins and the starting step.  North: the passive row (pads to
 # y 122.38) leaves 1.65 mm for the via rows (their copper 0.15 mm clear of its pads); east: up to x 166, clear of the LED buffer; west: the select pull-downs are at x 146.1.  The
 # south side has 1.3 mm to its two passives and the power section behind them - no room for two via rows - so its pins
-# (28-35) leave on F.Cu as before (FANOUT_SKIP).
+# (25-36) leave on F.Cu as before (FANOUT_SKIP): since 2026-12-08 the USB pins 25-27 / 32-33 among them, both pairs
+# entering straight from the south.
 AT32_FANOUT = dict(zone={'l': 0.4, 'r': 0.4, 't': 0.4, 'b': 0.4}, max={'l': 3.5, 'r': 3.0, 't': 1.65, 'b': 1.0},
                    end={'l': 1.5, 'r': 1.0, 't': 1.0, 'b': 1.0}, step={'l': 0.8, 'r': 0.8, 't': 0.8, 'b': 0.8})
-AT32_FANOUT_SKIP = {f'U601.{n}' for n in (28, 29, 30, 31, 32, 33, 34, 35, 36)}
+AT32_FANOUT_SKIP = {f'U601.{n}' for n in range(25, 37)}
 AT32_FANOUT_GLOBALS = dict(FANOUT_IC={'U601': AT32_FANOUT}, FANOUT_SKIP=AT32_FANOUT_SKIP)
 AT32_SELECTS_POS = ((146.1, 128.0, 0), (146.1, 129.35, 0), (146.1, 130.7, 0))
 MUX_PULLS4_POS = (160.25, 136.6, 90)
@@ -548,12 +568,12 @@ PWR_CP2_POS = ((158.9, 150.35, 90, 'B'), (157.7, 150.35, 90, 'B'))     # its CP2
 
 
 
-def east_placement(pp, ic, pw):
-    """The east half of both boxes (2026-12-02: one placement, Type B's): the TPS2121 court, the buck, the USB
-    interconnect, the power input (pw) with the LED and the button beside it.  pp / ic / pw: the namespaces
-    BoardLib.power_path() / interconnect() / power_input() returned.  Every part of blocks 2 and 3
-    has its spot here except the B.Cu pin caps (gen_pcb's PIN_CAP pass); the parts Type B's placer chose are pinned
-    where it put them, so the two boards can never drift apart."""
+def east_placement(pp, pw):
+    """The east half of both boxes (2026-12-02: one placement, Type B's): the TPS2121 court, the buck, the two USB-C
+    port macros, the power input (pw) with the LED and the button beside it.  pp / pw: the namespaces
+    BoardLib.power_path() / power_input() returned.  Every part of blocks 1, 2, 8 and 9 has its spot here except the
+    B.Cu pin caps (gen_pcb's PIN_CAP pass); the parts Type B's placer chose are pinned where it put them, so the two
+    boards can never drift apart."""
     return {
         # the power court: the TPS2121 between the ports (VBUS_A from the west, VBUS_B from the east, SYS_IN north), its
         # dividers as a column east of the four tap pins - one row per tap, north to south PR1 / OV1 / OV2 / CP2, the
@@ -575,16 +595,14 @@ def east_placement(pp, ic, pw):
         pp.ILM_R: (138.2, 138.1, 90), pp.SS_CAP: (138.35, 140.75, -90),
         pp.SYS_22U: (140.1, 143.4, 180), pp.SYS_100N: (140.1, 138.1, 180), pp.SYS_1U: (125.35, 132.9, 90),
         pp.DECOUPLE[0]: (125.35, 135.7, 90), pp.DECOUPLE[1]: (127.55, 142.4, 0), pp.DECOUPLE[2]: (130.25, 142.0, 0),
-        # the USB interconnect: the TS3USB221 between the ports, the THVD1406 north of Port B, and their resistors
-        ic.TS: U301_POS, ic.RS485: U302_POS,
-        ic.RESHDN_R: (162.25, 141.65, -90), ic.BIAS_R[0]: (142.4, 150.4, -90), ic.BIAS_R[1]: (137.45, 144.1, 90),
-        ic.BUS_SEL_R: (141.25, 152.9, 0), ic.TX_UP: (163.75, 140.75, 90), ic.RX_UP: (160.05, 144.65, 0),
+        # (the USB interconnect between the ports - the TS3USB221 at (141, 147), the THVD1406 at (157.6, 141) - left on
+        # 2026-12-08: its spots are the USB pairs' way to the AT32 now)
         **port_place(),
         # the power input (2026-12-02) where the button was, its TPS2121 north of it; the LED and the button on the
         # east edge (their passives and the TPS2121's are placed by gen_pcb beside the pins they serve)
         pw.JACK: (PWR_X, USB_C_S_Y, 0), pw.PMUX: U901_POS,
-        # its court (2026-12-02), squeezed between Port B's macro (x <= 157.5), the THVD1406's RX pull-up (y <= 145.2),
-        # the button (x >= 163.0) and the jack (y >= 155.2): at rot 270 IN2 / SYS_IN faces west towards the first
+        # its court (2026-12-02), squeezed between Port B's macro (x <= 157.5), the THVD1406's RX pull-up (y <= 145.2,
+        # gone since 2026-12-08), the button (x >= 163.0) and the jack (y >= 155.2): at rot 270 IN2 / SYS_IN faces west towards the first
         # TPS2121, IN1 / VBUS_PWR east, ILM / SS north, PR1 / OV1 south.  VBUS_PWR's clamp south of it, on the way to the
         # jack's west VBUS pad (162.2, 156.5); the 10 uF and the IN1 1 uF west of the clamp and the court; the SYS_IN and
         # SYS_5V 1 uF west of the chip; SS and ILM north; the PR1 / OV1 dividers on B.Cu under its south side
@@ -602,6 +620,26 @@ def east_placement(pp, ic, pw):
     }
 
 
+def at32_placement(ac, mux_pulls):
+    """The AT32 court (both boxes): the AT32 at rot 270 - its mux control pins (18-20) west towards the muxes, its USB
+    pins (25-27, 32/33) south towards the ports, SWCLK / BOOT0 east towards the Tag-Connect -, the SWD Tag-Connect east
+    of it (its three alignment holes go through the board, so nothing sits under it on B.Cu), the BOOT0 pad below it on
+    B.Cu, the crystal north-west and the 12k by pin 25.  Its passives beside the pins they serve (2026-12-01): a row
+    north of the north pins - the MUX_EN pull-up over pin 11, VDDA's 1 uF over pin 9, the NRST cap over pin 7, the
+    board strap over pin 3, the spare 100 nF over pin 1, BOOT0's pull-down at the north-east corner -; the three
+    select pull-downs in a column west of pins 18-20; MUX2_SB_SEL's pull-down under pin 35 and the second 1 uF under
+    pin 28, south.  ac: BoardLib.at32()'s namespace; mux_pulls: the MUX_EN pull-up and the four select pull-downs
+    (mux_passives), the board's references.  The 100 nF decoupling goes to B.Cu under the supply pins (PIN_CAP_CHIPS)."""
+    return {
+        ac.REF: U601_POS, 'J601': J601_POS, 'TP601': TP601_POS,
+        ac.XTAL: XTAL_POS, ac.XTAL_C[0]: XTAL_CAP_POS[0], ac.XTAL_C[1]: XTAL_CAP_POS[1], ac.RREF: OTGHS_R_POS,
+        mux_pulls[0]: AT32_NORTH_ROW[0], ac.VDDA_BULK: AT32_NORTH_ROW[1], ac.NRST_CAP: AT32_NORTH_ROW[2],
+        ac.BOARD_STRAP: AT32_NORTH_ROW[3], ac.AT_DECOUPLE[3]: AT32_NORTH_ROW[4], ac.BOOT0_PULL: AT32_NORTH_ROW[5],
+        mux_pulls[1]: AT32_SELECTS_POS[0], mux_pulls[2]: AT32_SELECTS_POS[1], mux_pulls[3]: AT32_SELECTS_POS[2],
+        mux_pulls[4]: MUX_PULLS4_POS, ac.AT_DECOUPLE[4]: AT_DECOUPLE4_POS,
+    }
+
+
 # ══ Shared route-spec pieces (tools/route.py --board NAME; 2026-12-02, from Type B) ════════════════════════════════
 # Everything of the router's plan that belongs to a shared part lives here, so both boxes route their common half the
 # same way: the USB-C fan-outs, the TPS2121 court's GND stub, the tie vias of the shared chips' B.Cu caps, the muxes'
@@ -612,9 +650,9 @@ LANE_PITCH = 1.0     # planned lane rows, centre to centre (a pair is 0.46 mm wi
 MUX2_TURN = 1.2
 MUX1_XY = (MUX1_POS[0], MUX1_POS[1])
 MUX2_XY = (MUX2_POS[0], MUX2_POS[1])
-# The rails run inside the board (2026-12-01): each USB-C port's D+/D- leave the connector's middle pins north-east for
-# the TS3USB221 while VBUS leaves its outer pins north through the TVS and the TPS2552 to the TPS2121 - they must cross,
-# and USB stays on the outer layers.  F.Cu costs them 4x, B.Cu 1.5x: short stubs from their pads to In2.Cu / In1.Cu.
+# The rails run inside the board (2026-12-01): each USB-C port's D+/D- leave the connector's middle pins north for the
+# AT32 while VBUS leaves its outer pins north through the TVS and the TPS2552 to the TPS2121 - they must cross, and USB
+# stays on the outer layers.  F.Cu costs them 4x, B.Cu 1.5x: short stubs from their pads to In2.Cu / In1.Cu.
 NET_LAYER_COST = {r'(VBUS_[AB]|VBUS_PWR|SYS_IN|SYS_5V|\+3V3)$': (4.0, 1.5, 1.0, 1.2)}
 POWER_CURRENT = {'SYS_5V': 2.4, 'SYS_IN': 2.4, 'VBUS_A': 2.4, 'VBUS_B': 2.4, 'VBUS_PWR': 2.4, 'SW_3V3': 1.0,
                  '+3V3': 0.6}
@@ -622,9 +660,9 @@ POWER_CURRENT = {'SYS_5V': 2.4, 'SYS_IN': 2.4, 'VBUS_A': 2.4, 'VBUS_B': 2.4, 'VB
 # logic loads (the CC controllers, the ID pull-ups, the LED and its buffer)
 LIGHT_LOADS = {'VBUS_A': ('R101', 'R201', 'R205'), 'VBUS_B': ('R801', 'R203', 'R207'), 'VBUS_PWR': ('R903', 'R905'),
                'SYS_IN': ('R908',),                                         # U901's CP2 divider (2026-12-03)
-               'SYS_5V': ('D105', 'D805', 'D701', 'U701', 'C701', 'C702')}   # D105 / D805: the CC controllers' supply
+               'SYS_5V': ('D103', 'D803', 'D701', 'U701', 'C701', 'C702')}   # D103 / D803: the CC controllers' supply
 # The power section (2026-12-02): everything south of the AT32 court's passive row and east of the buck - the TPS2121
-# court, the buck, the USB interconnect, both USB-C port macros, the power input, the LED and the button.  A box's
+# court, the buck, both USB-C port macros and their pairs to the AT32, the power input, the LED and the button.  A box's
 # route_spec keeps the AT32's video-side lines out of it (route.py net_keepout): they only cross it on their way
 # round the AT32, and there they wall in the power nets (Type A runs, 2026-12-02: PR1, BOOT0 unrouted).
 POWER_SECTION = (122.0, 137.6, X1, Y1)
@@ -633,88 +671,69 @@ POWER_SECTION = (122.0, 137.6, X1, Y1)
 # keep-out both boxes' route_spec use for them (route.py net_keepout)
 VIDEO_AT32_NETS = r'(PORT_[ABC]_(SCL|SDA|HPD_DRV)|MON_(SCL|SDA|HPD)|COM_HPD|RD_(HPD|PRSNT_N)|MUX_EN|MUX[12]_(AB|SB)_SEL)$'
 NET_KEEPOUT = [(VIDEO_AT32_NETS, [POWER_SECTION])]
-# each USB-C port's D+/D- corridor, north from its connector's middle pins (to the TS3USB221 / THVD1406): no
-# auto-placed part there
-USB_CORRIDORS = [(PORT_X[1] - 1.1, 143.0, PORT_X[1] + 1.1, 156.3),
-                 (PORT_X[8] - 1.1, 145.0, PORT_X[8] + 1.1, 156.3)]   # (its lines go to the TS3USB221 at y ~147)
+# each USB-C port's D+/D- corridor, north from its connector's middle pins through its USBLC6 to where the pair turns
+# north-east for the AT32 (y ~148.6): no auto-placed part there
+USB_CORRIDORS = [(PORT_X[1] - 1.1, 147.0, PORT_X[1] + 1.1, 156.3),
+                 (PORT_X[8] - 1.1, 147.0, PORT_X[8] + 1.1, 156.3)]
 
 
 def port_fanout():
-    """Each USB-C port's fan-out under and in front of its connector (2026-12-01), the same for both ports: fixed
-    copper laid after the lanes (tools/route.py planned_copper).  The pad row (y USB_C_S_Y - 4.04) runs, west to east,
-    GND, VBUS (-2.45), SBU2, CC1, D- (-0.75), D+ (-0.25), D- (+0.25), D+ (+0.75), SBU1, CC2 (+1.75), VBUS (+2.45), GND;
-    the locating pegs (NPTH 0.65) sit at +-2.89, 2.6 mm in front of the origin.  Left to the router, VBUS joined its two
-    pads by a rail right behind the row - where D- needs its vias to pass under D+ - and its trunk sat where CC2 needed
-    a via to cross west under D+/D- (runs 2-4: CC2, D- and the TPS2121's dividers unrouted).  Here:
+    """Each USB-C port's fan-out under and in front of its connector (2026-12-01; D+ / D- since 2026-12-08), the same for
+    both ports: fixed copper laid after the lanes (tools/route.py planned_copper).  The pad row (y USB_C_S_Y - 4.04)
+    runs, west to east, GND, VBUS (-2.45), SBU2, CC1, D- (-0.75), D+ (-0.25), D- (+0.25), D+ (+0.75), SBU1, CC2 (+1.75),
+    VBUS (+2.45), GND; the locating pegs (NPTH 0.65) sit at +-2.89, 2.6 mm in front of the origin.  Left to the router,
+    VBUS joined its two pads by a rail right behind the row and its trunk sat where CC2 needed a via to cross west
+    (runs 2-4: CC2, D- and the TPS2121's dividers unrouted).  Here:
       * VBUS: each pad by 0.4 mm (1.2 A a pad) to a via 1.5 mm behind it, inboard of the peg (0.94 mm to the peg's centre
         for its 0.25 mm hole clearance, 0.47 mm to the next pad), the two joined on B.Cu 2.8 mm behind the row;
-      * D-: both pads to vias right behind them, joined on B.Cu there; from the join's middle (dx -0.25) the D- line
-        runs straight north on B.Cu, under the pad row, through its ESD's pad to USB_ESC_Y;
-      * D+: both pads joined on F.Cu 1.2 mm in front of the row, across the D- pad between them, down a via (Port A:
-        the join's middle, dx +0.30; Port B: its west end, dx -0.80, see USB_FANOUT); from it on B.Cu 45 degrees in to
-        the pair's 0.33 mm pitch beside D- and north through its ESD's pad to USB_ESC_Y (2026-12-02: the pair on B.Cu);
-      * CC2: a via 1.6 mm in front of its pad, for its way west to the CC clamp and the TUSB320 (on an inner layer or
-        F.Cu: the pair holds B.Cu there).
-    Each line has a vertex at its ESD pad's centre height, so KiCad sees the track end inside the pad."""
+      * D- / D+, all on F.Cu: D-'s two pads joined in front of the row (south, under the connector's body, past D+'s
+        west pad), D+'s two behind it (past D-'s east pad); D- leaves its west pad (dx -0.75) and D+ its join's east end
+        (dx +0.75), each 0.2 mm outwards onto its USBLC6 pin (1 / 3, dx -+0.95) and straight through the part to its
+        other pin (6 / 4), then 45 degrees in to the pair's pitch at USB_ESC_Y, D- west of D+ - both ports' pairs then
+        run to the AT32's south pins, which take them in that order (Port A 26 / 27 west of Port B 32 / 33).  The joins
+        cost skew per plug orientation: on the west pads (-0.75 / -0.25) D+ runs 1.0 mm further (its join), on the east
+        ones (+0.25 / +0.75) D- runs 3.0 mm further (its join and the way back round the row) - 7 / 20 ps, and the far
+        pad of the other orientation hangs on as a 2-3 mm stub;
+      * the USBLC6's GND (pin 2, south middle): a 0.3 mm stub to a via 1 mm south of the pin, between the D- / D+ lines,
+        so a strike returns into the planes right at the part;
+      * CC2: a via 1.6 mm in front of its pad, for its way west to the CC clamp and the TUSB320 (on B.Cu, under the
+        pair).
+    Every line starts at its pad's centre, so KiCad sees the track end inside the pad."""
+    seg = lambda x0, y0, x1, y1, w, L: ('seg', (round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3), w, L))
     out = []
     for b, n in ((1, 'A'), (8, 'B')):
         cx, cy = PORT_X[b], USB_C_S_Y
-        pad_y, back, rail, dm_y, dp_y, cc_y = cy - 4.04, cy - 3.4, cy - 1.3, cy - 2.75, cy - 5.2, cy - 5.65
+        pad_y, back, rail, cc_y = cy - 4.04, cy - 3.4, cy - 1.3, cy - 5.65
         vy = cy - 2.55
-        seg = lambda x0, y0, x1, y1, w, L: ('seg', (round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3), w, L))
         out.append((f'VBUS_{n}', [
-            seg(cx - 2.45, back, cx - 1.95, vy, 0.4, 0), ('via', (cx - 1.95, vy)),
+            seg(cx - 2.45, back, cx - 1.95, vy, 0.4, 0), ('via', (round(cx - 1.95, 3), round(vy, 3))),
             seg(cx - 1.95, vy, cx - 1.95, rail, 0.5, 1), seg(cx - 1.95, rail, cx + 1.95, rail, 0.5, 1),
             seg(cx + 1.95, rail, cx + 1.95, vy, 0.5, 1),
-            ('via', (cx + 1.95, vy)), seg(cx + 1.95, vy, cx + 2.45, back, 0.4, 0)]))
-        # Both lines leave their join from its middle, so each is as long from the A pins as from the B pins (the
-        # plug's orientation): D- north on B.Cu from the middle of its join behind the row (dx -0.265, under A6), D+
-        # down a via in the middle of its F.Cu join in front of the row (dx +0.30: 0.20 mm from the D- line, 0.18 mm
-        # from A7's pad), then 45 degrees in to dx +0.065 beside D-.
-        # D-'s detour behind the row made it 2.4 mm the longer.  That is put back where it comes from, at the
-        # breakout (the user, 2026-12-02: length matching next to the mismatch, as TI's TDP142 guide 11.1 rule 5):
-        # D+'s join runs further north, at jt, and comes back south to its via - the two lines are then equally long
-        # to USB_ESC_Y, taken over both plug orientations (Port A's A and B pins 0.1 mm apart, Port B's 1.0 mm: its via
-        # is at the join's end).  The F.Cu there is free since D+'s ESD went to B.Cu; the loop's top (jt ~154.05)
-        # stays 0.66 mm clear of the VBUS clamp's courtyard (y <= 153.29).
-        if b not in USB_FANOUT:       # Port B: D- joined on B.Cu behind the row, D+ on F.Cu in front (see USB_FANOUT)
-            out.append((f'USB_{n}_DM', [
-                seg(cx - 0.75, pad_y, cx - 0.75, dm_y, 0.15, 0), ('via', (cx - 0.75, dm_y)),
-                seg(cx - 0.75, dm_y, cx + 0.25, dm_y, 0.15, 1),
-                ('via', (cx + 0.25, dm_y)), seg(cx + 0.25, dm_y, cx + 0.25, pad_y, 0.15, 0)]))
-            out.append((f'USB_{n}_DP', [
-                seg(cx - 0.25, pad_y, cx - 0.25, dp_y, 0.15, 0), seg(cx - 0.25, dp_y, cx + 0.75, dp_y, 0.15, 0),
-                seg(cx + 0.75, dp_y, cx + 0.75, pad_y, 0.15, 0)]))
-            out.append((f'CC2_{n}', [seg(cx + 1.75, pad_y, cx + 1.75, cc_y, 0.15, 0), ('via', (cx + 1.75, cc_y))]))
-            continue
-        dpx, dmx, dvx = USB_FANOUT[b]
-        xm, xp, xv, jy = cx + dmx, cx + dpx, cx + dvx, cy - 5.25
-        w = PAIR_W                                          # all of D+ / D-, pad stubs included: the pair's width
-        jog = abs(xv - xp)                                  # the 45-degree step from the via in to the pair's pitch
-        dm_len = (dm_y - pad_y) + ((xm - (cx - 0.75)) + ((cx + 0.25) - xm)) / 2 + (dm_y - USB_ESC_Y)
-        dp_fix = (abs(xv - (cx - 0.25)) + abs(xv - (cx + 0.75))) / 2 + jog * 2 ** 0.5 + (jy - jog - USB_ESC_Y)
-        # (pad_y - jt) + (jy - jt) = what D+ is short of D-; jt on the router's 0.05 grid, so a route that joins the
-        # loop lands on its line (off the grid, a T-joint 0.024 mm off it was a stub to check_copper), 0.05 mm of skew
-        jt = round((pad_y + jy - (dm_len - dp_fix)) / 2 / 0.05) * 0.05
-        out.append((f'USB_{n}_DM', [
-            seg(cx - 0.75, pad_y, cx - 0.75, dm_y, w, 0), ('via', (cx - 0.75, dm_y)),
-            seg(cx - 0.75, dm_y, xm, dm_y, w, 1), seg(xm, dm_y, cx + 0.25, dm_y, w, 1),
-            ('via', (cx + 0.25, dm_y)), seg(cx + 0.25, dm_y, cx + 0.25, pad_y, w, 0),
-            seg(xm, dm_y, xm, USB_ESD_DM_Y, w, 1), seg(xm, USB_ESD_DM_Y, xm, USB_ESC_Y, w, 1)]))
-        jx = sorted({round(cx - 0.25, 3), round(xv, 3), round(cx + 0.75, 3)})     # the join, split at the via's x
-        out.append((f'USB_{n}_DP', [
-            seg(cx - 0.25, pad_y, cx - 0.25, jt, w, 0), seg(cx + 0.75, jt, cx + 0.75, pad_y, w, 0),
-            *[seg(a, jt, c, jt, w, 0) for a, c in zip(jx, jx[1:])],
-            seg(xv, jt, xv, jy, w, 0), ('via', (round(xv, 3), round(jy, 3))),
-            seg(xv, jy, xp, jy - jog, w, 1), seg(xp, jy - jog, xp, USB_ESD_DP_Y, w, 1),
-            seg(xp, USB_ESD_DP_Y, xp, USB_ESC_Y, w, 1)]))
+            ('via', (round(cx + 1.95, 3), round(vy, 3))), seg(cx + 1.95, vy, cx + 2.45, back, 0.4, 0)]))
+        ux, uy = PORT_MACRO['U{b}03'][0] + cx, PORT_MACRO['U{b}03'][1]
+        pin_s, pin_n = uy + 1.1375, uy - 1.1375            # the USBLC6's pin rows (SOT-23-6 at rot 90): 1-3 south, 6-4 north
+        front, behind = pad_y + 0.99, pad_y - 0.99         # D-'s join in front of the row, D+'s behind it
+        w, h = PAIR_W, USB_HANDOFF_DX
+        for net, (p_out, p_in), join_y, sgn in ((f'USB_{n}_DM', (-0.75, 0.25), front, -1),
+                                                (f'USB_{n}_DP', (0.75, -0.25), behind, 1)):
+            x_out, x_in, x_pin = cx + p_out, cx + p_in, ux + sgn * 0.95
+            x_end = cx + sgn * h
+            turn = USB_ESC_Y + abs(x_pin - x_end)          # where the 45-degree run in to the pitch starts
+            items = [seg(x_in, pad_y, x_in, join_y, w, 0), seg(x_in, join_y, x_out, join_y, w, 0),
+                     seg(x_out, join_y, x_out, pad_y, w, 0)]
+            if join_y == front:                            # D-: on north from its west pad
+                items.append(seg(x_out, pad_y, x_out, behind, w, 0))
+            items += [seg(x_out, behind, x_pin, pin_s, w, 0), seg(x_pin, pin_s, x_pin, pin_n, w, 0),
+                      seg(x_pin, pin_n, x_pin, turn, w, 0), seg(x_pin, turn, x_end, USB_ESC_Y, w, 0)]
+            out.append((net, items))
+        gx, gy = ux - 0.1, pin_s + 1.0 + 0.0125            # the GND via (154.65), 0.1 mm west of the pin's centre
+        out.append(('GND', [seg(gx, pin_s, gx, gy, 0.3, 0), ('via', (round(gx, 3), round(gy, 3)))]))
         out.append((f'CC2_{n}', [seg(cx + 1.75, pad_y, cx + 1.75, cc_y, 0.15, 0), ('via', (cx + 1.75, cc_y))]))
     # the power input (2026-12-02): the ports' VBUS fan-out - each VBUS pad to a via behind it, the two joined on B.Cu -
     # so VBUS_PWR leaves by its west pad towards the TPS2121 and never crosses CC2 (the first runs: "VBUS_PWR ... in the
     # way: CC2_PWR").  Its CC pads need nothing planned: each 5.1k Rd sits straight north of its pad.
     cx, cy = PWR_X, USB_C_S_Y
     back, rail, vy = cy - 3.4, cy - 1.3, cy - 2.55
-    seg = lambda x0, y0, x1, y1, w, L: ('seg', (round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3), w, L))
     out.append(('VBUS_PWR', [
         seg(cx - 2.45, back, cx - 1.95, vy, 0.4, 0), ('via', (round(cx - 1.95, 3), round(vy, 3))),
         seg(cx - 1.95, vy, cx - 1.95, rail, 0.5, 1), seg(cx - 1.95, rail, cx + 1.95, rail, 0.5, 1),
@@ -724,24 +743,30 @@ def port_fanout():
 
 
 def usb_links():
-    """The USB pairs both boxes route as pairs in the lane phase (route.py SPEC usb_links, 2026-12-02): Port A's D+/D-
-    from the planned pair start (port_fanout, the 'handoff' at USB_ESC_Y, on B.Cu) to the TS3USB221's port A side
-    (U301 8 / 7), and the TS3USB221's AT32 side (1 / 2) to the AT32's PA12 / PA11 (U601 33 / 32).  Both on B.Cu (the
-    user): F.Cu costs them 5x, so they only come up for the last stretch into the two chips' pins.  Port B's D+/D- stay
-    signals (they also go to the THVD1406), from the same planned B.Cu start.
+    """The USB pairs both boxes route as pairs in the lane phase (route.py SPEC usb_links; 2026-12-08, scratch/4USB.md
+    §4.1): each port's D+ / D- from its planned start (port_fanout: the 'handoff' at USB_ESC_Y, on F.Cu, heading north)
+    to the AT32 - Port A to OTGHS1 (U601 27 / 26), Port B to OTGFS1 (PA12 / PA11, U601 33 / 32).  Both pins pairs are on
+    the AT32's south side, Port A's west of Port B's as the ports are, so the two never cross.  On B.Cu for the long
+    run (F.Cu costs them 5x): they come up only for their way out of the fan-out and into the AT32's pins, which leave
+    south on F.Cu (AT32_FANOUT_SKIP).  100 ohm like every box pair (PAIR_W / PAIR_S are one per board in route.py):
+    within USB's 90 ohm +-15 %.
+    The layer change under the AT32 is a planned waypoint (route.py lane_search: a via pair square to the pair, straight
+    runs either side; seen from the AT32: F.Cu -> B.Cu).  Left to the search, Port A's pair came off its pins and dived
+    at once, its vias wedged between the pin row's ends (y <= 134.4) and the 1 uF under pin 28 (C609, y >= 135.81), and
+    its two lines met 2 um short of the pair gap there in every try (both boxes' first runs, 2026-12-08).  So Port A's
+    leaves its pins south-west on F.Cu and goes down heading west, 1.5 mm west of the pins, clear of the 1 uF (the
+    corridor the routed board of 2026-12-07 used: east along y ~135.55); Port B's goes down straight under its
+    pins, 1.5 mm south of them (where its own successful try put the vias).  The handoff end needs none: the search
+    takes the pair down to B.Cu right at the fan-out (a two-layer leg).
     Each entry: (P net, N net, terminal A, terminal B, options for route_pair)."""
     b_usb = dict(layers=(0, 1), b_cost=(5.0, 1.0))
-    hand = lambda b: ('handoff', (PORT_X[b] + USB_FANOUT[b][0], USB_ESC_Y), (PORT_X[b] + USB_FANOUT[b][1], USB_ESC_Y),
-                      (0, -1), (1, 1))
+    hand = lambda b: ('handoff', (PORT_X[b] + USB_HANDOFF_DX, USB_ESC_Y), (PORT_X[b] - USB_HANDOFF_DX, USB_ESC_Y),
+                      (0, -1), (0, 0))
     return [
-        ('USB_A_DP', 'USB_A_DM', hand(1), ('pads', 'U301', '8', '7'), b_usb),
-        # Its two layer changes are planned waypoints (route.py lane_search: a via pair square to the pair, straight
-        # runs either side): down to B.Cu just east of the TS3USB221, up again between C607 and R505, 2.3 mm south of
-        # the AT32's pins, which the pair then enters straight from the south.  Left to the search (F.Cu at 5x), the
-        # vias went right onto the AT32's escape point, under pins 30-35 whose own lines leave south on F.Cu too
-        # (AT32_FANOUT_SKIP), and arrived there at 45 degrees: no via row fitted (2026-12-02).
-        ('AT32_USB_DP', 'AT32_USB_DM', ('pads', 'U301', '1', '2'), ('pads', 'U601', '33', '32'),
-         dict(b_usb, wps=('U301', [(144.25, 147.75, 1, (1, 0)), (159.0, 136.7, 0, (0, -1))]))),
+        ('USB_A_DP', 'USB_A_DM', hand(1), ('pads', 'U601', '27', '26'),
+         dict(b_usb, wps=('U601', [(154.5, 135.55, 1, (-1, 0))]))),
+        ('USB_B_DP', 'USB_B_DM', hand(8), ('pads', 'U601', '33', '32'),
+         dict(b_usb, wps=('U601', [(159.0, 135.2, 1, (0, 1))]))),
     ]
 
 
@@ -792,10 +817,8 @@ def shared_tie_vias(mux_refs):
       * each mux's VCC pin 36 (the west side, between port A's channel-0 "-" pin 35 and GND on 37): the via 0.9 mm west
         of the pin and 0.2 mm south of it, so the channel-0 lane turns north in front of pin 35 as it did before the cap
         left F.Cu - the router's own spot (0.2 mm north) closed it in;
-      * the TS3USB221's VCC (pin 10, the south end of its west row): the via 0.6 mm south of the row's line, so BUS_SEL
-        (pin 9) can leave west - the router's own spot sat right in front of pin 9 (run 8: BUS_SEL unrouted)."""
+      (the TS3USB221's VCC tie, pin 10, left with the part on 2026-12-08)."""
     return {f'{mux_refs[0]}.36': (MUX1_XY[0] - 3.9, MUX1_XY[1] - 0.4),
-            'U301.10': (138.75, 148.6),
             f'{mux_refs[1]}.36': (MUX2_XY[0] - 3.9, MUX2_XY[1] - 0.4)}
 
 

@@ -1,12 +1,12 @@
 //! Tray icon with a quick-switch menu: `ksni` (StatusNotifierItem over D-Bus) on Linux, `tray-icon` on Windows and
 //! macOS (the menu bar's status item there, its menu on a click).
 //!
-//! The menu switches to PC1 or PC2 and, on a KVM with the Bluetooth module, to each paired Bluetooth host (below the
+//! The menu switches to each of the board's PCs (in the rear panel's order) and, on a KVM with the Bluetooth module, to each paired Bluetooth host (below the
 //! PCs, only while any is paired). The icon is the logo on a tile in the active target's colour.
 
 use std::sync::mpsc::Sender;
 
-use kvm_proto::ctrl::{Pc, Rgb, Target};
+use kvm_proto::ctrl::{Host, PCS, Pc, Rgb, Target};
 
 use crate::worker::Wake;
 use odkvmctl::{fl, icon};
@@ -25,7 +25,9 @@ pub enum TrayAction {
 pub struct TrayState {
     /// The active PC; None without a KVM.
     pub active: Option<Pc>,
-    pub colors: [Rgb; 2],
+    /// The board's PCs, in the rear panel's order.
+    pub pcs: Vec<Pc>,
+    pub colors: [Rgb; PCS],
     /// The paired Bluetooth hosts (slot, name), and the one with the input (0: a PC has it).
     pub hosts: Vec<(u8, String)>,
     pub bt_active: u8,
@@ -64,7 +66,7 @@ impl TrayState {
             let active = self.active == Some(p) && self.bt_active == 0;
             (fl!("tray-switch-to", target = p.name().to_uppercase()), t, self.connected() && !active)
         };
-        let mut out = vec![pc(Pc::Pc1, Target::Pc1), pc(Pc::Pc2, Target::Pc2)];
+        let mut out: Vec<_> = self.pcs.iter().map(|p| pc(*p, Host::pc(*p).target())).collect();
         for (slot, name) in &self.hosts {
             if let Some(t) = Target::bt(*slot) {
                 out.push((fl!("tray-switch-to", target = name.as_str()), t, *slot != self.bt_active));
@@ -277,7 +279,18 @@ mod tests {
         assert_eq!(none.tooltip(), "OpenDynKVM: not connected");
         assert!(none.entries().iter().all(|(_, _, enabled)| !enabled));
 
-        let mut s = TrayState { active: Some(Pc::Pc1), colors: icon::PC_COLORS, ..Default::default() };
+        let four =
+            TrayState { active: Some(Pc::Pc4), pcs: Pc::PANEL.to_vec(), colors: icon::PC_COLORS, ..Default::default() };
+        let targets: Vec<Target> = four.entries().into_iter().map(|(_, t, _)| t).collect();
+        assert_eq!(targets, [Target::Pc1, Target::Pc3, Target::Pc4, Target::Pc2], "the rear panel's order");
+        assert_eq!(four.tile(), icon::PC_COLORS[3]);
+
+        let mut s = TrayState {
+            active: Some(Pc::Pc1),
+            pcs: vec![Pc::Pc1, Pc::Pc2],
+            colors: icon::PC_COLORS,
+            ..Default::default()
+        };
         assert_eq!(s.tooltip(), "OpenDynKVM: PC1 active");
         assert_eq!(s.tile(), icon::PC_COLORS[0]);
         let labels = |s: &TrayState| s.entries().into_iter().map(|(l, _, on)| (l, on)).collect::<Vec<_>>();

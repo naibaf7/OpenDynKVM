@@ -1,70 +1,74 @@
-//! The LINK bus to the extension devices: switch boxes, input devices, displays (link-protocol.md).
+//! The LINK chain to the extension devices: switch boxes, input devices, displays (link-protocol.md).
 //!
-//! One RS-485 segment at [`BAUD`] with one master: the KVM, or a switch box that a PC drives over USB ([`usb`]).
-//! Frames are COBS-encoded with a CRC ([`frame`]); the messages are in [`msg`]. [`device::Device`] is a device's side
-//! without I/O (addressing, discovery, the reply cache that makes retries harmless, the acknowledged event queue),
-//! [`search::Search`] the master's prefix search for devices without an address.
+//! Every device on the chain is a USB device with one vendor HID interface ([`usb`]) on its
+//! upstream port (a switch box's Port A). A device with a downstream port of its own (a switch box's Port B, a USB
+//! host) forwards whatever isn't for itself to the device behind it. The chain is point to point, so a device is
+//! addressed by its **hop**: 0 is the device the master is plugged into, 1 the one behind it, and so on.
+//!
+//! The master is whatever the first device is plugged into: the KVM (a middle rear port through its AT32F405, or a
+//! front port through the RP2354B's own USB host), or a PC running the KVM software. [`device::Device`] is a
+//! device's own side without I/O (its units, the acknowledged event queue, the master timeout); the messages are in
+//! [`msg`].
 
-pub mod cobs;
 pub mod device;
-pub mod frame;
+pub mod edid;
+pub mod master;
 pub mod msg;
-pub mod search;
+pub mod sim;
 pub mod usb;
 
 pub use device::{Action, App, Device, Identity};
-pub use frame::{Frame, FrameError, Receiver, RxEvent};
 pub use msg::Msg;
 
-/// Carried in `HELLO` and `INFO`; the master uses only devices that report this version (link-protocol.md §12).
-pub const PROTOCOL_VERSION: u8 = 1;
+/// Carried in `INFO` (the USB one and `GET_INFO`'s); the master uses only devices that report this version
+/// (link-protocol.md §13). 2: `VIDEO_SELECT`'s retrain policy and HPD pulse, `VIDEO_STATE`'s EDID blocks, link and
+/// input modes, EDIDs of up to four blocks.
+pub const PROTOCOL_VERSION: u8 = 2;
 
-/// UART speed, 8N1. The THVD1406 goes to 500 kbit/s; 250 000 divides the AT32F405's 72 MHz APB1 exactly (288).
-pub const BAUD: u32 = 250_000;
-
-/// Largest payload of one frame.
+/// Largest payload of one request or reply.
 pub const MAX_PAYLOAD: usize = 128;
 
 /// A device's unique ID (the AT32F405's 96-bit UID; shorter IDs are zero-padded).
 pub const UID_LEN: usize = 12;
 pub type Uid = [u8; UID_LEN];
 
-/// Bus addresses (link-protocol.md §3).
-pub mod addr {
-    /// The KVM.
-    pub const MASTER: u8 = 0x00;
-    pub const FIRST: u8 = 0x01;
-    pub const LAST: u8 = 0x7D;
-    /// Every device without an address.
-    pub const UNASSIGNED: u8 = 0x7E;
-    pub const BROADCAST: u8 = 0xFF;
+/// The longest chain: a request for a hop beyond this is refused, so a loop can't forward one for ever.
+pub const MAX_HOPS: u8 = 8;
 
-    /// An address the master may hand out.
-    pub const fn is_device(a: u8) -> bool {
-        a >= FIRST && a <= LAST
-    }
+/// How long the master waits for the answer of the device at `hop`, and how long a device that forwards a request
+/// to the device behind it waits for that one (asked with `hop - 1`). Each hop's budget is below the one before it,
+/// so a device on the way always answers in time, if need be with `NO_REPLY`.
+pub const fn reply_timeout_ms(hop: u8) -> u32 {
+    REPLY_TIMEOUT_BASE_MS + REPLY_TIMEOUT_PER_HOP_MS * hop as u32
 }
+/// The device the request is for: its own units answer within a few ms.
+pub const REPLY_TIMEOUT_BASE_MS: u32 = 25;
+/// Each hop adds one OUT and one IN interrupt transfer (1 ms each at full speed) and the forwarding device's own wait.
+pub const REPLY_TIMEOUT_PER_HOP_MS: u32 = 15;
 
-/// `DISCOVER` reply slots (link-protocol.md §5).
-pub const DISCOVER_SLOTS: u32 = 8;
-pub const SLOT_US: u32 = 1_500;
-/// How long the master listens after a `DISCOVER`.
-pub const DISCOVER_LISTEN_US: u32 = DISCOVER_SLOTS * SLOT_US + 1_000;
-/// A device starts its reply within this time after the request's delimiter.
-pub const REPLY_DEADLINE_US: u32 = 2_000;
-/// The master waits this long for a whole reply, then retries.
-pub const REPLY_TIMEOUT_US: u32 = 8_000;
-pub const RETRIES: u8 = 2;
-/// A device that hears nothing addressed to it for this long drops its address (and works on its own).
-pub const ADDRESS_TIMEOUT_MS: u32 = 3_000;
-/// The master polls every device at least this often.
+/// A device that hears nothing from a master for this long works on its own again (its button picks the input).
+pub const MASTER_TIMEOUT_MS: u32 = 3_000;
+/// The master talks to every device at least this often.
 pub const POLL_MAX_INTERVAL_MS: u32 = 1_000;
-/// The master polls devices that have an input unit this often.
-pub const POLL_INPUT_INTERVAL_MS: u32 = 10;
+/// A device repeats a `NOTIFY` the master hasn't answered with a `POLL` after this long.
+pub const NOTIFY_REPEAT_MS: u32 = 100;
 
-/// `HELLO.kind` / `INFO.kind`: `vendor << 16 | product`.
+/// `INFO.kind`: `vendor << 16 | product`.
 pub mod kind {
     pub const VENDOR_OPENDYNKVM: u32 = 1;
     pub const TYPE_B_BOX: u32 = VENDOR_OPENDYNKVM << 16 | 1;
     pub const TYPE_A_BOX: u32 = VENDOR_OPENDYNKVM << 16 | 2;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_hop_answers_before_the_one_before_it_gives_up() {
+        for hop in 1..=MAX_HOPS {
+            // the forwarding device waits for hop - 1, plus two transfers (2 ms) to pass the answer on
+            assert!(reply_timeout_ms(hop - 1) + 4 < reply_timeout_ms(hop));
+        }
+    }
 }

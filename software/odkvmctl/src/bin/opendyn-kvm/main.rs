@@ -25,7 +25,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, Frame, Margin, RichText};
-use kvm_proto::ctrl::{ConfigValue, Device, MAX_PROFILES, Pc, Rgb, Target, caps, status_flags};
+use kvm_proto::ctrl::{ConfigValue, Device, Host, MAX_PROFILES, PCS, Pc, Rgb, Target, caps, status_flags};
 use odkvmctl::client::Snapshot;
 use odkvmctl::local::{self, Local};
 use odkvmctl::{autostart, fl, icon};
@@ -179,11 +179,30 @@ fn config<T>(s: &Snapshot, f: impl Fn(&ConfigValue) -> Option<T>) -> Option<T> {
     s.config.iter().find_map(f)
 }
 
-pub(crate) fn pc_colors(s: &Snapshot) -> [Rgb; 2] {
+/// Each PC's colour on the KVM's LEDs, by [`Pc::index`] (PC3 and PC4 share the left and the right PC LED).
+pub(crate) fn pc_colors(s: &Snapshot) -> [Rgb; PCS] {
     [
         config(s, |v| if let ConfigValue::ColorPc1(c) = v { Some(*c) } else { None }).unwrap_or_default(),
         config(s, |v| if let ConfigValue::ColorPc2(c) = v { Some(*c) } else { None }).unwrap_or_default(),
+        config(s, |v| if let ConfigValue::ColorPc3(c) = v { Some(*c) } else { None }).unwrap_or_default(),
+        config(s, |v| if let ConfigValue::ColorPc4(c) = v { Some(*c) } else { None }).unwrap_or_default(),
     ]
+}
+
+/// How many PCs share a row, in the sidebar's switch and the Overview's cards: four go on two rows of two (the rear
+/// panel's order read row by row, PC1 PC3 / PC4 PC2), or they don't fit the width.
+pub(crate) fn pcs_per_row(n: usize) -> usize {
+    if n > 2 { 2 } else { n.max(1) }
+}
+
+/// PC `pc`'s colour setting.
+pub(crate) fn pc_color_value(pc: Pc, rgb: Rgb) -> ConfigValue {
+    match pc {
+        Pc::Pc1 => ConfigValue::ColorPc1(rgb),
+        Pc::Pc2 => ConfigValue::ColorPc2(rgb),
+        Pc::Pc3 => ConfigValue::ColorPc3(rgb),
+        Pc::Pc4 => ConfigValue::ColorPc4(rgb),
+    }
 }
 
 /// Applies a change to the local copy right away, so the UI doesn't snap back until the next refresh.
@@ -244,7 +263,7 @@ pub(crate) fn background(f: impl FnOnce() + Send + 'static) {
 }
 
 fn switch_target(pc: Pc) -> Target {
-    if pc == Pc::Pc1 { Target::Pc1 } else { Target::Pc2 }
+    Host::pc(pc).target()
 }
 
 /// The sidebar's icon and wordmark, in points: the wordmark's height takes in its descenders.
@@ -332,6 +351,7 @@ impl App {
                 || TrayState { language: odkvmctl::i18n::current(), ..Default::default() },
                 |s| TrayState {
                     active: Some(s.status.active),
+                    pcs: s.panel_pcs().collect(),
                     colors: pc_colors(s),
                     hosts: s.bt_bonded().map(|h| (h.slot, h.name.clone())).collect(),
                     bt_active: s.status.bt_active,
@@ -464,26 +484,33 @@ impl App {
             ui.add_space(4.0);
             // The paired Bluetooth hosts, small, under PC1 | PC2 (bottom-up: added before what sits above them).
             self.sidebar_bt(ui, s);
-            // PC1 | PC2: the switch, coloured like the KVM's LEDs.
+            // The PCs in the rear panel's order (PC1 | PC2, or PC1 | PC3 | PC4 | PC2): the switch, coloured like the
+            // KVM's LEDs.
             let colors = pc_colors(s);
             let switchable = s.status.flags & status_flags::SW_SWITCH_ALLOWED != 0;
-            // `columns` would lay out downwards from the bottom-up cursor, below the panel.
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-                for (k, pc) in [Pc::Pc1, Pc::Pc2].into_iter().enumerate() {
-                    let active = s.status.active == pc && s.status.bt_active == 0;
-                    let c = look::color32(colors[k]);
-                    let ink = if active { Color32::WHITE } else { look::ink_on(c, look::palette(ui).sidebar) };
-                    let text = RichText::new(pc.name().to_uppercase()).strong().color(ink);
-                    let button = egui::Button::new(text)
-                        .fill(if active { c } else { c.gamma_multiply(0.12) })
-                        .stroke(egui::Stroke::new(1.0, c))
-                        .min_size(egui::vec2(width, 34.0));
-                    if ui.add_enabled(switchable || active, button).clicked() && !active {
-                        self.switch(pc);
+            let pcs: Vec<Pc> = s.panel_pcs().collect();
+            // `columns` would lay out downwards from the bottom-up cursor, below the panel.  Four PCs on two rows
+            // (`pcs_per_row`), the bottom one added first.
+            let per_row = pcs_per_row(pcs.len());
+            for row in pcs.chunks(per_row).rev() {
+                ui.horizontal(|ui| {
+                    let n = per_row as f32;
+                    let width = (ui.available_width() - ui.spacing().item_spacing.x * (n - 1.0)) / n;
+                    for pc in row.iter().copied() {
+                        let active = s.status.active == pc && s.status.bt_active == 0;
+                        let c = look::color32(colors[pc.index()]);
+                        let ink = if active { Color32::WHITE } else { look::ink_on(c, look::palette(ui).sidebar) };
+                        let text = RichText::new(pc.name().to_uppercase()).strong().color(ink);
+                        let button = egui::Button::new(text)
+                            .fill(if active { c } else { c.gamma_multiply(0.12) })
+                            .stroke(egui::Stroke::new(1.0, c))
+                            .min_size(egui::vec2(width, 34.0));
+                        if ui.add_enabled(switchable || active, button).clicked() && !active {
+                            self.switch(pc);
+                        }
                     }
-                }
-            });
+                });
+            }
             ui.label(RichText::new(fl!("active-pc")).strong());
             if let Some((active, count, list)) = s.profiles() {
                 ui.add_space(8.0);
@@ -552,12 +579,20 @@ impl App {
             }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match (self.page, snap.as_ref()) {
                 (Page::Displays, s) => {
-                    let this_pc = s.and_then(|s| s.status.asking_pc());
-                    let profiles = displays::profile_rows(s);
-                    let hosts = displays::host_rows(s);
+                    let direct = self.shared.lock().unwrap().direct_boxes.clone();
+                    let cx = displays::Context { snap: s, direct: &direct };
                     let wake = self.wake.clone();
-                    if self.displays.ui(ui, &mut self.local, this_pc, &profiles, &hosts, &wake) {
+                    let mut asked = Vec::new();
+                    if self.displays.ui(ui, &mut self.local, &cx, &wake, &mut |c| asked.push(c)) {
                         self.local_changed(ui.ctx());
+                    }
+                    for c in asked {
+                        match c {
+                            displays::BoxCmd::Select(i, input) => self.send(UiCmd::BoxSelect(i, input)),
+                            displays::BoxCmd::Identify(i) => self.send(UiCmd::BoxIdentify(i)),
+                            displays::BoxCmd::Setting(slot, b) => self.set(ConfigValue::Box(slot, b)),
+                            displays::BoxCmd::Direct(d) => self.shared.lock().unwrap().direct_cmds.push(d),
+                        }
                     }
                 }
                 (Page::Settings, s) => self.settings(ui, s),
@@ -892,8 +927,9 @@ mod tests {
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
         let backup_path = {
             let mut c = odkvmctl::Client::new(Box::new(odkvmctl::sim::SimTransport::new()));
-            let env = odkvmctl::mirror::capture(&mut c, odkvmctl::mirror::Source::Cli, odkvmctl::mirror::Reason::Manual)
-                .unwrap();
+            let env =
+                odkvmctl::mirror::capture(&mut c, odkvmctl::mirror::Source::Cli, odkvmctl::mirror::Reason::Manual)
+                    .unwrap();
             odkvmctl::mirror::save_backup(&env, None).unwrap()
         };
         let name = backup_path.file_name().unwrap().to_string_lossy().into_owned();
@@ -1595,8 +1631,9 @@ mod tests {
         odkvmctl::i18n::init(Some("en"));
         let backup_path = {
             let mut c = odkvmctl::Client::new(Box::new(odkvmctl::sim::SimTransport::new()));
-            let env = odkvmctl::mirror::capture(&mut c, odkvmctl::mirror::Source::Cli, odkvmctl::mirror::Reason::Manual)
-                .unwrap();
+            let env =
+                odkvmctl::mirror::capture(&mut c, odkvmctl::mirror::Source::Cli, odkvmctl::mirror::Reason::Manual)
+                    .unwrap();
             odkvmctl::mirror::save_backup(&env, None).unwrap()
         };
         let name = backup_path.file_name().unwrap().to_string_lossy().into_owned();
@@ -1652,7 +1689,11 @@ mod tests {
             if shared.lock().unwrap().mirror_info.as_ref().is_some_and(|r| r.is_ok()) {
                 break;
             }
-            assert!(odkvmctl::time::Instant::now() < deadline, "the worker never answered: {:?}", shared.lock().unwrap().mirror_info);
+            assert!(
+                odkvmctl::time::Instant::now() < deadline,
+                "the worker never answered: {:?}",
+                shared.lock().unwrap().mirror_info
+            );
             std::thread::sleep(odkvmctl::time::Duration::from_millis(20));
         }
         // Settle the layout, then paint the last frame.
@@ -1671,11 +1712,12 @@ mod tests {
                 canvas.mesh(p.clip_rect, m, ppp);
             }
         }
-        let shots = std::env::var_os("OPENDYN_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("opendyn-kvm-shots"));
+        let shots = std::env::var_os("OPENDYN_SHOTS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("opendyn-kvm-shots"));
         std::fs::create_dir_all(&shots).unwrap();
         canvas.save(&shots.join("restore-section.ppm"));
         unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod at32prog;
+pub mod boxes;
 pub mod bt;
 pub mod config;
 pub mod diag;
@@ -14,6 +15,7 @@ pub mod known;
 pub mod pads;
 pub mod leds;
 pub mod merge;
+pub mod middle;
 pub mod output;
 pub mod policy;
 pub mod presentation;

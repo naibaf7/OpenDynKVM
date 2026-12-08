@@ -1,110 +1,113 @@
 # OpenDynKVM link protocol
 
-The protocol on the KVM's rear USB-C **LINK** port (board 0.20.0, `J1801`) and on the extension boxes' two USB-C
-ports. It connects one master to extension devices: the Type A and Type B video switch boxes, custom user input
-devices (button boxes, knobs, foot switches) and status displays (LED indicators, small text or pixel displays). The
-master is the KVM, or a switch box plugged into a PC's USB port, which the KVM software then drives over USB (§11).
-The wire format lives in `crates/kvm-proto/src/ext/` (`usb.rs` for the USB side); the boxes' firmware is
+The protocol between the KVM and its extension devices: the Type A and Type B video switch boxes, custom user input
+devices (button boxes, knobs, foot switches) and status displays (LED indicators, small text or pixel displays). Every
+device is a USB device with one vendor HID interface, and the devices form a chain: each one's upstream port goes to
+its master or to the device before it, its downstream port to the next one. The wire format lives in
+`crates/kvm-proto/src/ext/` (`usb.rs` for the reports, `device.rs` for a device's side); the switch boxes' firmware is
 `firmware/at32-box/`.
 
-Status (2026-12-01): protocol version 1, USB bridge version 1. The crate is implemented and tested on the host. The
-box firmware speaks the device side and, in USB mode, the master side; it builds but hasn't run on hardware yet. The
-KVM's master side and the KVM software's USB side are not written yet (§12).
+Status (2026-12-08): protocol version 1. The crate is implemented and tested on the host. The box firmware speaks
+the device side and forwards down the chain; the KVM's AT32F405 firmware passes a box's reports between its middle
+rear port and the RP2354B. The master (`kvm_proto::ext::master`, the switching in `kvm_core::boxes`) runs on the
+RP2354B for chains on a middle rear port or a front port, and in the KVM software for a chain on a PC's own USB
+(direct mode, `odkvmctl::direct`); the simulator plays chains on PC4's port and on Aux 2. None of it has run on
+hardware yet. What is left: §12.
 
 ## 1. Physical layer
 
 | | |
 |---|---|
-| Medium | RS-485, half duplex, on the USB-C cable's data pair: D+ (A6/B6) = A, D− (A7/B7) = B, both rows shorted for reversibility |
-| Transceiver | TI THVD1406 at every node, automatic direction: a low on `D` drives the bus, a high is driven briefly and then left to the bias, so no node needs a direction pin and a node never hears itself |
-| Bias | every node: A 2.2 kΩ to 3.3 V, B 2.2 kΩ to GND; no 120 Ω terminators (a few metres at this speed are electrically short) |
-| UART | 8N1 at **250 000 baud** (THVD1406: up to 500 kbit/s). AT32F405: USART2 on PA2/PA3, 72 MHz / 288 exactly. RP2354B: UART1 on GPIO4/5 |
-| Power | VBUS 5 V from the KVM (TPS25947 eFuse, 0.71 A) or from a PC on a box's port A in USB mode. Each box takes VBUS on either port (TPS2121) and feeds the next box from the other (TPS2552, switched on by its TUSB320LAI once a sink is attached). The KVM's LINK is a source only: a TUSB320LAI puts Rp on CC and switches the eFuse on only while a sink (a box's Rd) is attached, so a PC plugged in by mistake gets no 5 V. Each box also has a power-only USB-C input (no data lines; its own TPS2121 prefers it to the chain's power), and a box with a supply there feeds the boxes behind it. The KVM's 0.71 A powers about two boxes, and the voltage drop along a chain fed from one end leaves the third box at about 4.5 V, so a longer chain needs a supply every two or three boxes. Power never goes into a LINK port: a charger's D+/D- (BC1.2 shorts them) would short the bus |
-
-**One bus, not a chain of links.** A box bridges its port A to its port B (TS3USB221, `BUS_SEL` high) and taps the
-bridged pair with its own transceiver. Electrically the whole chain is one multi-drop segment, so frames need
-addresses, but no node ever forwards anything.
-
-**Modes of a box.** At power-up `BUS_SEL` is low (its pull-down), so port A is on the AT32F405's USB pins:
-
-- If port A plainly carries the LINK bus (D+ held high and D− low by the far end's 2.2 kΩ bias, against the chip's
-  ~40 kΩ pull-ups), the box raises `BUS_SEL` at once: **link mode**, a device on the bus.
-- Otherwise the box connects as a USB device and waits up to 300 ms for a host's bus reset. If one comes, it stays
-  in **USB mode** (§11) with `BUS_SEL` low: master of the bus behind its port B. If none comes (nothing on port A, a
-  charger), it disconnects and goes to link mode.
-
-**Known limitation.** While a box's `BUS_SEL` is low (up to 300 ms after power-up, a blank chip, its ROM's DFU, USB
-mode), port A is on its USB pins, and every device behind it is off any bus that comes in on that port A. The master
-tolerates devices that appear late (§5).
-
-## 2. Frames
+| Link | USB 2.0, one cable per hop. Full speed between devices and to the KVM; a box's Port A runs at high speed to a PC |
+| Device side | a switch box's **Port A**: OTGHS1 of its AT32F405 (on-chip HS PHY, 12 MHz crystal). Always a USB device |
+| Downstream | a switch box's **Port B**: OTGFS1 of its AT32F405 (PA11 / PA12, 48 MHz from the PLL). Always a USB host, for the next device only (no hubs) |
+| Power | 5 V from the master's port: the KVM's middle rear ports source up to 0.71 A to a box (TPS259472A, switched on by the port's TUSB320LAI once the partner is a sink), as does a front port through an A-to-C cable. Each box takes VBUS on either port (TPS2121) and feeds the next box from the other (TPS2552, switched on by its TUSB320LAI once a sink is attached). Each box also has a power-only USB-C input (its own TPS2121 prefers it), and a box with a supply there feeds the boxes behind it. The KVM's 0.71 A powers about two boxes; a longer chain needs a supply every two or three boxes |
 
 ```
-on the wire:   COBS( dst | src | ctl | type | payload ... | crc16 ) 0x00
+master ══USB══ Port A [box, hop 0] Port B ══USB══ Port A [box, hop 1] Port B ══USB══ Port A [box, hop 2]
 ```
 
-| Field | Size | |
+**The master** is whatever the first device is plugged into:
+
+| First device plugged into | Master | Path of the reports |
 |---|---|---|
-| `dst` | 1 | destination address (§3) |
-| `src` | 1 | sender's address |
-| `ctl` | 1 | bits 0–3: sequence number of the request (a reply echoes it); bit 7: this is a reply; bits 4–6: 0 |
-| `type` | 1 | message type (§7) |
-| payload | 0–128 | per type, little-endian |
-| `crc16` | 2 | CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over `dst` to the end of the payload, little-endian |
+| a KVM's middle rear port (PC3 / PC4, board 0.21.0) | the RP2354B | the port's AT32F405 is the USB host (OTGFS1) and passes every report to the RP2354B and back untouched (`BoxReport`, software.md §6) |
+| a KVM's front port, with an A-to-C cable | the RP2354B | its own USB host on that port |
+| a PC | the KVM software | hidraw / WebHID, like the KVM's control interface |
 
-- Frames are COBS-encoded and end in a `0x00` delimiter, the only zero byte on the wire. A receiver drops
-  everything up to a `0x00`, decodes, checks the CRC and drops a frame that fails. This also makes resynchronising
-  after noise, a collision or a box that powers up mid-frame free.
-- Largest frame: 4 + 128 + 2 = 134 bytes raw, 136 on the wire (5.4 ms at 250 kbaud).
-- A node ignores frames whose `dst` is neither its address nor broadcast.
+The middle rear ports serve a PC as well: the AT32F405 is a USB device there until the RP2354B, from the port's CC
+state, makes it a host (a sink attached), or a short discovery finds a box (a source attached that doesn't reset the
+bus within 300 ms, `PortMode::Discover`).
 
-## 3. Addresses
+## 2. Reports
 
-| Address | Meaning |
-|---|---|
-| `0x00` | the master (the KVM, or a box in USB mode) |
-| `0x01`–`0x7D` | devices, handed out by the master (`ASSIGN`) |
-| `0x7E` | every device that has no address yet. It answers only `DISCOVER` and an `ASSIGN` that names its UID |
-| `0xFF` | broadcast: no device answers, except `DISCOVER` (slotted) |
+Every device enumerates with VID:PID `1209:0002` (the pid.codes test PID next to the KVM's `0001`, until a PID is
+allocated) and a serial number from its unique ID. The switch boxes call themselves **"OpenDynKVM Box (Type A)"** or
+**"(Type B)"**. The one vendor HID interface is on the KVM control interface's usage page `0xFF4B`, usage `0x0002`
+(the KVM's is `0x0001`), with 64-byte input and output reports at 1 ms, on interrupt IN and OUT endpoints.
 
-Addresses are not stable across power cycles. The master knows devices by their **unique ID**: 12 bytes (the AT32F405's
-96-bit UID; another MCU uses its own, zero-padded). Everything the KVM remembers about a device (its name, which box
-input is which PC) is keyed by UID.
+`op u8 | id u8 | seg u8 | len u8 | data[60]`. A message longer than 60 bytes spans several reports with the same `op`
+and `id`; `seg` counts them from 0 and has bit 7 set on the last. A reply has `op | 0x80` and the request's `id`. A
+report out of sequence drops the message. A device sends every message whole: the reports of two messages never
+interleave, so a `NOTIFY` waits until a reply's last report is out.
 
-## 4. Transactions
+| `op` | Master → device | Device → master |
+|---|---|---|
+| `0x01` `INFO` | — | `proto` u8 (this protocol's version), `kind` u32, `fw_version` u32, `hw_rev` u8, `uid` 12: the device the master is plugged into |
+| `0x02` `TRANSACT` | `hop` u8, `type` u8, payload: one request (§7) for the device `hop` steps down the chain | `RESULT`: `status` u8, `type` u8, payload: its reply |
+| `0x03` `DFU` | `magic` u32 = `0x4C4F4144` ("LOAD") | `status` u8 (0 = going), then the device enters its ROM's DFU (§10) |
+| `0x04` `NOTIFY` | never | unsolicited, `id` 0: `hop` u8, `flags` u8: the device at `hop` has something for the master (§5) |
 
-- Only the master starts a transaction. A request to a device's address gets exactly one reply (data, `ACK` or an
-  error `ACK`) with the same sequence number. Broadcasts get none, except `DISCOVER`.
-- A device starts its reply within **2 ms** of the request's delimiter. The master waits **8 ms** for a whole reply,
-  and then retries up to twice with the **same** sequence number.
-- A device caches its last reply. A request with the sequence number it has just answered is not executed again:
-  the cached reply is sent once more. Every command therefore takes effect exactly once, even when a reply is lost.
-- The master advances the sequence number (mod 16) per device for every new request.
+`RESULT.status`: 0 ok (the reply follows), 1 no reply (a device on the way, or the one addressed, didn't answer in
+time), 2 no device (the chain ends before `hop`), 3 bad request (malformed, or `hop` beyond 8), 4 busy. With a status
+other than 0, `type` is 0 and there is no payload.
 
-## 5. Discovery
+## 3. Hops and forwarding
 
-A device has an address once the master has found its UID by a prefix search, the way 1-Wire's search works but
-with random reply slots:
+A device is addressed by its **hop**: 0 is the device the master is plugged into, 1 the one behind it, and so on, up
+to 8 (`MAX_HOPS`, so that a loop can't forward a request for ever). A device that gets a `TRANSACT`:
 
-1. The master broadcasts `DISCOVER {prefix_len, prefix}`: "every device without an address whose UID starts with
-   these `prefix_len` bits, answer".
-2. Each such device answers `HELLO {uid, kind, fw_version, proto}` from address `0x7E`, starting in a random slot
-   `s` of **8 slots of 1.5 ms** after the request's delimiter (a `HELLO` takes about 1.1 ms). The master listens
-   for 13 ms.
-3. The master hands out an address with `ASSIGN {uid, addr}` to `0x7E` for every clean `HELLO`. Only the device with
-   that UID takes it, and it acknowledges from its new address.
-4. Line activity without a clean frame (CRC errors, framing errors, bytes without a delimiter) means two devices
-   chose the same slot. The master then repeats steps 1–3 with the prefix one bit longer, once ending in 0 and once
-   in 1 (depth first).
-5. Silence means no device without an address is left under that prefix.
+- **hop 0:** answers it itself (`kvm_proto::ext::Device`: its units, the event queue, `GET_INFO`, `GET_UNIT`, `POLL`);
+- **hop > 0:** passes it to its downstream port with the hop one lower and returns the answer as it comes back. With
+  nothing there, or a device that isn't a LINK device, it answers "no device" at once.
 
-The master runs a full search at start-up, after broadcasting `RELEASE` so that every device starts without an
-address, and then repeats a 0-bit `DISCOVER` every second to pick up devices that are plugged in later. With 8 slots,
-two to four devices almost always resolve in the first round. The worst case is 96 levels, bounded by the number of
-devices.
+USB delivers each report exactly once on each hop (CRC, retries and data toggles in hardware), so there are no
+sequence numbers and no reply cache. A master that gives up on a request and sends it again gets it
+executed twice; every request is harmless to repeat (`VIDEO_SELECT` selects the same input again, `POLL`
+acknowledges by event number).
 
-A device returns to `0x7E` on `RELEASE`, on power-up, and when no frame has been addressed to it for **3 s** (the
-master polls every device at least once a second, §6).
+**Time limits.** The master waits `reply_timeout_ms(hop)` = 25 + 15 × hop ms for an answer. A device that forwards
+waits `reply_timeout_ms(hop − 1)` for the one behind it and then answers "no reply". Each hop's limit is below the one
+before it, so every device on the way answers in time, and the master learns where the chain broke.
+
+**One request at a time per chain.** The master waits for each answer before it sends the next request into the same
+chain; a device reads its next request only once it has answered the last.
+
+## 4. Discovery: the hop walk
+
+The master asks hop 0, 1, 2, … for `GET_INFO` (in a `TRANSACT`) until an answer says "no device". Each device's
+`INFO` names its kind, firmware and units; the master then asks `GET_UNIT` for each unit. It walks again from a hop
+on:
+
+- when a device's `STATUS.flags` has bit 4 set (its downstream port came or went), from the hop behind it;
+- when a hop it knew answers "no device" or "no reply".
+
+There are no addresses to hand out and nothing to release: a device's position is its hop, and the master knows
+devices by their **unique ID** (12 bytes: the AT32F405's 96-bit UID; another MCU uses its own, zero-padded).
+Everything the KVM remembers about a device (its name, which box input is which PC) is keyed by UID, so a box keeps
+its settings wherever it sits in the chain.
+
+## 5. Notifications
+
+A device whose master has talked to it in the last 3 s sends `NOTIFY {hop 0, flags}` up its upstream port when it
+has something the master hasn't fetched: queued events (`flags` bit 0), a video unit that changed on its own (bit 1), a
+power fault that came or went (bit 2), its downstream port changed (bit 4). It repeats the `NOTIFY` every 100 ms
+until a `POLL` takes the news. A device that gets a `NOTIFY` from its downstream port passes it up with `hop` one
+higher, so the master knows whom to `POLL`.
+
+This replaces polling every input device every 10 ms: the master polls every device once a second (to stay its
+master), and at once after a `NOTIFY`. A box sends the `NOTIFY` for an input event straight away, the others within
+5 ms.
 
 ## 6. Device model
 
@@ -121,10 +124,10 @@ A device consists of one to eight **units**, numbered from 0, which `GET_INFO` l
 The switch boxes are three units each: video switch 0, input 1 (the side button), indicator 2 (the status LED). A
 button box is a single input unit; a box with a small screen is a display and maybe an input.
 
-**Polling and events.** The master sends `POLL {ack}` to every device: at least every 1 s, every **10 ms** for
-devices that have an input unit. The reply `STATUS {flags, first, events}` carries up to 16 queued events, numbered
-from `first` (mod 256). The master's next `POLL` acknowledges with `ack` = `first` + the number it received, and the
-device drops what is acknowledged. A lost reply therefore means a repeat, never a lost key-up.
+**Polling and events.** The master sends `POLL {ack}` to every device at least every **1 s**, and to a device that
+sends `NOTIFY` (§5) at once. The reply `STATUS {flags, first, events}` carries up to 16 queued events, numbered from
+`first` (mod 256). The master's next `POLL` acknowledges with `ack` = `first` + the number it received, and the device
+drops what is acknowledged. A lost reply therefore means a repeat, never a lost key-up.
 
 | Event field | Size | |
 |---|---|---|
@@ -134,30 +137,29 @@ device drops what is acknowledged. A lost reply therefore means a repeat, never 
 | value | 2 | signed, little-endian |
 
 `STATUS.flags`: bit 0 more events queued, bit 1 a video unit changed state on its own (button, monitor plugged):
-ask with `VIDEO_GET`, bit 2 a power fault (a USB-C port's switch tripped), bit 3 identify running.
+ask with `VIDEO_GET`, bit 2 a power fault (a USB-C port's switch tripped), bit 3 identify running, bit 4 the device on
+this device's downstream port came or went: walk the chain behind it again (§4).
 
-**A device without a master.** A box that has not been polled for 3 s works on its own: its button cycles the inputs
+**A device without a master.** A box that no master has sent a request for 3 s works on its own: its button cycles the inputs
 A → B → C, and its LED shows the input. With a master present, the button is only reported as an event, and the KVM
 decides (for example, switching every box and the KVM itself together).
 
 ## 7. Messages
 
-Requests have bit 7 of `type` clear; replies have it set.
+A `TRANSACT` (§3) carries one request as `type` and payload, its answer one reply the same way. Requests have bit 7 of
+`type` clear; replies have it set.
 
 | Type | Name | Payload | Reply |
 |---|---|---|---|
-| `0x01` | `DISCOVER` (bcast) | `prefix_len` u8 (0–96), `prefix` 12 bytes (bits beyond `prefix_len` are 0) | `0x82 HELLO`, slotted |
-| `0x02` | `ASSIGN` (to `0x7E`) | `uid` 12, `addr` u8 | `0x81 ACK` from `addr` |
-| `0x03` | `RELEASE` | — | `ACK` (none when broadcast) |
 | `0x04` | `GET_INFO` | — | `0x84 INFO` |
 | `0x05` | `GET_UNIT` | `unit` u8 | `0x85 UNIT_INFO` |
 | `0x06` | `POLL` | `ack` u8 | `0x86 STATUS` |
 | `0x07` | `IDENTIFY` | `seconds` u8 (0 = stop) | `ACK`; the device blinks its indicator |
 | `0x08` | `RESET` | — | `ACK`, then the device restarts |
-| `0x10` | `VIDEO_SELECT` | `unit` u8, `input` u8 (`0xFF` = none), `flags` u8 (bit 0: retrain pulse) | `0x90 VIDEO_STATE` |
+| `0x10` | `VIDEO_SELECT` | `unit` u8, `input` u8 (`0xFF` = none), `retrain` u8 (0 never, 1 always, 2 auto: §9), `hpd_low` u8 (the HPD pulse in 10 ms; 0 = the box's default, 100 ms) | `0x90 VIDEO_STATE` |
 | `0x11` | `VIDEO_GET` | `unit` u8 | `0x90 VIDEO_STATE` |
-| `0x12` | `EDID_READ` | `unit` u8, `offset` u16, `len` u8 (≤ 128) | `0x92 EDID_DATA` |
-| `0x13` | `EDID_WRITE` | `unit` u8, `offset` u16, data | `ACK` (the EDID the box serves to its inputs) |
+| `0x12` | `EDID_READ` | `unit` u8, `offset` u16 (< 512), `len` u8 (≤ 120) | `0x92 EDID_DATA` (the EDID the box serves) |
+| `0x13` | `EDID_WRITE` | `unit` u8, `offset` u16 (< 512), data | `ACK`; the box serves it to its inputs as far as its blocks check (§9) |
 | `0x14` | `EDID_LEARN` | `unit` u8 | `ACK`; the box reads its monitor's EDID again |
 | `0x20` | `LED_SET` | `unit` u8, `first` u8, RGB triples | `ACK` |
 | `0x21` | `LED_BRIGHTNESS` | `unit` u8, `level` u8 (0–255) | `ACK` |
@@ -165,11 +167,10 @@ Requests have bit 7 of `type` clear; replies have it set.
 | `0x23` | `PIXELS` | `unit` u8, `x` u16, `y` u16, `w` u16, data (row-major, packed) | `ACK` |
 | `0x24` | `CLEAR` | `unit` u8 | `ACK` |
 | `0x81` | `ACK` | `status` u8: 0 ok, 1 malformed, 2 no such unit, 3 not supported, 4 busy, 5 out of range | |
-| `0x82` | `HELLO` | `uid` 12, `kind` u32, `fw_version` u32, `proto` u8 | |
 | `0x84` | `INFO` | `proto` u8, `kind` u32, `fw_version` u32, `hw_rev` u8, `uid` 12, `units` u8, unit types (`units` bytes) | |
 | `0x85` | `UNIT_INFO` | `unit` u8, `type` u8, then per type: video `inputs` u8, `outputs` u8, `interface` u8, `caps` u8; input `buttons` u8, `encoders` u8, `axes` u8; indicator `leds` u8; display `cols` u8, `rows` u8, `width` u16, `height` u16, `bpp` u8 | |
 | `0x86` | `STATUS` | `flags` u8, `first` u8, events (5 bytes each, ≤ 16) | |
-| `0x90` | `VIDEO_STATE` | `unit` u8, `input` u8 (`0xFF` none), `monitor` u8 (1 = the monitor's HPD is high), `edid` u8 (1 = an EDID is cached), `inputs_hpd` u8 (bit n: input n sees HPD high) | |
+| `0x90` | `VIDEO_STATE` | `unit` u8, `input` u8 (`0xFF` none), `monitor` u8 (1 = the monitor's HPD is high), `edid_blocks` u8 (EDID blocks served, 0 = none), `edid_cut` u8 (1 = the monitor's EDID is longer, or a later block bad: served cut, §9), `inputs_hpd` u8 (bit n: input n sees HPD high), `link` u8 (0 unknown, 1 locked, 2 no signal), `modes` 3 × u8 (by input: 0 unknown, 1 TMDS, 2 TMDS scrambled, 3 FRL) | |
 | `0x92` | `EDID_DATA` | `unit` u8, `offset` u16, data | |
 
 `kind` is `vendor << 16 | product`. Vendor 1 is OpenDynKVM; its products: 1 = Type B switch box, 2 = Type A switch
@@ -177,17 +178,26 @@ box. `fw_version` is the format of `kvm_proto::version_u32`.
 
 ## 8. Timing budget
 
-| | at 250 kbaud |
+At full speed, an interrupt endpoint moves one 64-byte report per 1 ms frame each way, and every hop adds one OUT and
+one IN transfer.
+
+| | |
 |---|---|
-| `POLL` request (8 bytes on the wire) + `STATUS` with no events (9 bytes) + turnaround | ≈ 0.9 ms |
-| `STATUS` with 16 events (89 bytes) | ≈ 3.7 ms |
-| Polling 4 input devices every 10 ms | ≈ 36 % of the bus |
-| `DISCOVER` round | 13 ms |
-| 256-byte EDID in 128-byte reads | ≈ 12 ms |
+| `TRANSACT` to hop 0 (`POLL` and `STATUS`, one report each way) | 1–2 ms |
+| each further hop | + about 2 ms |
+| `VIDEO_SELECT` to the third box (hop 2) | about 6–8 ms |
+| an input event at hop 2 to the master: `NOTIFY` up, then `POLL` and `STATUS` | about 3 ms + 6 ms |
+| 512-byte EDID in 120-byte `EDID_READ`s (5 requests, 3 reports each answer) | about 16 ms at hop 0 |
+
+The reports of the box's Port A run at high speed to a PC (1 ms intervals are the HID class's floor either way).
 
 ## 9. Video switching
 
-`VIDEO_SELECT` with the retrain flag runs the sequence of extensions_plan.md §8.1:
+`VIDEO_SELECT.retrain` says whether the newly selected input's HPD is pulsed, so that its source reads the EDID and
+sets the link up afresh (extensions_plan.md §8.1): `never`, `always`, or `auto` (the box decides). The KVM sends
+`auto` for a box whose setting has retrain on, `never` otherwise. `hpd_low` sets the pulse (some sources need more
+than 100 ms to take a low for an unplug); the box keeps the last one for its own pulses (the button, a monitor
+plugged in). The pulse:
 
 - **Type B box:** the muxes' `EN` goes low (every input's HPD falls to 0 V through its 100 kΩ), it waits 100 ms
   (a Type B source reads a low of 100 ms or more as an unplug), selects the input and raises `EN`. The newly
@@ -197,82 +207,80 @@ box. `fw_version` is the format of `kvm_proto::version_u32`.
 - **Type A box:** the box drives each PC's HPD itself. It holds every input's HPD high once a monitor EDID is cached,
   and serves that EDID on the inputs that don't have the monitor (I2C1–3). On a switch it turns off the I2C slave of
   the input that now has the monitor, resets the redriver (the PI3HDX12311's HPD low for 5 ms, which clears the SCDC
-  state it snooped: the last PC's TMDS clock ratio), selects the input, and pulses that input's HPD low for 100 ms. That makes the PC rewrite the monitor's SCDC
-  registers through the muxes. Inputs that lost the monitor keep HPD high and get the cached EDID. A box without
+  state it snooped: the last PC's TMDS clock ratio), selects the input, and pulses that input's HPD low for `hpd_low`.
+  That makes the PC rewrite the monitor's SCDC registers through the muxes (and, on HDMI 2.1, train its FRL link with
+  the monitor). Inputs that lost the monitor keep HPD high and get the cached EDID. A box without
   power, or with its AT32 in reset, shows every PC a low HPD: each HPD FET's gate is pulled up from that PC's own
   +5 V, and the AT32 asserts HPD by pulling the gate low (output low) and releases it by going to input.
 
-Without the flag, the box only changes the muxes (for a monitor that copes without a new link training).
+Without a pulse (`never` on Type B) the box only changes the muxes, for a monitor that copes without a new link
+training. **A Type A box pulses on every switch, whatever `retrain` says.** A PC whose input doesn't have the monitor
+writes its SCDC registers (scrambling and clock ratio, HDMI 2.0; the FRL rate, HDMI 2.1) to the box, which doesn't
+answer them, so after a switch without a pulse neither the monitor nor the redriver is set up for its mode: a black
+screen above 4K30. Once the box answers SCDC for those inputs and knows their modes (`VIDEO_STATE.modes`), `auto` can
+switch a TMDS input without a pulse (the box writes the recorded SCDC settings to the monitor itself, with the muxes
+off; the redriver's listener hears them), while FRL inputs keep the pulse: an FRL link is trained by the source.
+
+**Type A EDID.** The box serves up to four blocks (512 bytes): blocks 0 and 1 at 0x50, blocks 2 and 3 through the
+E-DDC segment pointer (0x30), which it answers too. It reads the monitor's the same way, as many blocks as the base
+block's byte 126 declares, or block 1's HDMI Forum EDID Extension Override Data Block (HF-EEODB) where there is one.
+An EDID longer than four blocks, or one whose later block never reads back right, is served cut: byte 126 and the
+HF-EEODB count are lowered to the blocks served and the checksums fixed (`kvm_proto::ext::edid::fit`), so a source is
+never told about a block it can't read; `VIDEO_STATE.edid_cut` says so. The box reads the monitor's EDID again when
+the monitor's HPD rises (and on `EDID_LEARN`); when what it serves changes, the inputs without the monitor get an HPD
+pulse too, so their PCs read it again. An `EDID_WRITE` doesn't pulse: the master writes in pieces, and the box serves
+the blocks as far as they check after each.
+
+`VIDEO_STATE.link` (the monitor's SCDC status after a switch) and `modes` are reported as unknown until the box reads
+them.
 
 ## 10. Firmware updates
 
-**Over USB only.** The LINK protocol has no update path: no message makes a device run anything but its application.
-A box is updated through the AT32F405 ROM's USB DFU (crystal-less, on OTGFS1), on its port A. The ways in:
+**Over USB, from a PC only.** The LINK protocol has no update path: no message makes a device run anything but its
+application, and `DFU` is never forwarded. A box behind another box, or on the KVM, is unplugged and connected to a PC
+to be updated. A box is updated through the AT32F405 ROM's USB DFU on its Port A (OTGHS1, with the 12 MHz crystal;
+to be verified on the bench, scratch/4USB.md §8 risk 3). The ways in:
 
-- in USB mode, `DFU` on its USB interface (§11): the box acknowledges, leaves USB, and jumps to the ROM with
-  `BUS_SEL` still low;
+- `DFU` on its USB interface (§2): the box acknowledges, leaves USB, and jumps to the ROM;
 - the button held at power-up (the same jump, before anything else starts);
 - the BOOT0 pad held high at power-up, for a chip whose application is gone. SWD on the Tag-Connect pads is the
   factory path.
 
 The KVM software flashes the image with DFU and then power-cycles or resets the box.
 
-## 11. USB mode: a box as master
+## 11. Other LINK devices
 
-With a PC on its port A (§1) the box enumerates as **"OpenDynKVM Box (Type A)"** or **"(Type B)"**: VID:PID
-`1209:0002` (the pid.codes test PID next to the KVM's `0001`, until a PID is allocated), serial number = its UID in
-hex. It has one vendor HID interface on the KVM control interface's usage page `0xFF4B`, usage `0x0002` (the KVM's is
-`0x0001`), with 64-byte input and output reports at 1 ms. The box takes its 5 V from the PC and feeds the boxes behind
-its port B as usual.
+Any MCU with a USB device port can be a LINK device: the §2 interface, `INFO`, and the §6–§7 requests for its units.
+One without a USB host port must be the last in the chain; one with a host port forwards (§3) and notifies (§5) as the
+switch boxes do. On a PC, a udev rule like the KVM's (by VID:PID `1209:0002`) gives the logged-in user the hidraw
+node, and browsers can open it with WebHID (usage page `0xFF4B`, usage 2).
 
-**Reports.** `op u8 | id u8 | seg u8 | len u8 | data[60]`. A message longer than 60 bytes spans several reports with
-the same `op` and `id`; `seg` counts them from 0 and has bit 7 set on the last. A reply has `op | 0x80` and the
-request's `id`. A report out of sequence drops the message; the host asks again.
+## 12. To do
 
-| `op` | Request | Reply |
-|---|---|---|
-| `0x01` `INFO` | — | `proto` u8 (LINK protocol), `bridge` u8, `kind` u32, `fw_version` u32, `hw_rev` u8, `uid` 12 |
-| `0x02` `TRANSACT` | one LINK request: `dst` u8, `type` u8, payload | `RESULT`: `status` u8, `count` u8, then per reply `len` u8, `src` u8, `type` u8, payload |
-| `0x03` `DFU` | `magic` u32 = `0x4C4F4144` ("LOAD") | `status` u8 (0 = going), then the box enters the ROM's DFU (§10) |
+Done (firmware and software 0.1.68): the shared master (the hop walk, `POLL`, a table from UID to hop and units),
+the RP2354B's middle ports (TUSB320LAI over I2C: Try.SNK, the role swap, `PortMode` and the sink gates,
+scratch/4USB.md §3.3) and front ports (`1209:0002` on Hub-0), the switching (every video unit follows the KVM, the
+side button switches it, the LED takes the host's colour), per-box settings (which input is which host, default
+A = PC1, B = PC2, C = PC3; retrain), the control requests `GetBox` / `BoxSelect` / `BoxIdentify` and the
+`BoxesChanged` event (control protocol 17), and the KVM software's direct mode (usage page `0xFF4B` / usage 2, the
+udev rule for `1209:0002`).
 
-`RESULT.status`: 0 ok, 1 no reply (after the retries), 2 collision (a `DISCOVER` whose window had line activity
-without a clean frame; the clean `HELLO`s still follow), 3 bad request, 4 busy.
-
-**What the box does with a `TRANSACT`.** The box is the master (`0x00`) of the bus behind its port B, and the host
-software runs discovery, polling and switching exactly as the KVM would (§5–§9), one `TRANSACT` per request:
-
-- To a device address, or to `0x7E` (`ASSIGN`): the box fills in `src`, its own sequence number per address, and
-  the CRC. It sends the frame, waits 8 ms for the reply, and retries twice with the same sequence number (§4).
-- `DISCOVER` to `0xFF`: sent once, then the box listens for 13 ms and returns every clean `HELLO` it heard, with
-  status 2 if it also saw a collision.
-- Other broadcasts: sent once, nothing awaited, status 0.
-- To `0x00`: the box's **own** units. It answers through the same device logic as on the bus (the reply cache, the
-  event queue, `GET_INFO`, `GET_UNIT`, `POLL`), so the host software treats the box like any other device on the
-  chain, at address `0x00`. Like a device on the bus, the box works on its own (button, LED) when the host hasn't
-  talked to it for 3 s.
-
-On the Linux side, a udev rule like the KVM's (by VID:PID `1209:0002`) gives the logged-in user the hidraw node, and
-browsers can open it with WebHID (usage page `0xFF4B`, usage 2).
-
-## 12. KVM side and KVM software (to do)
-
-- **UART.** The LINK uses GPIO4/5 (UART1 TX/RX), but the firmware's text log already uses UART1 TX on GPIO36. A
-  pin can only take one peripheral output, so one of them moves to a PIO UART. The log is the simpler one: it is
-  TX-only.
-- **Master task.** Discovery (§5) at start-up and every second, `POLL` per §6, and a table from UID to address,
-  units and state. Events go to the hotkey engine as a new input source. The switch engine sends `VIDEO_SELECT` to
-  every video unit when it switches.
-- **Settings.** Per box UID: which box input is which KVM PC (default A = PC1, B = PC2, C = unused), whether to
-  retrain, the indicator colours. Per input device UID: its controls' actions.
-- **Control protocol.** The host software sees the chain through new control requests (list devices, rename, map
-  inputs, read an EDID). This is a protocol version bump on both sides (strict, no compatibility path).
-- **KVM software, USB mode.** `odkvmctl` finds boxes by usage page `0xFF4B` / usage 2 (as it finds the KVM by usage
-  1), runs the master logic of §5–§9 over `TRANSACT` (`kvm_proto::ext::search` is the prefix search, shared with the
-  KVM), and flashes a box with `DFU` and the ROM's DFU protocol. It also needs a udev rule for `1209:0002`.
+Still to do:
+- **Input devices** (button boxes, knobs): per device UID, its controls' actions, into the hotkey engine as a new
+  input source.
+- **Control protocol.** Renaming a box, mapping its inputs, reading the monitor's EDID through it; the HPD pulse
+  length per box (`VIDEO_SELECT.hpd_low`, the KVM sends 0 = the box's default); `VIDEO_STATE`'s `edid_cut`, `link`
+  and `modes` into `BoxVideo` and the UI.
+- **Type A SCDC** for the inputs without the monitor: an SCDC slave at 0x54 (own address 2 masked to 0x50–0x57, 0x30
+  on own address 1) that records each PC's TMDS configuration and FRL rate (`VIDEO_STATE.modes`), switching TMDS
+  inputs without a pulse (§9), the monitor's SCDC status read after a switch (`VIDEO_STATE.link`, a longer pulse when
+  it doesn't lock). FRL link training against the box itself: behind a flag, after bench tests.
+- **Indicator colours** of their own per box (now the host's colour, at the KVM's brightness).
+- **Flashing a box** from `odkvmctl` with `DFU` and the ROM's DFU protocol.
 
 ## 13. Versions
 
-`HELLO.proto` and `INFO.proto` carry `kvm_proto::ext::PROTOCOL_VERSION` (1), and the USB `INFO` also carries
-`kvm_proto::ext::usb::BRIDGE_VERSION` (1). The master does not use a device that reports another version, beyond
-assigning it an address and showing it as incompatible; the KVM software uses a box in USB mode only when both
-versions match its own.
+`INFO.proto` (both the USB `INFO` and the `GET_INFO` reply) carries `kvm_proto::ext::PROTOCOL_VERSION` (2), one
+version for the reports and the messages alike. A master uses only devices that report its own version, and shows any
+other as incompatible. Version 2 (2026-12-09): `VIDEO_SELECT`'s `retrain` policy and `hpd_low`, `VIDEO_STATE`'s
+`edid_blocks` / `edid_cut` / `link` / `modes`, EDIDs of up to four blocks.

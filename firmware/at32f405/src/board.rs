@@ -7,6 +7,8 @@
 //! | PB1 | `HUBn_RST`, open drain; shared with an RP2354B GPIO, which holds the hub in reset while it flashes this chip. Held low here while the PC gives no 5 V ([`hold_hub`]) |
 //! | PC13 | role strap: low = PC1, high = PC2 |
 //! | PA0 / PA1 / PB0 | ADC: VBUS/2, CC1, CC2 of this PC's USB-C port |
+//! | PA11 / PA12 | OTGFS1 D− / D+: the middle rear port (PC3 on #1, PC4 on #2), boards from 0.21.0; MUX10 |
+//! | PB5 | `SINK_OFF_PCn`, the middle port's sink gate: high holds the port's TPS2121 input invalid, low (or floating, in reset and in the ROM) has no effect ([`sink_hold`]) |
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,9 +21,11 @@ const MODE_ANALOG: u32 = 0b11;
 const PULL_UP: u32 = 0b01;
 const DRIVE_STRONG: u32 = 0b01;
 const MUX_SPI1: u32 = 5;
+const MUX_OTGFS: u32 = 10;
 
 const IRQ_PIN: u32 = 12;
 const HUB_RST_PIN: u32 = 1;
+const SINK_PIN: u32 = 5;
 
 fn gpioa() -> &'static pac::gpioa::RegisterBlock {
     // SAFETY: MMIO block; all accesses are read-modify-writes done at init or single-bit set/clear writes.
@@ -51,8 +55,13 @@ pub fn init() -> u8 {
         let v = (4..8).fold(r.bits(), |acc, p| (acc & !(0xF << (4 * p))) | (MUX_SPI1 << (4 * p)));
         w.bits(v)
     });
+    // OTGFS1's D− / D+: on 0.20.0 boards they are unconnected, and with the controller in reset they float either way
+    a.muxh().modify(|r, w| unsafe {
+        let v = [11, 12].iter().fold(r.bits(), |acc, p| (acc & !(0xF << (4 * (p - 8)))) | (MUX_OTGFS << (4 * (p - 8))));
+        w.bits(v)
+    });
     a.cfgr().modify(|r, w| unsafe {
-        let v = field2(r.bits(), &[4, 5, 6, 7], MODE_MUX);
+        let v = field2(r.bits(), &[4, 5, 6, 7, 11, 12], MODE_MUX);
         w.bits(field2(v, &[0, 1], MODE_ANALOG))
     });
     a.odrvr().modify(|r, w| unsafe { w.bits(field2(r.bits(), &[6], DRIVE_STRONG)) });
@@ -60,11 +69,11 @@ pub fn init() -> u8 {
     a.pull().modify(|r, w| unsafe { w.bits(field2(r.bits(), &[4], PULL_UP)) });
 
     let b = gpiob();
-    b.clr().write(|w| unsafe { w.bits(1 << IRQ_PIN) });
+    b.clr().write(|w| unsafe { w.bits(1 << IRQ_PIN | 1 << SINK_PIN) });
     b.scr().write(|w| unsafe { w.bits(1 << HUB_RST_PIN) });
     b.omode().modify(|r, w| unsafe { w.bits(r.bits() | 1 << HUB_RST_PIN) });
     b.cfgr().modify(|r, w| unsafe {
-        let v = field2(r.bits(), &[IRQ_PIN, HUB_RST_PIN], MODE_OUTPUT);
+        let v = field2(r.bits(), &[IRQ_PIN, HUB_RST_PIN, SINK_PIN], MODE_OUTPUT);
         w.bits(field2(v, &[0], MODE_ANALOG))
     });
 
@@ -104,4 +113,22 @@ pub fn hub_reset(asserted: bool) {
 pub fn hold_hub(held: bool) {
     HUB_HELD.store(held, Ordering::Relaxed);
     drive_hub_rst(held);
+}
+
+static SINK_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The middle port's sink gate: `held` keeps the KVM from taking its power from that port (the RP2354B decides,
+/// scratch/4USB.md §3.2).
+pub fn sink_hold(held: bool) {
+    SINK_HELD.store(held, Ordering::Relaxed);
+    let b = gpiob();
+    if held {
+        b.scr().write(|w| unsafe { w.bits(1 << SINK_PIN) });
+    } else {
+        b.clr().write(|w| unsafe { w.bits(1 << SINK_PIN) });
+    }
+}
+
+pub fn sink_held() -> bool {
+    SINK_HELD.load(Ordering::Relaxed)
 }

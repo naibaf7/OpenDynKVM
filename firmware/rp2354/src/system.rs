@@ -39,12 +39,18 @@ pub async fn reboots() -> ! {
             RebootTarget::Bootloader => {
                 // RP2350 ROM reboot (datasheet §5.4.8.24): REBOOT_TYPE_BOOTSEL, both interfaces enabled.
                 const REBOOT_TYPE_BOOTSEL: u32 = 0x0002;
-                // The UF2 drive appears on the PWR/SERVICE port: SVC_SEL high points the USB there on rev 8 (the service
-                // connector is on the switch's USB2 channel). Driving it high here covers only the moment until the
-                // ROM takes over; in the bootloader its pull-up alone holds it, which needs 0.17.0's 10k: on boards up
-                // to 0.16.0 the pad's own pull-down wins and the drive doesn't appear (hardware/errata.md E2, tried on a
-                // 0.12.0 board).
-                kvm::with_board(|b| b.svc_sel.set_high());
+                // The UF2 drive appears on the recovery port. 0.12.0: the PWR/SERVICE port, SVC_SEL high (the service
+                // connector is on the switch's USB2 channel); in the bootloader only its pull-up holds it, which needs
+                // 0.17.0's 10k (hardware/errata.md E2). 0.21.0: PC4, SVC_SEL and PC4_SEL both low, where their 10k
+                // pull-downs hold them in the ROM too. PC4_SEL belongs to the link loop on core 1 (`At32Lines`): its
+                // SIO bit is cleared directly, as nothing runs after this.
+                let rear4 = kvm::with_board(|b| {
+                    b.usb_to_recovery();
+                    b.kind.rear4() && !b.kind.degraded()
+                });
+                if rear4 {
+                    embassy_rp::pac::SIO.gpio_out(0).value_clr().write_value(1 << 1);
+                }
                 embassy_rp::rom_data::reboot(REBOOT_TYPE_BOOTSEL, 10, 0, 0);
             }
             // The link loop owns the AT32F405's lines; it holds BOOT0 across a reset, and the ROM then offers USB

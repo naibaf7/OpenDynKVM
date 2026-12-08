@@ -11,17 +11,18 @@ use kvm_hid::{KeyState, Layout, MouseInput, Translator, normalized};
 use kvm_proto::crc::crc32;
 use kvm_proto::ctrl::diag::{self as cdiag, BtModule, ClockSource, Grade, Item, id};
 use kvm_proto::ctrl::{
-    self, Advertised, AutoReason, BtPointer, ConfigValue, DEVICES, Device, DevicePairing, ErrorCode, Event, FaultKind,
-    FwState, FwTarget, GamepadOut, HOSTS, HopState, Host, Hotkey, HotkeyAction, Info, KeyAction, LearnEnd, LinkState,
-    MAX_ARRANGEMENTS, PORTS, Pc, Port, PortInfo, PortMode, PortState, PowerSource, RebootTarget, Request, Response,
-    Routing, Speed, StringKind, SwitchSource, Target, VialMode, status_flags,
+    self, Advertised, AutoReason, BtPointer, ChainPort, ConfigValue, DEVICES, Device, DevicePairing, ErrorCode, Event,
+    FaultKind, FwState, FwTarget, GamepadOut, HOSTS, HopState, Host, Hotkey, HotkeyAction, Info, KeyAction, LearnEnd,
+    LinkState, MAX_ARRANGEMENTS, MiddleState, PCS, PORTS, Pc, PcInfo, Port, PortInfo, PortMode, PortState, PowerSource,
+    RebootTarget, Request, Response, Routing, Speed, StringKind, SwitchSource, Target, VialMode, status_flags,
 };
 use kvm_proto::link::bt::{
     DeviceState, EventKind as BtEventKind, HostState as BtHostState, control as btcontrol, host_flags as bthost,
     report as btreport, reports as btreports,
 };
-use kvm_proto::link::msg::{Status as AtStatus, UsbSpeed, UsbState};
+use kvm_proto::link::msg::{PortRole, PortStatus, Status as AtStatus, UsbSpeed, UsbState};
 
+use crate::boxes::{BoxNews, Boxes};
 use crate::bt::{self, BtOut, BtState, Devices, PasskeyStep};
 use crate::config::{self, Config, Origin};
 use crate::diag::{self, BoardDiag};
@@ -221,6 +222,12 @@ pub enum Output {
     RemoteWakeup(Pc),
     /// For the Bluetooth module (software.md §4.13): a report for the active host, or a command.
     Bt(BtOut),
+    /// A report for the LINK chain on `pc`'s middle port (its AT32F405 is the chain's USB host). A chain on a front
+    /// port gets its reports as [`Output::DeviceOut`].
+    BoxReport {
+        pc: Pc,
+        report: [u8; kvm_proto::ext::usb::REPORT_LEN],
+    },
 }
 
 struct Hosted {
@@ -344,12 +351,38 @@ impl PcSlot {
     const NEW: PcSlot = PcSlot { link: LinkState::LinkDown, out: PcOutput::DEFAULT, status: None, fw: 0 };
 }
 
+/// What the firmware measures of the KVM's supply (software.md §4.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PowerInfo {
     pub source: PowerSource,
+    /// What the source advertises on CC: the PWR port's (boards before 0.21.0), or the feeding rear port's.
     pub adv_pwr: Advertised,
-    pub vbus_pwr_mv: u16,
+    /// Boards before 0.21.0: the PWR port's VBUS (the KVM's supply while it is the source). From 0.21.0: the +5V
+    /// rail behind the power muxes, whatever feeds it.
+    pub rail_mv: u16,
+}
+
+impl PowerInfo {
+    pub const NONE: PowerInfo = PowerInfo { source: PowerSource::PcBus, adv_pwr: Advertised::None, rail_mv: 0 };
+}
+
+/// A middle rear port (PC3 / PC4, boards from 0.21.0) as the firmware found it: its CC controller and the AT32F405's
+/// USB (software.md §4.15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Middle {
+    pub state: MiddleState,
+    /// What a source on it advertises.
+    pub adv: Advertised,
+    /// It has VBUS from its partner.
+    pub vbus: bool,
+    /// The sink gate holds it off the KVM's supply.
+    pub sink_held: bool,
+}
+
+impl Middle {
+    pub const NONE: Middle = Middle { state: MiddleState::None, adv: Advertised::None, vbus: false, sink_held: false };
 }
 
 struct CacheEntry {
@@ -404,15 +437,22 @@ pub struct Engine {
     config_dirty: bool,
     /// Arrangements to write (bit n: arrangement n's item).
     arrangements_dirty: u8,
+    /// The box settings changed: their item ([`config::BOX_ITEM`]) is to save.
+    boxes_dirty: bool,
+    /// A host setting changed: the host item ([`config::HOST_ITEM`]) is to save. And whether flash holds one: until
+    /// it does, the config item read at boot may hold the host settings, and the next config save writes the host
+    /// item with it.
+    hosts_dirty: bool,
+    hosts_stored: bool,
     /// Where screen hop last put the active Bluetooth host's absolute pointer: released there when it is left.
     bt_pointer_at: Option<[u16; 2]>,
     /// The buttons last sent in the active Bluetooth host's mouse report.
     bt_mouse_buttons: u16,
     /// Each PC's host software places its cursor on these screens until then (`Request::PlaceCursor`, a lease).
-    placer: [Option<(ctrl::Placement, u32)>; 2],
+    placer: [Option<(ctrl::Placement, u32)>; PCS],
     /// Each PC's last `Event::PlaceCursor`: when it went, and a later place waiting for the next millisecond.
-    place_sent: [Option<u32>; 2],
-    place_pending: [Option<[i16; 2]>; 2],
+    place_sent: [Option<u32>; PCS],
+    place_pending: [Option<[i16; 2]>; PCS],
     /// Saves that may go ahead now, up to [`SAVE_BURST`]; one more each [`SAVE_PACE_MS`] after `save_paced`.
     save_allowance: u8,
     save_paced: u32,
@@ -429,6 +469,11 @@ pub struct Engine {
     /// Where each device's input is merged now: with the active target's (None), or a host's pinned devices.
     group: [Option<Host>; DEVICES],
     active: Pc,
+    /// The host active before the one active now (`Target::Toggle` goes back to it).
+    previous: Option<Host>,
+    /// The PC with a hub (PC1 / PC2) last active: passthrough ports that follow the active PC stay there while a PC
+    /// without one (PC3 / PC4) or a Bluetooth host is active.
+    hub_home: Pc,
     suppressed_keys: KeyState,
     suppressed_buttons: u16,
     forwarded_keys: KeyState,
@@ -451,7 +496,9 @@ pub struct Engine {
     keymap_now: Option<u8>,
     /// Gamepad axis calibration and field overrides per device identity.
     cal: crate::known::KnownDevices,
-    pcs: [PcSlot; 2],
+    pcs: [PcSlot; PCS],
+    /// PC3's and PC4's ports (boards from 0.21.0).
+    middle: [Middle; 2],
     ports: [PortSlot; PORTS],
     presentation: Presentation,
     desc: Vec<u8, { kvm_proto::descset::MAX_LEN }>,
@@ -508,6 +555,8 @@ pub struct Engine {
     module_log: crate::bt::ModuleLog,
     /// Screen hop's pointer (software.md §4.14).
     hop: hop::Pointer,
+    /// The switch boxes on the LINK chains (link-protocol.md §12).
+    boxes: Boxes,
 }
 
 /// How long the self-test result stays on the LEDs.
@@ -571,11 +620,14 @@ impl Engine {
             dirty_since: None,
             config_dirty: false,
             arrangements_dirty: 0,
+            boxes_dirty: false,
+            hosts_dirty: false,
+            hosts_stored: false,
             bt_pointer_at: None,
             bt_mouse_buttons: 0,
-            placer: [None; 2],
-            place_sent: [None; 2],
-            place_pending: [None; 2],
+            placer: [None; PCS],
+            place_sent: [None; PCS],
+            place_pending: [None; PCS],
             save_allowance: SAVE_BURST,
             save_paced: 0,
             vial: kvm_map::Vial::new(),
@@ -583,9 +635,11 @@ impl Engine {
             hotkeys: HotkeyEngine::EMPTY,
             norm: Merger::new(),
             mirr: Merger::new(),
-            pinned: [Pinned::NEW, Pinned::NEW, Pinned::NEW, Pinned::NEW, Pinned::NEW, Pinned::NEW],
+            pinned: [const { Pinned::NEW }; HOSTS],
             group: [None; DEVICES],
             active: Pc::Pc1,
+            previous: None,
+            hub_home: Pc::Pc1,
             suppressed_keys: KeyState::EMPTY,
             suppressed_buttons: 0,
             forwarded_keys: KeyState::EMPTY,
@@ -600,12 +654,13 @@ impl Engine {
             monitor: None,
             keymap_now: None,
             cal: crate::known::KnownDevices::new(),
-            pcs: [PcSlot::NEW, PcSlot::NEW],
+            pcs: [const { PcSlot::NEW }; PCS],
+            middle: [Middle::NONE; 2],
             ports: [const { PortSlot::new() }; PORTS],
             presentation: Presentation::EMPTY,
             desc: Vec::new(),
             out: Deque::new(),
-            power: PowerInfo { source: PowerSource::PcBus, adv_pwr: Advertised::None, vbus_pwr_mv: 0 },
+            power: PowerInfo::NONE,
             info: Info { proto: 0, rp_fw: 0, at_fw: [0; 2], hw: 0, serial: [0; 8], caps: 0, bt_fw: 0 },
             serial: String::new(),
             fw: (FwState::Idle, 0),
@@ -635,6 +690,7 @@ impl Engine {
             wireless: Devices::EMPTY,
             module_log: crate::bt::ModuleLog::EMPTY,
             hop: hop::Pointer::NEW,
+            boxes: Boxes::new(),
         }
     }
 
@@ -729,13 +785,18 @@ impl Engine {
     }
 
     pub fn status(&self, asking: Option<Host>) -> ctrl::Status {
-        let adv_pc =
-            |i: usize| self.pcs[i].status.map_or(Advertised::None, |s| Advertised::from_cc_mv(s.cc1_mv.max(s.cc2_mv)));
-        let adv = [adv_pc(0), adv_pc(1)];
         let available = match self.power.source {
+            PowerSource::PcBus => self.pc_adv(Pc::Pc1).milliamps().max(self.pc_adv(Pc::Pc2).milliamps()),
             PowerSource::PwrPort => self.power.adv_pwr.milliamps(),
-            PowerSource::PcBus => adv[0].milliamps().max(adv[1].milliamps()),
+            PowerSource::Unknown => 0,
+            s => s.as_pc().map_or(0, |pc| self.pc_adv(pc).milliamps()),
         };
+        let mut pcs_vbus = 0u8;
+        for pc in Pc::PANEL {
+            if self.pc_vbus_mv(pc) >= 4000 {
+                pcs_vbus |= 1 << pc.index();
+            }
+        }
         // A fitted module draws its current whether it answers or not (starting, being programmed, failed); a dongle
         // draws it from its port, which counts it as the port's device.
         let on_board = self.bt_module != BtModule::Absent && self.dongle == Dongle::None;
@@ -763,19 +824,14 @@ impl Engine {
         ctrl::Status {
             active: self.active,
             asking,
-            links: [self.pcs[0].link, self.pcs[1].link],
+            links: self.links(),
             power: self.power.source,
             adv_pwr: self.power.adv_pwr,
-            adv_pc: adv,
-            vbus_mv: [
-                self.power.vbus_pwr_mv,
-                self.pcs[0].status.map_or(0, |s| s.vbus_mv),
-                self.pcs[1].status.map_or(0, |s| s.vbus_mv),
-            ],
+            rail_mv: self.power.rail_mv,
+            pcs_vbus,
             budget_ma: budget,
             flags,
             uptime_s: self.now / 1000,
-            link_errors: self.link_errors,
             selftest: self.selftest,
             bt_active: self.bt.active.unwrap_or(0),
             bt_ready: self.bt.mask(|h| h.ready()),
@@ -800,6 +856,68 @@ impl Engine {
             bt_progress: if self.bt_module == BtModule::Programming { self.bt_progress } else { 0 },
             bt_chip: self.bt_chip,
         }
+    }
+
+    /// Each PC's link (`Pc::index`), `Unpowered` for a PC the board lacks.
+    fn links(&self) -> [LinkState; PCS] {
+        core::array::from_fn(|k| match Pc::from_index(k) {
+            Some(pc) if self.has_pc(pc) => self.pcs[k].link,
+            _ => LinkState::Unpowered,
+        })
+    }
+
+    /// What `pc`'s partner advertises on CC: the AT32F405's reading behind a hub, the CC controller's on a middle port.
+    fn pc_adv(&self, pc: Pc) -> Advertised {
+        match pc.has_hub() {
+            true => {
+                self.pcs[pc.index()].status.map_or(Advertised::None, |s| Advertised::from_cc_mv(s.cc1_mv.max(s.cc2_mv)))
+            }
+            false => self.middle_of(pc).adv,
+        }
+    }
+
+    /// `pc`'s VBUS: measured behind a hub; 5000 on a middle port while its partner gives it.
+    fn pc_vbus_mv(&self, pc: Pc) -> u16 {
+        match pc.has_hub() {
+            true => self.pcs[pc.index()].status.map_or(0, |s| s.vbus_mv),
+            false if self.middle_of(pc).vbus => 5000,
+            false => 0,
+        }
+    }
+
+    fn middle_of(&self, pc: Pc) -> Middle {
+        match pc {
+            Pc::Pc3 if self.has_pc(pc) => self.middle[0],
+            Pc::Pc4 if self.has_pc(pc) => self.middle[1],
+            _ => Middle::NONE,
+        }
+    }
+
+    /// One PC's port (`Request::GetPc`).
+    pub fn pc_info(&self, pc: Pc) -> Option<PcInfo> {
+        if !self.has_pc(pc) {
+            return None;
+        }
+        let slot = &self.pcs[pc.index()];
+        let (at32, _) = pc.link();
+        let m = self.middle_of(pc);
+        Some(PcInfo {
+            pc,
+            link: slot.link,
+            speed: match slot.status.filter(|s| s.resets > 0).map(|s| s.speed) {
+                Some(UsbSpeed::High) => Speed::High,
+                Some(UsbSpeed::Full) => Speed::Full,
+                _ => Speed::Unknown,
+            },
+            adv: self.pc_adv(pc),
+            vbus_mv: self.pc_vbus_mv(pc),
+            link_errors: self.link_errors[at32],
+            at_fw: self.pcs[Pc::of_link(at32, false).index()].fw,
+            middle: m.state,
+            sink_held: m.sink_held,
+            feeds: self.power.source == PowerSource::pc(pc),
+            wake_enabled: slot.status.is_some_and(|s| s.wake_enabled),
+        })
     }
 
     /// Where `d`'s input goes now: the host it is pinned to, or the active one.
@@ -889,11 +1007,10 @@ impl Engine {
         let port = |i: usize| (self.ports[i].state, self.ports[i].effective, pinned(i));
         LedInputs {
             active: self.active,
-            links: [self.pcs[0].link, self.pcs[1].link],
+            links: self.links(),
             aux1: self.has_port(Port::Aux1),
             ports: core::array::from_fn(port),
-            color_pc1: self.config.color_pc1,
-            color_pc2: self.config.color_pc2,
+            pc_colors: self.config.pc_colors,
             brightness: self.config.led_brightness,
             identify: self.now < self.identify_until,
             awaiting_key: self.fw.0 == FwState::AwaitingKey || self.unlock.is_some(),
@@ -915,6 +1032,16 @@ impl Engine {
     /// The board has front port `p`: every port but Aux 1, which only boards from 0.19.0 have (`caps::AUX1`).
     pub fn has_port(&self, p: Port) -> bool {
         p != Port::Aux1 || self.info.caps & ctrl::caps::AUX1 != 0
+    }
+
+    /// The board has `pc`: PC1 and PC2 on every board, PC3 and PC4 on boards from 0.21.0 (`caps::PCS4`).
+    pub fn has_pc(&self, pc: Pc) -> bool {
+        pc.has_hub() || self.info.caps & ctrl::caps::PCS4 != 0
+    }
+
+    /// The board has `h`: a PC it has, or a Bluetooth host slot.
+    fn has_host(&self, h: Host) -> bool {
+        h.as_pc().is_none_or(|pc| self.has_pc(pc))
     }
 
     fn selftest_showing(&self) -> bool {
@@ -947,8 +1074,10 @@ impl Engine {
     }
 
     fn event(&mut self, e: Event) {
-        for pc in [Pc::Pc1, Pc::Pc2] {
-            self.event_to(pc, e);
+        for pc in Pc::PANEL {
+            if self.has_pc(pc) {
+                self.event_to(pc, e);
+            }
         }
         // The Bluetooth hosts' sessions get what tells them something changed; the streams (a control, an axis, a
         // device's reports, the cursor's place) are for a PC that asked, and would fill the module's link.
@@ -989,6 +1118,12 @@ impl Engine {
             // An arrangement's screens and name: its own item.
             self.dirty_since = Some(self.now);
             self.arrangements_dirty |= 1 << a;
+        } else if ctrl::key::box_of(key).is_some() {
+            self.dirty_since = Some(self.now);
+            self.boxes_dirty = true;
+        } else if config::host_key(key) {
+            self.dirty_since = Some(self.now);
+            self.hosts_dirty = true;
         } else if key != ctrl::key::PROFILE || self.config.remember_profile {
             // A profile that isn't remembered across power cycles needs no flash write.
             self.dirty_since = Some(self.now);
@@ -1342,6 +1477,8 @@ impl Engine {
         self.switch_input(target, source);
         let to = self.active_host();
         if to != from {
+            self.previous = Some(from);
+            self.boxes_follow();
             // Screen hop's pointer is found where it was left on that host (a hop put it at the edge already). A host
             // that takes relative motion only gets its cursor parked again on the way in.
             let layout = *self.config.layout();
@@ -1357,21 +1494,19 @@ impl Engine {
 
     fn switch_input(&mut self, target: Target, source: SwitchSource) {
         let from_bt = self.bt.active;
-        let pc = match target {
-            Target::Pc1 => Pc::Pc1,
-            Target::Pc2 => Pc::Pc2,
-            // From a Bluetooth host, back to the home PC.
-            Target::Toggle if from_bt.is_some() => self.active,
-            Target::Toggle => self.active.other(),
-            Target::Next => match self.next_target() {
-                Some(n) => return self.switch_bt(n, source),
-                None if from_bt.is_some() => Pc::Pc1,
-                None => self.active.other(),
+        let host = match target {
+            Target::Toggle => self.toggle_target(),
+            Target::Next => self.cycle_target(true),
+            Target::Prev => self.cycle_target(false),
+            t => match t.host() {
+                Some(h) if self.has_host(h) => h,
+                _ => return,
             },
-            t => match t.bt_host() {
-                Some(n) => return self.switch_bt(n, source),
-                None => return,
-            },
+        };
+        let pc = match (host.as_pc(), host.bt_slot()) {
+            (Some(pc), _) => pc,
+            (None, Some(n)) => return self.switch_bt(n, source),
+            (None, None) => return,
         };
         if from_bt.is_some() {
             self.leave_bt();
@@ -1394,6 +1529,9 @@ impl Engine {
             self.release_pc(old);
         }
         self.active = pc;
+        if pc.has_hub() {
+            self.hub_home = pc;
+        }
         // 3. Devices pinned to either PC change hands, the keyboards show their PC's lock LEDs.
         self.after_switch();
         // 4. Passthrough ports that follow the active PC move along.
@@ -1440,29 +1578,38 @@ impl Engine {
         self.pad_sent = normalized::Pad::default();
     }
 
-    /// The target after the current one in the order PC1, PC2, Bluetooth hosts 1–4 that are ready: `Some(slot)` for a
-    /// host, None for a PC (which one: see [`Engine::switch`]).
-    fn next_target(&self) -> Option<u8> {
-        let ready = |n: u8| self.bt.selectable(n) && self.bt.host(n).is_some_and(|h| h.ready());
-        let after = match self.bt.active {
-            Some(n) => n,
-            // From PC1 the next is PC2; from PC2 the first ready host.
-            None if self.active == Pc::Pc1 => return None,
-            None => 0,
-        };
-        (after + 1..=ctrl::BT_HOSTS as u8).find(|n| ready(*n))
+    /// A host that a switch can go to now: a PC the board has, a Bluetooth host slot that is ready.
+    fn selectable(&self, h: Host) -> bool {
+        match (h.as_pc(), h.bt_slot()) {
+            (Some(pc), _) => self.has_pc(pc),
+            (None, Some(n)) => self.bt.selectable(n) && self.bt.host(n).is_some_and(|h| h.ready()),
+            (None, None) => false,
+        }
     }
 
-    /// The target before the current one in the order of [`Engine::next_target`]: from PC1 the last host that is ready
-    /// (PC2 if none is), from PC2 PC1, from a host the ready one before it or PC2.
-    fn prev_target(&self) -> Target {
-        let ready = |n: u8| self.bt.selectable(n) && self.bt.host(n).is_some_and(|h| h.ready());
-        let before = match self.bt.active {
-            Some(n) => n,
-            None if self.active == Pc::Pc2 => return Target::Pc1,
-            None => ctrl::BT_HOSTS as u8 + 1,
-        };
-        (1..before).rev().find(|n| ready(*n)).and_then(Target::bt).unwrap_or(Target::Pc2)
+    /// `Target::Toggle`: the host active before this one; failing that (none yet, or it can't be selected now), from a
+    /// Bluetooth host its home PC, from a PC the next one in the panel order.
+    fn toggle_target(&self) -> Host {
+        let now = self.active_host();
+        if let Some(h) = self.previous.filter(|h| *h != now && self.selectable(*h)) {
+            return h;
+        }
+        if self.bt.active.is_some() {
+            return Host::pc(self.active);
+        }
+        let at = Pc::PANEL.iter().position(|p| *p == self.active).unwrap_or(0);
+        (1..PCS).map(|k| Pc::PANEL[(at + k) % PCS]).find(|pc| self.has_pc(*pc)).map_or(now, Host::pc)
+    }
+
+    /// `Target::Next` / `Prev`: the next or previous host in `Host::PANEL` order (the rear panel's PCs, then the
+    /// Bluetooth hosts), round, skipping hosts the board lacks and Bluetooth hosts that aren't ready.
+    fn cycle_target(&self, forward: bool) -> Host {
+        let now = self.active_host();
+        let at = Host::PANEL.iter().position(|h| *h == now).unwrap_or(0);
+        (1..HOSTS)
+            .map(|k| Host::PANEL[if forward { (at + k) % HOSTS } else { (at + HOSTS - k) % HOSTS }])
+            .find(|h| self.selectable(*h))
+            .unwrap_or(now)
     }
 
     /// Selects Bluetooth host slot `n` (bonded; it gets input once ready).
@@ -1727,11 +1874,21 @@ impl Engine {
             // Not an ESP32 board the module can be: nothing to adopt.
             self.adopt = None;
         }
+        let link_box = probed.device.vid == kvm_proto::ext::usb::VID && probed.device.pid == kvm_proto::ext::usb::PID;
         let s = &mut self.ports[port.index()];
         s.dev = Some(Hosted { probed: probed.clone(), translators, xinput, profile, summary, last_len: Vec::new() });
         s.probe_until = None;
         s.reports = 0;
         s.rate_hz = 0;
+        if link_box {
+            // A switch box on an A-to-C cable: the KVM masters its chain over its HID interface.
+            s.state = PortState::LinkBox;
+            s.effective = PortMode::Off;
+            self.boxes.attach(ChainPort::of_port(port), self.now);
+            self.pump_boxes();
+            self.event(Event::PortChanged(port));
+            return;
+        }
         if dongle {
             // The firmware talks to it first (`dongle_wanted`); the port stays probing until it says what it is.
             s.state = PortState::Probing;
@@ -1900,13 +2057,15 @@ impl Engine {
         }
     }
 
-    /// The PC a port in passthrough is routed to: the one it is pinned to, else the active one (the home PC while a
-    /// Bluetooth host is active: a device in passthrough can't go to one).
+    /// The PC a port in passthrough is routed to: the one it is pinned to, else the active one. Only PC1 and PC2 have a
+    /// hub a port can be switched to: while PC3, PC4 or a Bluetooth host is active (or a port is pinned to one), the
+    /// port stays with the hub PC active last.
     fn passthrough_pc(&self, port: Port) -> Pc {
         match self.config.route(port.into()) {
             Routing::Pin(Host::Pc1) => Pc::Pc1,
             Routing::Pin(Host::Pc2) => Pc::Pc2,
-            _ => self.active,
+            _ if self.active.has_hub() => self.active,
+            _ => self.hub_home,
         }
     }
 
@@ -1950,6 +2109,13 @@ impl Engine {
             // We routed it away ourselves; Hub-0 just saw it leave.
             return;
         }
+        if self.ports[i].state == PortState::LinkBox {
+            self.boxes.detach(ChainPort::of_port(port));
+            self.ports[i] = PortSlot { faults: self.ports[i].faults, ..PortSlot::new() };
+            self.pump_boxes();
+            self.event(Event::PortChanged(port));
+            return;
+        }
         let was_mirrored = self.ports[i].is_mirrored();
         if was_mirrored {
             let pc = self.active;
@@ -1980,6 +2146,11 @@ impl Engine {
         self.now = now;
         self.place_waiting();
         let i = port.index();
+        if self.ports[i].state == PortState::LinkBox {
+            self.boxes.report_in(ChainPort::of_port(port), now, data);
+            self.pump_boxes();
+            return;
+        }
         if self.ports[i].state != PortState::Hosted {
             return;
         }
@@ -2670,7 +2841,7 @@ impl Engine {
 
     /// A place that waited for the next millisecond ([`Engine::place_cursor`]).
     fn place_waiting(&mut self) {
-        for pc in [Pc::Pc1, Pc::Pc2] {
+        for pc in Pc::PANEL {
             let k = pc.index();
             if self.place_sent[k] != Some(self.now)
                 && let Some(at) = self.place_pending[k].take()
@@ -2804,6 +2975,120 @@ impl Engine {
 
     // ── PC side ──────────────────────────────────────────────────────────────
 
+    // ── switch boxes (link-protocol.md §12) ──────────────────────────────────
+
+    /// A LINK device enumerated on `pc`'s middle port (its AT32F405 is the host): the KVM walks the chain.
+    pub fn box_attached(&mut self, pc: Pc) {
+        let Some(c) = ChainPort::of_pc(pc) else { return };
+        self.boxes.attach(c, self.now);
+        self.pump_boxes();
+    }
+
+    /// The chain on `pc`'s middle port is gone.
+    pub fn box_detached(&mut self, pc: Pc) {
+        let Some(c) = ChainPort::of_pc(pc) else { return };
+        self.boxes.detach(c);
+        self.pump_boxes();
+    }
+
+    /// A report from the chain on `pc`'s middle port.
+    pub fn box_report(&mut self, pc: Pc, report: &[u8], now: u32) {
+        self.now = now;
+        let Some(c) = ChainPort::of_pc(pc) else { return };
+        self.boxes.report_in(c, now, report);
+        self.pump_boxes();
+    }
+
+    /// What the boxes' masters learned, and their reports out.
+    fn pump_boxes(&mut self) {
+        while let Some(n) = self.boxes.news() {
+            match n {
+                BoxNews::Changed => {
+                    self.boxes_follow();
+                    self.event(Event::BoxesChanged);
+                }
+                BoxNews::Video => self.event(Event::BoxesChanged),
+                BoxNews::Pressed { chain, hop, uid: _ } => {
+                    let next = self.boxes.next_host(chain, hop, &self.config.boxes, |h| self.selectable(h));
+                    if let Some(h) = next {
+                        self.switch(h.target(), SwitchSource::Box);
+                    }
+                }
+            }
+        }
+        while let Some((chain, r)) = self.boxes.report_out(self.now) {
+            match (chain.port(), chain.pc()) {
+                (Some(port), _) => {
+                    let iface = self.ports[port.index()]
+                        .dev
+                        .as_ref()
+                        .and_then(|d| d.probed.report_descs.first().map(|(i, _)| *i))
+                        .unwrap_or(0);
+                    self.emit(Output::DeviceOut { port, iface, data: report(&r) });
+                }
+                (None, Some(pc)) => self.emit(Output::BoxReport { pc, report: r }),
+                (None, None) => {}
+            }
+        }
+    }
+
+    /// Every box shows the active host: its input for it, and its colour on the box's LED.
+    fn boxes_follow(&mut self) {
+        let host = self.active_host();
+        let c = match host.as_pc() {
+            Some(pc) => self.config.pc_colors[pc.index()],
+            None => crate::leds::BT_VIOLET,
+        };
+        let level = self.config.led_brightness as u16;
+        let s = |v: u8| ((v as u16 * level) / 255) as u8;
+        self.boxes.follow(host, [s(c.r), s(c.g), s(c.b)], &self.config.boxes);
+    }
+
+    /// The middle port's `PortStatus` from its AT32F405: its USB device as the PC sees it, taken as a PC's status (the
+    /// port's VBUS from [`Engine::set_middle`]; a port that is a host, or off, has no PC on it).
+    pub fn pc_port_status(&mut self, pc: Pc, ps: PortStatus) {
+        let vbus = self.middle_of(pc).vbus;
+        let usb_state = match ps.role {
+            PortRole::Device => ps.usb_state,
+            _ if vbus => UsbState::Powered,
+            _ => UsbState::Unpowered,
+        };
+        let vbus_mv = if vbus { 5000 } else { 0 };
+        let st = AtStatus {
+            usb_state,
+            speed: UsbSpeed::Full,
+            vbus_mv,
+            cc1_mv: 0,
+            cc2_mv: 0,
+            frame: ps.frame,
+            resets: ps.resets,
+            desc_crc: ps.desc_crc,
+            wake_enabled: ps.wake_enabled,
+            vdda_mv: None,
+            temp_dc: None,
+            vbus_min_mv: vbus_mv,
+        };
+        self.pc_status(pc, st);
+    }
+
+    /// What the firmware found on `pc`'s middle port (PC3 / PC4; boards from 0.21.0).
+    pub fn set_middle(&mut self, pc: Pc, m: Middle) {
+        let k = match pc {
+            Pc::Pc3 => 0,
+            Pc::Pc4 => 1,
+            _ => return,
+        };
+        if self.middle[k] != m {
+            self.middle[k] = m;
+            self.event(Event::PcChanged(pc));
+        }
+    }
+
+    /// The boxes the KVM masters, for the simulator and the firmware's log.
+    pub fn boxes(&self) -> &Boxes {
+        &self.boxes
+    }
+
     pub fn pc_hello(&mut self, pc: Pc, fw: u32) {
         self.pcs[pc.index()].fw = fw;
         if self.pcs[pc.index()].link == LinkState::LinkDown {
@@ -2834,21 +3119,27 @@ impl Engine {
         }
         s.link = link;
         s.status = Some(st);
-        self.supply.pc(self.now, pc.index(), st.vbus_mv, st.vbus_min_mv);
+        // A middle port's VBUS isn't measured: its status carries none.
+        if pc.has_hub() {
+            self.supply.pc(self.now, pc.index(), st.vbus_mv, st.vbus_min_mv);
+        }
         self.judge_supply();
         self.update_power();
     }
 
     /// Auto-select and the standby plan (software.md §4.12), after anything that may change them.
     fn update_power(&mut self) {
-        let presence = [0, 1].map(|k| Presence::of(self.pcs[k].link, self.pcs[k].status.as_ref()));
+        let presence = core::array::from_fn(|k| match Pc::from_index(k) {
+            Some(pc) if self.has_pc(pc) => Presence::of(self.pcs[k].link, self.pcs[k].status.as_ref()),
+            _ => Presence::Unknown,
+        });
         self.standby.observe(self.now, presence);
         // Not while a Bluetooth host has the input: the PCs being switched off is no reason to take it away.
         if self.config.auto_select
             && self.bt.active.is_none()
             && let Some(pc) = self.standby.auto_target(self.now, self.active)
         {
-            self.switch(if pc == Pc::Pc1 { Target::Pc1 } else { Target::Pc2 }, SwitchSource::Power);
+            self.switch(Host::pc(pc).target(), SwitchSource::Power);
         }
         // A Bluetooth host in use, or pairing, keeps the KVM awake: its keyboard and mouse are on the front ports.
         let busy = self.now < self.identify_until
@@ -3111,10 +3402,7 @@ impl Engine {
             HotkeyAction::None => {}
             HotkeyAction::TogglePc => self.switch(Target::Toggle, SwitchSource::Hotkey),
             HotkeyAction::NextHost => self.switch(Target::Next, SwitchSource::Hotkey),
-            HotkeyAction::PrevHost => {
-                let t = self.prev_target();
-                self.switch(t, SwitchSource::Hotkey);
-            }
+            HotkeyAction::PrevHost => self.switch(Target::Prev, SwitchSource::Hotkey),
             // A host slot with no host bonded leaves the input where it is.
             HotkeyAction::SelectHost(h) => self.switch(h.target(), SwitchSource::Hotkey),
             HotkeyAction::NextProfile => self.select_profile(self.config.next_profile()),
@@ -3156,8 +3444,14 @@ impl Engine {
 
     /// The 5 V the KVM runs from, judged again after a reading (software.md §4.7).
     fn judge_supply(&mut self) {
-        let pwr = (self.power.source == PowerSource::PwrPort).then_some(self.power.vbus_pwr_mv);
-        self.supply.judge(self.now, pwr);
+        // Before 0.21.0 the RP2354B reads the PWR port only, which is the supply while it is the source; from 0.21.0 it
+        // reads the rail itself.
+        let rail = self.power.source == PowerSource::PwrPort || self.info.caps & ctrl::caps::PCS4 != 0;
+        if rail && self.power.rail_mv == 0 {
+            // No reading yet (a PC's status can come before the power monitor's first).
+            return;
+        }
+        self.supply.judge(self.now, rail.then_some(self.power.rail_mv));
     }
 
     /// The self-test's findings (`ctrl::selftest` bits); without `RUNNING` the result shows on the LEDs for a while.
@@ -3222,6 +3516,14 @@ impl Engine {
             }
         }
         add(id::SELFTEST, diag::selftest_bits(self.selftest), self.selftest as i32);
+        let board = if self.info.caps & ctrl::caps::PCS4 != 0 {
+            cdiag::Board::FourPcs
+        } else if self.selftest & ctrl::selftest::BOARD != 0 {
+            cdiag::Board::Unidentified
+        } else {
+            cdiag::Board::TwoPcs
+        };
+        add(id::BOARD, if board == cdiag::Board::Unidentified { Grade::Bad } else { Grade::Info }, board as i32);
         let dropped = self.dropped_outputs.min(i32::MAX as u32) as i32;
         add(id::DROPPED, if dropped == 0 { Grade::Ok } else { Grade::Warn }, dropped);
         if let Some(b) = &b {
@@ -3285,9 +3587,9 @@ impl Engine {
             add(id::LINK_ERRORS[k], Grade::Info, self.link_errors[k] as i32);
         }
 
-        let pwr = self.power.vbus_pwr_mv;
+        let pwr = self.power.rail_mv;
         add(id::PWR_VBUS, diag::vbus(pwr), pwr as i32);
-        if let Some(b) = &b {
+        if let Some(b) = b.as_ref().filter(|_| self.info.caps & ctrl::caps::PCS4 == 0) {
             add(id::PWR_CC, diag::cc(b.pwr_cc_mv, pwr), b.pwr_cc_mv as i32);
         }
         for k in 0..2 {
@@ -3309,6 +3611,13 @@ impl Engine {
         };
         add(id::SUPPLY, supply, status.supply_lowest_mv as i32);
         add(id::SUPPLY_DIPS, Grade::Info, self.supply.dips() as i32);
+        if self.info.caps & ctrl::caps::PCS4 != 0 {
+            for (pc, item) in [(Pc::Pc3, id::PC3_PORT), (Pc::Pc4, id::PC4_PORT)] {
+                let state = self.middle_of(pc).state;
+                let grade = if state == MiddleState::Unavailable { Grade::Bad } else { Grade::Info };
+                add(item, grade, state as i32);
+            }
+        }
         for k in 0..2 {
             add(id::PC_DROPOUTS[k], Grade::Info, self.supply.dropouts(k) as i32);
         }
@@ -3408,6 +3717,7 @@ impl Engine {
         let watch = self.watch.map(|w| w.until);
         let monitor = self.monitor.map(|m| m.until);
         [
+            self.boxes.deadline(self.now),
             self.hotkeys.deadline(),
             save,
             keymap,
@@ -3429,6 +3739,7 @@ impl Engine {
     pub fn tick(&mut self, now: u32) {
         self.now = now;
         self.place_waiting();
+        self.pump_boxes();
         if let Some(k) = self.hotkeys.tick(now) {
             self.replay_tap(k);
         }
@@ -3545,7 +3856,13 @@ impl Engine {
     /// The firmware wrote everything [`Engine::take_save_item`] gave it. A change made since then is still to save, and
     /// keeps its autosave.
     pub fn config_saved(&mut self) {
-        if !self.config_dirty && self.arrangements_dirty == 0 && !self.vial.keymap.is_dirty() && !self.cal.is_dirty() {
+        if !self.config_dirty
+            && self.arrangements_dirty == 0
+            && !self.boxes_dirty
+            && !self.hosts_dirty
+            && !self.vial.keymap.is_dirty()
+            && !self.cal.is_dirty()
+        {
             self.dirty_since = None;
         }
     }
@@ -3563,6 +3880,22 @@ impl Engine {
             buf[..n].copy_from_slice(&item[..n]);
             return Some((config::ARRANGEMENT_ITEM + a as u16, n));
         }
+        if self.config_dirty && !self.hosts_stored {
+            self.hosts_dirty = true;
+        }
+        if core::mem::take(&mut self.hosts_dirty) {
+            self.hosts_stored = true;
+            let mut item = [0u8; config::HOST_ITEM_MAX];
+            let n = self.config.encode_hosts(&mut item);
+            buf[..n].copy_from_slice(&item[..n]);
+            return Some((config::HOST_ITEM, n));
+        }
+        if core::mem::take(&mut self.boxes_dirty) {
+            let mut item = [0u8; config::BOX_ITEM_MAX];
+            let n = self.config.encode_boxes(&mut item);
+            buf[..n].copy_from_slice(&item[..n]);
+            return Some((config::BOX_ITEM, n));
+        }
         if core::mem::take(&mut self.config_dirty) {
             let mut item = [0u8; config::ITEM_MAX];
             let n = self.config.encode(&mut item);
@@ -3579,6 +3912,17 @@ impl Engine {
             self.arrangements_dirty &= !(1 << a);
             return;
         }
+        if key == config::HOST_ITEM {
+            self.config.restore_hosts(data);
+            self.hosts_dirty = false;
+            self.hosts_stored = true;
+            return;
+        }
+        if key == config::BOX_ITEM {
+            self.config.restore_boxes(data);
+            self.boxes_dirty = false;
+            return;
+        }
         if (crate::known::ITEM..crate::known::ITEM + crate::known::MAX_DEVICES as u16).contains(&key) {
             self.cal.restore(key, data);
             return;
@@ -3591,6 +3935,7 @@ impl Engine {
     pub fn item_keys() -> impl Iterator<Item = u16> {
         (0..MAX_ARRANGEMENTS as u16)
             .map(|a| config::ARRANGEMENT_ITEM + a)
+            .chain([config::HOST_ITEM, config::BOX_ITEM])
             .chain(kvm_map::Keymap::item_keys())
             .chain(crate::known::KnownDevices::item_keys())
     }
@@ -3649,6 +3994,16 @@ impl Engine {
             }
             // The virtual gamepad comes or goes: both PCs enumerate the interfaces again.
             ConfigValue::Gamepad(_) => self.rebuild_presentation(),
+            // The boxes show the active host as the settings and colours say now.
+            ConfigValue::Box(..)
+            | ConfigValue::ColorPc1(_)
+            | ConfigValue::ColorPc2(_)
+            | ConfigValue::ColorPc3(_)
+            | ConfigValue::ColorPc4(_)
+            | ConfigValue::LedBrightness(_) => {
+                self.boxes_follow();
+                self.pump_boxes();
+            }
             _ => {}
         }
     }
@@ -3768,7 +4123,31 @@ impl Engine {
                         return Err(ErrorCode::NoDevice);
                     }
                 }
+                if t.host().and_then(Host::as_pc).is_some_and(|pc| !self.has_pc(pc)) {
+                    return Err(ErrorCode::NoDevice);
+                }
                 self.switch(*t, SwitchSource::Software);
+                Response::Ok
+            }
+            Request::GetPc(pc) => Response::Pc(self.pc_info(*pc).ok_or(ErrorCode::NoDevice)?),
+            Request::GetBox(i) => Response::Box(self.boxes.info(*i)),
+            Request::BoxSelect { index, input } => {
+                if !self.config.sw_switch_allowed {
+                    return Err(ErrorCode::Locked);
+                }
+                let uid = self.boxes.uid(*index).ok_or(ErrorCode::NoDevice)?;
+                let retrain = crate::boxes::setting_of(&self.config.boxes, &uid).retrain;
+                if !self.boxes.select(*index, *input, retrain) {
+                    return Err(ErrorCode::InvalidValue);
+                }
+                self.pump_boxes();
+                Response::Ok
+            }
+            Request::BoxIdentify { index, seconds } => {
+                if !self.boxes.identify(*index, *seconds) {
+                    return Err(ErrorCode::NoDevice);
+                }
+                self.pump_boxes();
                 Response::Ok
             }
             Request::GetConfig(k) => Response::Config(self.config.get(*k).ok_or(ErrorCode::InvalidValue)?),
@@ -3799,6 +4178,8 @@ impl Engine {
                 self.config_dirty = true;
                 // Every arrangement's item goes too (empty now), or the old ones would come back at the next boot.
                 self.arrangements_dirty = (1 << MAX_ARRANGEMENTS) - 1;
+                self.boxes_dirty = true;
+                self.hosts_dirty = true;
                 self.save_now();
                 Response::Ok
             }
@@ -4594,7 +4975,7 @@ mod tests {
         assert_eq!(grade(id::AT1_FW), Some(Grade::Warn), "the AT32F405s said version 1, the RP2354B is 0x100");
         assert_eq!(grade(id::PWR_VBUS), Some(Grade::Info), "nothing on the PWR port");
         // The PWR port with 5 V on CC.
-        e.set_power(PowerInfo { source: PowerSource::PwrPort, adv_pwr: Advertised::A3_0, vbus_pwr_mv: 5100 });
+        e.set_power(PowerInfo { source: PowerSource::PwrPort, adv_pwr: Advertised::A3_0, rail_mv: 5100 });
         e.set_board_diag(BoardDiag { pwr_cc_mv: 4900, ..BoardDiag::TYPICAL });
         let (items, _) = diag(&mut e);
         let grade = |id: u8| items.iter().find(|i| i.id == id).map(|i| i.grade);
@@ -4678,7 +5059,7 @@ mod tests {
         for _ in 0..30 {
             t += 100;
             e.tick(t);
-            e.set_power(PowerInfo { source: PowerSource::PwrPort, adv_pwr: Advertised::A3_0, vbus_pwr_mv: 4350 });
+            e.set_power(PowerInfo { source: PowerSource::PwrPort, adv_pwr: Advertised::A3_0, rail_mv: 4350 });
         }
         assert_eq!(e.status(None).supply, ctrl::Supply::Low);
         let (items, _) = diag(&mut e);
@@ -5101,7 +5482,8 @@ mod tests {
         assert!(drain(&mut e).contains(&Output::Save));
         let mut buf = [0u8; SAVE_ITEM_MAX];
         let items: std::vec::Vec<u16> = core::iter::from_fn(|| e.take_save_item(&mut buf).map(|(k, _)| k)).collect();
-        assert_eq!(items, [config::ITEM, kvm_map::keymap::item::LAYER]);
+        // The first config save brings the host item along (flash holds none yet).
+        assert_eq!(items, [config::HOST_ITEM, config::ITEM, kvm_map::keymap::item::LAYER]);
 
         // MT(MOD_LCTL, KC_ESC): nothing until decided; held past the tapping term it is Ctrl.
         vial(&mut e, Pc::Pc1, &[0x05, 0, 7, 1, 0x21, 0x29]);
@@ -5780,7 +6162,7 @@ mod tests {
         let Response::Status(st) = ask(&mut silent, Request::GetStatus) else { panic!() };
         assert_eq!(st.bt_module, BtModule::NeedsUpdate);
         // It still draws its current.
-        let pwr = PowerInfo { source: PowerSource::PwrPort, adv_pwr: Advertised::A3_0, vbus_pwr_mv: 5100 };
+        let pwr = PowerInfo { source: PowerSource::PwrPort, adv_pwr: Advertised::A3_0, rail_mv: 5100 };
         plain.set_power(pwr);
         silent.set_power(pwr);
         let budget = |e: &Engine| e.status(None).budget_ma;
@@ -5816,7 +6198,7 @@ mod tests {
         let Response::Info(i) = ask(&mut e, Request::GetInfo) else { panic!() };
         assert_ne!(i.caps & ctrl::caps::BLUETOOTH, 0);
         // Its current comes from its port: the KVM's own draw stays that of a board without the module.
-        let pwr = PowerInfo { source: PowerSource::PwrPort, adv_pwr: Advertised::A3_0, vbus_pwr_mv: 5100 };
+        let pwr = PowerInfo { source: PowerSource::PwrPort, adv_pwr: Advertised::A3_0, rail_mv: 5100 };
         let mut plain = engine();
         plain.set_power(pwr);
         e.set_power(pwr);
@@ -5974,6 +6356,147 @@ mod tests {
         e.device_report(Port::Keyboard, 0, &[0, 0, 0x06, 0x07, 0, 0, 0, 0], 20);
         let held = typed(&drain(&mut e)).unwrap();
         assert!(held.contains(&0x07) && !held.contains(&0x06));
+    }
+
+    /// A board with four PCs (0.21.0), PC1–PC3 connected, PC4's port empty.
+    fn four() -> Engine {
+        let info = Info {
+            proto: 1,
+            rp_fw: 0x000100,
+            at_fw: [0; 2],
+            hw: 0x001500,
+            serial: *b"TEST0001",
+            caps: ctrl::caps::PCS4 | ctrl::caps::AUX1,
+            bt_fw: 0,
+        };
+        let mut e = Engine::new(Config::default(), info, "TEST0001");
+        for pc in [Pc::Pc1, Pc::Pc2] {
+            e.pc_hello(pc, 1);
+            e.pc_status(pc, usb(UsbState::Configured, false));
+        }
+        e.pc_status(Pc::Pc3, AtStatus { speed: UsbSpeed::Full, ..usb(UsbState::Configured, false) });
+        e.set_middle(Pc::Pc3, Middle { state: MiddleState::Pc, adv: Advertised::Default, vbus: true, sink_held: true });
+        e.set_middle(Pc::Pc4, Middle { state: MiddleState::Empty, ..Middle::NONE });
+        drain(&mut e);
+        e
+    }
+
+    #[test]
+    fn four_pcs_cycle_in_panel_order_and_toggle_goes_back_to_the_previous_host() {
+        let mut e = four();
+        let mut order = std::vec::Vec::new();
+        for _ in 0..4 {
+            e.switch(Target::Next, SwitchSource::Hotkey);
+            order.push(e.active());
+        }
+        assert_eq!(order, [Pc::Pc3, Pc::Pc4, Pc::Pc2, Pc::Pc1], "the rear panel's order, round");
+        e.switch(Target::Prev, SwitchSource::Hotkey);
+        assert_eq!(e.active(), Pc::Pc2);
+        // Toggle: back to the host before, and again.
+        e.switch(Target::Pc3, SwitchSource::Software);
+        e.switch(Target::Toggle, SwitchSource::Key);
+        assert_eq!(e.active(), Pc::Pc2);
+        e.switch(Target::Toggle, SwitchSource::Key);
+        assert_eq!(e.active(), Pc::Pc3);
+        let Response::Status(st) = ask(&mut e, Request::GetStatus) else { panic!() };
+        assert_eq!(st.links, [LinkState::Connected, LinkState::Connected, LinkState::Connected, LinkState::LinkDown]);
+        assert_eq!(st.pcs_vbus, 0b0111);
+    }
+
+    #[test]
+    fn a_two_pc_board_has_no_pc3_or_pc4() {
+        let mut e = engine();
+        e.switch(Target::Pc3, SwitchSource::Software);
+        assert_eq!(e.active(), Pc::Pc1);
+        e.switch(Target::Next, SwitchSource::Hotkey);
+        assert_eq!(e.active(), Pc::Pc2);
+        e.switch(Target::Toggle, SwitchSource::Key);
+        assert_eq!(e.active(), Pc::Pc1);
+        assert_eq!(ask(&mut e, Request::GetPc(Pc::Pc4)), Response::Error(ErrorCode::NoDevice));
+        let Response::Status(st) = ask(&mut e, Request::GetStatus) else { panic!() };
+        assert_eq!(st.links[2..], [LinkState::Unpowered; 2]);
+        assert!(!events_to(&[], Pc::Pc3).iter().any(|_| true));
+    }
+
+    #[test]
+    fn passthrough_stays_on_the_hub_pc_while_pc3_is_active() {
+        let mut e = four();
+        let cam =
+            Probed { config: Vec::from_slice(crate::usbdesc::fixtures::WEBCAM_CONFIG).unwrap(), ..Default::default() };
+        e.port_attached(Port::Aux2, &cam);
+        drain(&mut e);
+        e.switch(Target::Pc2, SwitchSource::Software);
+        assert!(drain(&mut e).contains(&Output::Route {
+            port: Port::Aux2,
+            route: Route::Pc(Pc::Pc2),
+            power_cycle: false
+        }));
+        // PC3 has no hub: the camera stays on PC2.
+        e.switch(Target::Pc3, SwitchSource::Software);
+        let out = drain(&mut e);
+        assert!(!out.iter().any(|o| matches!(o, Output::Route { .. })));
+        assert_eq!(e.port_info(Port::Aux2).target, Some(Host::Pc2));
+        let Response::Pc(p) = ask(&mut e, Request::GetPc(Pc::Pc3)) else { panic!() };
+        assert_eq!(
+            (p.link, p.speed, p.middle, p.sink_held, p.vbus_mv),
+            (LinkState::Connected, Speed::Full, MiddleState::Pc, true, 5000)
+        );
+    }
+
+    #[test]
+    fn a_box_on_pc4s_port_follows_the_switch_and_its_button_switches() {
+        use kvm_proto::ext::sim::Chain;
+        let mut e = four();
+        let uid = [7u8; 12];
+        let mut chain: Chain<2> = Chain::new(&[uid]);
+        e.set_middle(Pc::Pc4, Middle { state: MiddleState::LinkBox, ..Middle::NONE });
+        e.box_attached(Pc::Pc4);
+        let mut now = 0;
+        let mut run = |e: &mut Engine, chain: &mut Chain<2>, ms: u32| {
+            for _ in 0..ms {
+                now += 1;
+                e.tick(now);
+                chain.tick(now);
+                while let Some(r) = chain.report_out() {
+                    e.box_report(Pc::Pc4, &r, now);
+                }
+                for o in drain(e) {
+                    if let Output::BoxReport { pc: Pc::Pc4, report } = o {
+                        chain.report_in(now, &report);
+                    }
+                }
+            }
+        };
+        run(&mut e, &mut chain, 300);
+        let Response::Box(Some(b)) = ask(&mut e, Request::GetBox(0)) else { panic!() };
+        assert_eq!((b.at, b.uid, b.video.map(|v| v.inputs)), (ChainPort::Pc4, uid, Some(3)));
+        assert_eq!(ask(&mut e, Request::GetBox(1)), Response::Box(None));
+        // The default settings: input B is PC2.
+        e.switch(Target::Pc2, SwitchSource::Software);
+        run(&mut e, &mut chain, 100);
+        assert_eq!(chain.input(0), 1);
+        // Its button: the next input, C, is PC3.
+        chain.press(0, 0);
+        run(&mut e, &mut chain, 300);
+        assert_eq!(e.active(), Pc::Pc3);
+        run(&mut e, &mut chain, 100);
+        assert_eq!(chain.input(0), 2);
+        let c = e.config().pc_colors[Pc::Pc3.index()];
+        let s = |v: u8| ((v as u16 * e.config().led_brightness as u16) / 255) as u8;
+        assert_eq!(chain.led(0), [s(c.r), s(c.g), s(c.b)]);
+        // Settings by UID: PC1 on input A only; switching to PC2 leaves the box where it is.
+        let setting = ctrl::BoxSetting { uid, inputs: [Some(Host::Pc1), None, None], retrain: true };
+        ask(&mut e, Request::SetConfig(ConfigValue::Box(0, setting)));
+        e.switch(Target::Pc2, SwitchSource::Software);
+        run(&mut e, &mut chain, 100);
+        assert_eq!(chain.input(0), 2);
+        e.switch(Target::Pc1, SwitchSource::Software);
+        run(&mut e, &mut chain, 100);
+        assert_eq!(chain.input(0), 0);
+        // Unplugged.
+        e.box_detached(Pc::Pc4);
+        assert!(events_to(&drain(&mut e), Pc::Pc1).contains(&Event::BoxesChanged));
+        assert_eq!(ask(&mut e, Request::GetBox(0)), Response::Box(None));
     }
 
     #[test]
@@ -6458,8 +6981,8 @@ mod tests {
         while let Some((k, _)) = e.take_save_item(&mut buf) {
             keys.push(k);
         }
-        // The arrangements first, each its own item, then the config.
-        assert_eq!(keys, [config::ARRANGEMENT_ITEM, config::ARRANGEMENT_ITEM + 1, config::ITEM]);
+        // The arrangements first, each its own item, then the config (with the host item: flash holds none yet).
+        assert_eq!(keys, [config::ARRANGEMENT_ITEM, config::ARRANGEMENT_ITEM + 1, config::HOST_ITEM, config::ITEM]);
         e.config_saved();
         drain(&mut e);
         e.set_config(ConfigValue::Profile(1), Origin::Device).unwrap();
@@ -6752,7 +7275,7 @@ mod tests {
         assert!(drain(&mut e).contains(&Output::Save));
         let mut buf = [0u8; SAVE_ITEM_MAX];
         let items: std::vec::Vec<u16> = core::iter::from_fn(|| e.take_save_item(&mut buf).map(|(k, _)| k)).collect();
-        assert_eq!(items, [config::ITEM, kvm_map::keymap::item::LAYER + 8]);
+        assert_eq!(items, [config::HOST_ITEM, config::ITEM, kvm_map::keymap::item::LAYER + 8]);
     }
 
     #[test]

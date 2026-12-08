@@ -580,6 +580,20 @@ mod tests {
     }
 
     #[test]
+    fn a_stick_scrolls_either_way() {
+        // The speed is a magnitude; the direction is Invert or a negative scale (stick up is negative, wheel up
+        // positive, so scrolling with the stick wants one of them).
+        let up = abs(&[(input::Y, -FULL)]);
+        for (flags, scale, wheel) in [(0, 256, -8), (flags::INVERT, 256, 8), (0, -256, 8), (flags::INVERT, -256, -8)] {
+            let mut rules = Rules::new();
+            rules.set(0, 0, input::Y, Rule { target: Target::Wheel, flags, scale, deadzone: 0, param: 8 });
+            let mut ax = Axes::new();
+            ax.input(&rules, 0, 1, [0; 4], Some(&up), 0);
+            assert_eq!(ax.tick(&rules, 0, 1, TICK_MS).mouse, [0, 0, wheel, 0], "flags {flags}, scale {scale}");
+        }
+    }
+
+    #[test]
     fn the_mouse_pushes_a_stick_that_springs_back() {
         let mut rules = Rules::new();
         rules.set(0, 0, input::MOUSE_X, Rule { target: Target::Pad(3), flags: 0, scale: 256, deadzone: 0, param: 128 });

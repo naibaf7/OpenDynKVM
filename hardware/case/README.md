@@ -3,7 +3,7 @@
 Two 3D-printable cases, each a **tray**, a flat **lid** with the OpenDynKVM logo raised on it, and **spacers**,
 generated from the boards:
 
-- [The KVM's case](#the-kvms-case) (this folder), for board 0.20.0.
+- [The KVM's case](#the-kvms-case) (this folder), for board 0.21.0.
 - [The extension box case](#the-extension-box-case) (`box/`), one case for both the Type A and the Type B box.
 
 Both use the same hardware: M3 × 20 countersunk screws and the same 10 mm printed spacers.
@@ -11,11 +11,12 @@ Both use the same hardware: M3 × 20 countersunk screws and the same 10 mm print
 ## The KVM's case
 
 Four M3 screws through the lid, the spacers and the board's four mounting holes hold everything together. It is
-built for board 0.20.0: four USB-A ports at a 26 mm pitch in the front, the six side LEDs on the board's underside
+built for board 0.21.0: four USB-A ports at a 26 mm pitch in the front, the six side LEDs on the board's underside
 (their windows are below the board, and the two front corner posts leave them room), and four USB-C receptacles in
-the rear, the LINK connector (J1801) among them. Boards 0.12.0 to 0.19.0 need the case from their own commit (`git
-show hw-vX.Y.Z:hardware/case/...`, or `board_facts.py` and `gen_case.py` run on that board): 0.19.0 had a JST SH
-connector where the LINK USB-C is now.
+the rear, four PC receptacles (PC1, PC3, PC4 and PC2, in the panel order). Boards 0.12.0 to 0.19.0 need the case
+from their own commit (`git
+show hw-vX.Y.Z:hardware/case/...`, or `board_facts.py` and `gen_case.py` run on that board): 0.20.0 added a rear
+LINK USB-C (J1801, replacing 0.19.0's JST SH extension connector), which board 0.21.0 removed entirely.
 
 ![The case, assembled](case.svg)
 

@@ -9,7 +9,7 @@ use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, ThreadModeRawMu
 use embassy_sync::signal::Signal;
 use kvm_core::config::Config;
 use kvm_core::engine::{Engine, FwOp, Output};
-use kvm_proto::ctrl::{FwState, FwTarget, Info, PORTS, Pc, Port, RebootTarget};
+use kvm_proto::ctrl::{FwState, FwTarget, Info, PORTS, Port, RebootTarget};
 use kvm_proto::link::LinkMsg;
 use kvm_proto::link::msg::{CTRL_REPLY_CHUNK, Command, CtrlStatus, fragments};
 
@@ -59,14 +59,10 @@ pub fn with_board<R>(f: impl FnOnce(&mut Board) -> R) -> R {
     BOARD.lock(|b| f(b.borrow_mut().as_mut().expect("board not initialised")))
 }
 
-fn pc_index(pc: Pc) -> usize {
-    pc.index()
-}
-
 fn route(e: &mut Engine, o: Output) {
     match o {
         Output::Report { pc, ep, data } => {
-            if !link::send_report(pc_index(pc), ep & 0x7F, &data) {
+            if !link::send_report(pc, ep & 0x7F, &data) {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -82,9 +78,10 @@ fn route(e: &mut Engine, o: Output) {
         Output::DeviceControl { pc, tag, port, setup, data } => cmd(port, PortCmd::Control { pc, tag, setup, data }),
         Output::CtrlReply { pc, tag, stall, data } => {
             let status = if stall { CtrlStatus::Stall } else { CtrlStatus::Ok };
+            let (k, dev) = link::at(pc);
             for (offset, chunk) in fragments(&data, CTRL_REPLY_CHUNK) {
-                let m = LinkMsg::CtrlReply { tag, status, total_len: data.len() as u16, offset, data: chunk };
-                if !link::send_control(pc_index(pc), &m) {
+                let m = LinkMsg::CtrlReply { dev, tag, status, total_len: data.len() as u16, offset, data: chunk };
+                if !link::send_control(k, &m) {
                     DROPPED.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -124,11 +121,17 @@ fn route(e: &mut Engine, o: Output) {
         }
         Output::Power(plan) => power::apply(plan),
         Output::RemoteWakeup(pc) => {
-            if !link::send_control(pc_index(pc), &LinkMsg::Command(Command::RemoteWakeup)) {
+            let (k, dev) = link::at(pc);
+            if !link::send_control(k, &LinkMsg::Command { dev, cmd: Command::RemoteWakeup }) {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             }
         }
         Output::Bt(b) => crate::bt::send(b),
+        Output::BoxReport { pc, report } => {
+            if !link::send_box_report(pc, &report) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 

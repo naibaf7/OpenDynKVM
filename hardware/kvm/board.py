@@ -103,9 +103,8 @@ def C(value, n1, n2='GND'):
 
 
 def CP(n_plus, n_minus='GND', uf=220):
-    """Polymer aluminium bulk in a 6.3 x 7.7 mm can (Extended).  220 uF 10 V, 28 mOhm (checked 2026-10-21): +5 V and
-    LINK_5V.  150 uF 16 V (Honor Elec, checked 2026-11-30): the four front ports - USB 2.0's 120 uF per port even at
-    -20 %, and a third less inrush than 220 uF through the TPS2553's fixed soft start (0.20.0, see block 12-14)."""
+    """Polymer aluminium bulk in a 6.3 x 7.7 mm can (Extended).  220 uF 10 V, 28 mOhm (checked 2026-10-21).  150 uF 16 V (Honor Elec, checked 2026-11-30): the four front ports - USB 2.0's 120 uF per port even at
+    -20 %, and a third less inrush than 220 uF through the TPS2553's fixed soft start (0.20.0, see block 13-15)."""
     lcsc, mpn = {220: ('C46550458', 'MA10V220M6X8'), 150: ('C5246525', 'HV1C157M0607PZ')}[uf]
     return part('C', 'Device:C_Polarized', f'{uf}uF', 'Capacitor_SMD:CP_Elec_6.3x7.7', {'1': n_plus, '2': n_minus},
                 lcsc=lcsc, mpn=mpn)
@@ -162,114 +161,200 @@ def crystal(n1, n3, freq):
     C(cl, n3)
 
 
-# ══ 1. Rear USB-C: PC1, PC2 (device ports) and PWR/SERVICE ═════════════════════
-for n in (1, 2):
+# ══ 1-4. Rear USB-C: PC1/PC2 (full ports) + PC3/PC4 (middle ports) ══════════════
+def pc_port(n):
+    """PC1/PC2 (one macro, used twice): the full ports (hub + AT32 OTGHS1), sink-only.  Rd 5.1k on both CC, the CC
+    clamp and the ESD, 2:1 VBUS_DET for the hub's VBUS_DET and the AT32's ADC, and the SMF5.0A at the connector."""
     block(n)
-    usb_c(f'VBUS_PC{n}', f'CC1_PC{n}', f'CC2_PC{n}', f'PC{n}_DP', f'PC{n}_DM')
-    R('5.1k', f'CC1_PC{n}', 'GND')                    # Rd: sink
-    R('5.1k', f'CC2_PC{n}', 'GND')
-    cc_tvs(f'CC1_PC{n}', f'CC2_PC{n}')
-    usblc6(f'PC{n}_DM', f'PC{n}_DP', f'VBUS_PC{n}')
-    C('1uF', f'VBUS_PC{n}')
-    R('100k', f'VBUS_PC{n}', f'VDET_PC{n}')           # 2:1 -> hub VBUS_DET and AT32 ADC
-    R('100k', f'VDET_PC{n}', 'GND')
-    vbus_tvs(f'VBUS_PC{n}')
+    p = f'PC{n}'
+    usb_c(f'VBUS_{p}', f'CC1_{p}', f'CC2_{p}', f'{p}_DP', f'{p}_DM')
+    R('5.1k', f'CC1_{p}', 'GND')                    # Rd: sink
+    R('5.1k', f'CC2_{p}', 'GND')
+    cc_tvs(f'CC1_{p}', f'CC2_{p}')
+    usblc6(f'{p}_DM', f'{p}_DP', f'VBUS_{p}')
+    C('1uF', f'VBUS_{p}')
+    R('100k', f'VBUS_{p}', f'VDET_{p}')              # 2:1 -> hub VBUS_DET and AT32 ADC
+    R('100k', f'VDET_{p}', 'GND')
+    vbus_tvs(f'VBUS_{p}')
 
-block(3)
-usb_c('VBUS_PWR', 'CC1_PWR', 'CC2_PWR', 'SVC_DP', 'SVC_DM')
-R('5.1k', 'CC1_PWR', 'GND')
-R('5.1k', 'CC2_PWR', 'GND')
-cc_tvs('CC1_PWR', 'CC2_PWR')
-usblc6('SVC_DM', 'SVC_DP', 'VBUS_PWR')               # no swap: see usblc6's note (rev 8, the two pairs on U301)
-C('1uF', 'VBUS_PWR')
-R('100k', 'VBUS_PWR', 'VSNS_PWR')                     # 5 V -> 1.6 V for the RP2354B ADC
-R('47k', 'VSNS_PWR', 'GND')
-vbus_tvs('VBUS_PWR')
 
-# ══ 4. Power path, 5 V and 3.3 V / 1.1 V rails ═════════════════════════════════
-block(4)
-# PC1/PC2 OR (0.20.0, 2026-11-30): a second TPS2121 instead of the LM66200 that rev 9 - 0.20.0 had here.  The LM66200's
-# inputs sat on the PC connectors' VBUS with 6 V absolute maximum, and nothing could keep them under it: the SMF5.0A only
-# starts to conduct at 6.4-7.07 V (9.2 V at 21.7 A), and a live VBUS hot-plugged through 0.5-2 uH of A-to-C cable rings
-# the pin to 6.7-7.9 V with the TVS, 6.8-9.3 V without it (ngspice, 5.25 V source, 0.1-0.3 ohm, the two 0402 1 uF at
-# 60 % of their value under bias).  Damping inside USB's 10 uF input limit got it no lower than 7.07 V.  The TPS2121 is
-# rated 24 V on IN1/IN2/OUT, so the same event leaves ~16 V of margin, and its OV comparators cut off a broken 9-20 V
-# source instead of burning the part.  Configured exactly like the main mux U402 (XCOMP, datasheet table 9-3): PR1 =
-# VBUS_PC1 x 10/32 against CP2 = VBUS_PC2 x 12/45, so PC1 (the spec's source) powers the board while it is above 0.853 x
-# PC2 (4.27 V against 5.0 V), PC2 otherwise or when PC1 is absent, with the 5 us fast switchover (CP2 >= VREF).  Not the
-# VCOMP mode ("the higher input wins", PR1 = CP2 = GND): its switchover takes 100 us and starts only once the falling
-# input is 0-600 mV below the other, where the LM66200's body diode carried the other PC at once - +5V would dip
-# ~0.8-1 V for a few hundred us when the powering PC goes away - and two near-equal PCs could swap back and forth on
-# their own cable drop (~0.3 V at 1 A).  ST is not needed (the RP2354B does not care which PC powers it).
-part('U', 'KVM:TPS2121RUX', 'TPS2121', 'CustomFootprints:TI_RUX0012A_VQFN-HR-12_2x2.5mm_P0.5mm',
-     {'7': 'VBUS_PC1', '2': 'VBUS_PC2', '1': 'VBUS_PCS', '8': 'VBUS_PCS', '6': 'PCS_PR1', '3': 'PCS_CP2',
-      '5': 'PCS_OV1', '4': 'PCS_OV2', '9': None, '10': 'PCS_ILM', '11': 'PCS_SS', '12': 'GND'},
-     lcsc='C485916', mpn='TPS2121RUXR')
-C('1uF', 'VBUS_PCS')
-# rev 9, 2026-10-26: one input capacitor *at each mux input*, which the datasheets ask for and rev 8 did not have -
-# the only 1 uF on VBUS_PC1/VBUS_PC2 sat at the port connector (measured 63.0 / 25.8 mm from the pins), and VBUS_PWR's
-# was at the service connector 19.7 mm away.  LM66200: "using an input capacitance (CIN) of 1 uF is sufficient";
-# TPS2121 reference schematics show 1 uF per input.  gen_pcb.py puts them beside their pin.
-C('1uF', 'VBUS_PC1')                                  # PC mux IN1 (pin 7)
-C('1uF', 'VBUS_PC2')                                  # PC mux IN2 (pin 2)
-part('U', 'KVM:TPS2121RUX', 'TPS2121', 'CustomFootprints:TI_RUX0012A_VQFN-HR-12_2x2.5mm_P0.5mm',
-     {'7': 'VBUS_PWR', '2': 'VBUS_PCS', '1': '+5V', '8': '+5V', '6': 'PR1', '3': 'CP2', '5': 'OV1', '4': 'OV2',
-      '9': 'PWR_ST', '10': 'ILM', '11': 'SS', '12': 'GND'}, lcsc='C485916', mpn='TPS2121RUXR')
-C('1uF', 'VBUS_PWR')                                  # TPS2121 IN1 (pin 7) input cap, at its pin: rev 9, was 19.7 mm
-C('1uF', 'VBUS_PCS')                                  # TPS2121 IN2 (pin 2) input cap, at its pin: was 6.8 mm
-# XCOMP priority (datasheet table 9-3): with a PC present CP2 > VREF, and OUT follows IN1 (PWR) while
-# PR1 > CP2, i.e. above VBUS_PWR = 4.0-4.5 V for a PC at 4.75-5.25 V, with the 5 us fast switchover.  Without a PC,
-# CP2 < VREF and PR1 alone selects IN1 above ~3.4 V.
-R('22k', 'VBUS_PWR', 'PR1')                           # PR1 = VBUS_PWR x 10/32
-R('10k', 'PR1', 'GND')
-R('100k', '+3V3', 'PWR_ST')
-R('47k', 'ILM', 'GND')                                # 65.2 / 47^0.861 = 2.4 A (44.2k: 2.0-3.0 A, datasheet)
-C('100nF', 'SS')                                      # ~0.8 V/ms: gentle inrush from a PC port
+def middle_port(n, addr_net, sink_gpio):
+    """PC3/PC4 (one macro, used twice): the middle ports - one macro for the two identical ports, mirroring the
+    left/right symmetry of the board.
+
+    The LINK block (0.20.0, block 18) reworked for the four-port layout (scratch/4USB.md section 3.2):
+    - a DRP CC controller (TUSB320LAI, I2C mode: ADDR wired, PORT floating = DRP): the RP2354B reads the advertised
+      current over I2C and forces the CC role (Try.SNK at boot, the role swap at discovery, the sink gate), and the
+      port is a normal DRP between those commands.
+    - an ID-gated eFuse (TPS259472A, back-to-back FETs): sources 0.71 A from +5V only while the port is attached as a
+      SOURCE (its ID low) - a box; a PC attached as a sink never gets 5 V out of this port.
+    - the AO3401A OV-off P-FET + 10k: pulls this port's mux OV pin over VREF while the port sources, so the TPS2121
+      never takes this port's own output back (the boxes' trick, section 3.2).
+    - the sink gate (BAT54WS + 10k from the AT32's sink GPIO, section 3.2): firmware forbids this port as a power
+      input; released or low = no effect, so a PC on a middle port can always power an unpowered KVM.
+    - the BAT54WS TUSB320 VDD from +5V (keeps ID high enough to turn the P-FET off), the 22k/5.1k OV divider and the
+      1 uF at the TPS2121 input.
+    """
+    block(n)
+    p = f'PC{n}'
+    usb_c(f'VBUS_{p}', f'CC1_{p}', f'CC2_{p}', f'{p}_DP', f'{p}_DM')
+    vbus_tvs(f'VBUS_{p}')
+    cc_tvs(f'CC1_{p}', f'CC2_{p}')
+    usblc6(f'{p}_DM', f'{p}_DP', f'VBUS_{p}')
+    C('1uF', f'VBUS_{p}')                             # input cap at the mux pin (rev 9)
+    # the TUSB320LAI's VBUS_DET series resistor (855-920k), from the eFuse output (VBUS_PCn)
+    R('910k', f'VBUS_{p}', f'VBUS_DET_{p}')
+    # CC controller: I2C mode (ADDR wired), PORT floating (DRP).  INT_N and SDA/SCL go to the RP2354B.
+    # the CC controller: I2C mode (ADDR wired), PORT floating = DRP.  I2C0 is a shared bus (SDA/SCL), and the INT_N
+    # lines wired-OR (open drain).  ADDR is wired high on PC3 and low on PC4 - separate I2C addresses.
+    part('U', 'KVM:TUSB320LAI', 'TUSB320LAI', 'CustomFootprints:Texas_RWB0012A_X2QFN-12-1.6x1.6mm_P0.4mm',
+         {'1': f'CC1_{p}', '2': f'CC2_{p}', '3': None, '4': f'VBUS_DET_{p}', '5': addr_net, '6': 'TC_INT_N',
+          '7': 'I2C0_SDA', '8': 'I2C0_SCL', '9': f'ID_{p}', '10': 'GND', '11': 'GND', '12': f'CC_VDD_{p}'},
+         lcsc='C132554', mpn='TUSB320LAIRWBR')
+    C('100nF', f'CC_VDD_{p}')                          # its VDD
+    R('100k', f'ID_{p}', f'CC_VDD_{p}')                # ID released (unattached) = FET on = eFuse off
+    # its supply: +5V through a BAT54WS (about 0.2 V at its ~0.1 mA) - the TUSB320LAI's recommended VDD is 2.7-5.0 V
+    # (6 V absolute) and +5V runs 5.0-5.25 V; PORT floating and the ID pull-up sit on the same rail
+    part('D', 'Device:D_Schottky', 'BAT54WS', 'Diode_SMD:D_SOD-323', {'1': f'CC_VDD_{p}', '2': '+5V'},
+         lcsc='C124205', mpn='BAT54WS-7-F')
+    # the eFuse: +5V -> VBUS_PCn, 0.71 A (4.7 kOhm ILM), 0.2 V/ms soft start, EN gated by ID (low ID = sourcing =
+    # eFuse on).  500 ns fast trip, auto-retry, OVCSEL open = its 5.7 V output clamp.
+    part('U', 'KVM:TPS259472ARPW', 'TPS259472A', 'CustomFootprints:TI_RPW0010A_VQFN-HR-10_2x2mm_P0.45mm',
+         {'5': '+5V', '6': f'VBUS_{p}', '1': f'EN_{p}', '2': None, '3': None, '4': None, '7': f'DVDT_{p}', '8': 'GND',
+          '9': f'ILM_{p}', '10': None}, lcsc='C3662789', mpn='TPS259472ARPWR')
+    C('1uF', '+5V')                                   # the eFuse's input cap
+    # The port's VBUS cap: 10 uF, no bulk (2026-12-08).  VBUS_PCn is a sink input as well: a PC plugging in charges
+    # whatever sits here with nothing in between - USB allows a sink 10 uF at attach (USB 2.0 7.2.4.1, Type-C
+    # cSnkBulk), and the 220 uF the LINK port had (it never sank power) took 1.1 mC from a live USB-A port and held
+    # VBUS for seconds after a detach (TUSB320 VBUS_THR 2.95-3.8 V, vSafe0V).  Sourcing to a box, the reservoir is
+    # +5V's 220 uF behind the eFuse (28 mOhm), and the box has its own 11 uF at the port and 220 uF behind its mux.
+    # With the two 1 uF at the connector and the mux pin: 12 uF nominal, about 6 uF at 5 V (X5R DC bias).
+    C('10uF', f'VBUS_{p}')
+    R('22k', '+5V', f'EN_{p}')                        # EN/UVLO divider: 1.2 V x 32/10 = 3.84 V rising
+    R('10k', f'EN_{p}', 'GND')
+    R('4.7k', f'ILM_{p}', 'GND')                      # 0.71 A limit
+    C('10nF', f'DVDT_{p}')                            # 0.2 V/ms soft start
+    part('Q', 'Transistor_FET:2N7002', '2N7002', SOT23, {'1': f'ID_{p}', '2': 'GND', '3': f'EN_{p}'},
+         lcsc='C8545', mpn='2N7002')                  # ID low = FET off = eFuse on
+    # the OV-off P-FET + 10k: pulls this port's OV node over VREF while the port sources
+    part('Q', 'Transistor_FET:AO3401A', 'AO3401A', 'Package_TO_SOT_SMD:SOT-23',
+         {'1': f'ID_{p}', '2': '+5V', '3': f'OV_OFF_{p}'}, lcsc='C15127', mpn='AO3401A')
+    R('10k', f'OV_OFF_{p}', f'OV_{p}')
+    # the sink gate: BAT54WS from the AT32's sink GPIO through 10k into the same OV node.  Anode (pin 2) on the GPIO,
+    # cathode (pin 1) towards the 10k: GPIO high = 3.0 V through 10k lifts OV to ~1.5 V (> VREF); GPIO low or released
+    # = the diode blocks and the 22k/5.1k divider alone sets the cut-off.  (Turned round, as first drawn, it never
+    # lifted OV, and a low GPIO pulled OV down: the port's cut-off rose from 5.6 V to ~7.5 V.)
+    part('D', 'Device:D_Schottky', 'BAT54WS', 'Diode_SMD:D_SOD-323', {'1': f'SINK_ON_{p}', '2': sink_gpio},
+         lcsc='C124205', mpn='BAT54WS-7-F')
+    R('10k', f'SINK_ON_{p}', f'OV_{p}')
+    # the OV divider on the TPS2121 input, and the 1 uF at the pin
+    R('22k', f'VBUS_{p}', f'OV_{p}')
+    R('5.1k', f'OV_{p}', 'GND')
+    return p
+
+
+for n in (1, 2):
+    pc_port(n)
+# PC3 (left): ADDR high = I2C address 0x67; PC4 (right): ADDR low = 0x47.  ADDR is a tri-level pin read against the
+# chip's own VDD (CC_VDD, ~4.8 V): high needs VDD - 0.3 V, mid is 0.28-0.56 x VDD, so +3V3 is in neither band and could
+# read as NC = GPIO mode, where SDA/SCL turn into open-drain outputs on the shared I2C0.  The datasheet: "ADDR pin
+# should be pulled up to VDD".  SINK_OFF is AT32's PB5 (pin 41) - free today (scratch/4USB.md section 3.7).
+middle_port(3, 'CC_VDD_PC3', 'SINK_OFF_PC3')
+middle_port(4, 'GND', 'SINK_OFF_PC4')
+# S_PC (block 4, behind PC4's ESD): the second TS3USB221.  Common pins are PC4's pair after the ESD; 1D (S low) is the
+# SVC link to S_RP; 2D (S high) is AT32 #2's OTGFS1 (PA12/PA11).  10k pull-down on PC4_SEL (GPIO1): low = recovery -
+# the RP2354B's ROM bootloader on PC4.  OE to GND: always on.
+part('U', 'KVM:TS3USB221', 'TS3USB221', 'Package_SON:Texas_DRC0010J',
+     {'10': '+3V3', '9': 'PC4_SEL', '6': 'GND', '5': 'GND',
+      '8': 'PC4_DP', '7': 'PC4_DM',                     # common: PC4's pair, after its ESD
+      '1': 'SVC_DP', '2': 'SVC_DM',                    # 1D (S low): the SVC link to S_RP
+      '3': 'AT2_FS_DP', '4': 'AT2_FS_DM'},              # 2D (S high): AT32 #2's OTGFS1
+     lcsc='C324071', mpn='TS3USB221DRCR')
+R('10k', 'PC4_SEL', 'GND')                              # low = recovery: S_PC and S_RP both default to 1D (PC4 <- RP2354B)
+C('100nF', '+3V3')                                      # S_PC's VCC (pin 10) bypass, as S_RP's
+
+# ══ 5. Power path: three TPS2121 in cascade, 3.3 V / 1.1 V rails ════════════════
+block(5)
+# Three TPS2121 in cascade (scratch/4USB.md section 3.5): the left pair takes PC1/PC3, the right pair PC2/PC4, and the
+# middle takes the two halves.  Every port goes through two stages, so a port's sink gate or its OV-off FET only
+# removes the port from its half mux, never the board's only source (the middle mux's other input still feeds the
+# rail).  All three sit in XCOMP mode (IN1 while > 0.853 x IN2), OV 22k/5.1k on every input, ILM 47k (2.4 A) on the
+# middle mux only.  The middle mux takes 5V_L/5V_R as inputs, so its OV dividers sit on those rails.
+def tps2121(ref, in1, in2, out, pr1_top, cp2_net, ov1, ov2, ilm, ss, st, ref_pref, cp2_pref=False):
+    """One TPS2121RUX: IN1 (pin 7), IN2 (pin 2), OUT (pins 1/8), PR1/CP2 (pins 6/3), OV1/OV2 (pins 5/4), ST (9), ILM (10),
+    SS (11), GND (12).  XCOMP: PR1 selected while PR1 > CP2, IN1 as the priority input."""
+    part('U', 'KVM:TPS2121RUX', 'TPS2121', 'CustomFootprints:TI_RUX0012A_VQFN-HR-12_2x2.5mm_P0.5mm',
+         {'7': in1, '2': in2, '1': out, '8': out, '6': pr1_top, '3': cp2_net, '5': ov1, '4': ov2,
+          '9': st, '10': ilm, '11': ss, '12': 'GND'}, lcsc='C485916', mpn='TPS2121RUXR')
+    return ref
+
+C('1uF', 'VBUS_PC1')                                  # U_L IN1 input cap, at its pin (rev 9)
+R('22k', 'VBUS_PC1', 'OV_PC1')
+R('5.1k', 'OV_PC1', 'GND')
+C('1uF', 'VBUS_PC3')                                  # U_L IN2 input cap
+C('1uF', 'VBUS_PC2')                                  # U_R IN1 input cap
+R('22k', 'VBUS_PC2', 'OV_PC2')
+R('5.1k', 'OV_PC2', 'GND')
+C('1uF', 'VBUS_PC4')                                  # U_R IN2 input cap
+# left mux U_L: PC1 (priority, PR1) over PC3 (CP2) -> 5V_L
+tps2121('U_L', 'VBUS_PC1', 'VBUS_PC3', '5V_L', 'L_PR1', 'L_CP2', 'OV_PC1', 'OV_PC3', 'L_ILM', 'L_SS', None, 'U_L')
+R('22k', 'VBUS_PC1', 'L_PR1')                          # PR1 = VBUS_PC1 x 10/32 (XCOMP priority while PR1 > CP2)
+R('10k', 'L_PR1', 'GND')
+R('33k', 'VBUS_PC3', 'L_CP2')                          # CP2 = VBUS_PC3 x 12/45: >= VREF (fast switchover) from 4.12 V
+R('12k', 'L_CP2', 'GND')
+# right mux U_R: PC2 (priority, PR1) over PC4 (CP2) -> 5V_R
+tps2121('U_R', 'VBUS_PC2', 'VBUS_PC4', '5V_R', 'R_PR1', 'R_CP2', 'OV_PC2', 'OV_PC4', 'R_ILM', 'R_SS', None, 'U_R')
+R('22k', 'VBUS_PC2', 'R_PR1')                          # PR1 = VBUS_PC2 x 10/32
+R('10k', 'R_PR1', 'GND')
+R('33k', 'VBUS_PC4', 'R_CP2')                          # CP2 = VBUS_PC4 x 12/45: >= VREF from 4.12 V
+R('12k', 'R_CP2', 'GND')
+C('1uF', '5V_L')                                       # U_M IN1 input cap, at its pin
+C('1uF', '5V_R')                                       # U_M IN2 input cap
+# middle mux U_M: 5V_L (priority) over 5V_R -> +5V
+tps2121('U_M', '5V_L', '5V_R', '+5V', 'M_PR1', 'M_CP2', 'OV_5VL', 'OV_5VR', 'M_ILM', 'M_SS', 'ST_M', 'U_M')
+R('22k', '5V_L', 'M_PR1')                              # PR1 = 5V_L x 10/32
+R('10k', 'M_PR1', 'GND')
+R('33k', '5V_R', 'M_CP2')                              # CP2 = 5V_R x 12/45: >= VREF (fast switchover) from 4.12 V
+R('12k', 'M_CP2', 'GND')
+C('1uF', '5V_L')                                       # U_L's OUT bypass, at its pins (datasheet 11: IN1/IN2/OUT each)
+# the preference GPIO rides into each mux's CP2 node through 1k, three-state (high = IN2, low = IN1, released = automatic)
+R('1k', 'PMUX_L', 'L_CP2')
+R('1k', 'PMUX_R', 'R_CP2')
+R('1k', 'PMUX_M', 'M_CP2')
+C('1uF', '+5V')
 C('22uF', '+5V')
 C('22uF', '+5V')
 C('100nF', '+5V')
+R('47k', 'M_ILM', 'GND')                               # 65.2 / 47^0.861 = 2.4 A limit (middle mux only)
+C('100nF', 'M_SS')                                     # ~0.8 V/ms: gentle inrush from a PC port
+R('47k', 'L_ILM', 'GND')                               # the half muxes: same 2.4 A values
+C('100nF', 'L_SS')
+R('47k', 'R_ILM', 'GND')
+C('100nF', 'R_SS')
+R('22k', '5V_L', 'OV_5VL')                             # OV cut-off on the half-rails, behind the port OV pins
+R('5.1k', 'OV_5VL', 'GND')
+R('22k', '5V_R', 'OV_5VR')
+R('5.1k', 'OV_5VR', 'GND')
+# the +5V bulk: hold-up through the switchover, and the buffer that each front port's inrush is drawn from
+CP('+5V')
+C('10uF', '+5V')
 part('U', 'Regulator_Switching:TLV62569DBV', 'TLV62569', SOT235,
      {'4': '+5V', '1': '+5V', '2': 'GND', '3': 'SW_3V3', '5': 'FB_3V3'}, lcsc='C141836', mpn='TLV62569DBVR')
 part('L', 'Device:L', '2.2uH', 'Inductor_SMD:L_Sunlord_SWPA3015S', {'1': 'SW_3V3', '2': '+3V3'},
      lcsc='C43389', mpn='SWPA3015S2R2MT')
 R('100k', '+3V3', 'FB_3V3')                           # 0.6 V * (1 + 100k/22k) = 3.33 V
 R('22k', 'FB_3V3', 'GND')
-C('10uF', '+5V')
 C('22uF', '+3V3')
 C('22uF', '+3V3')
 part('U', 'Regulator_Linear:TLV73311PDBV', 'TLV73311', SOT235,
      {'1': '+3V3', '3': '+3V3', '2': 'GND', '4': None, '5': '+1V1'}, lcsc='C2865431', mpn='TLV73311PDBVR')
 C('1uF', '+3V3')
 C('1uF', '+1V1')
-R('33k', 'VBUS_PCS', 'CP2')                           # CP2 = VBUS_PCS x 12/45: 1.25-1.4 V with a PC (VREF <= 1.1 V)
-R('12k', 'CP2', 'GND')
-# OV cut-off at VREF x 27.1/5.1 on every TPS2121 input (0.20.0): VREF rises at 1.01-1.10 V, so 5.37-5.85 V (5.28-5.94 V
-# with 1 % resistors) - above USB 2.0's 5.25 V, and under the 6 V the parts on +5V take (TLV62569, TPS25947 EN via its
-# divider).  Up to 0.20.0's first draft 47k/10k: 5.76-6.27 V, which let up to 6.27 V through.  The price: a source at the
-# top of USB-C's vSafe5V (5.4-5.5 V) can be refused by an unlucky part, and the board then runs from the other input.
-R('22k', 'VBUS_PWR', 'OV1')
-R('5.1k', 'OV1', 'GND')
-R('22k', 'VBUS_PCS', 'OV2')                           # behind the PC mux, whose own OV1/OV2 cut first
-R('5.1k', 'OV2', 'GND')
-# +5 V bulk: hold-up through the switchover, and the buffer that each front port's inrush (TPS2553 soft start into its
-# 150 uF) is drawn from.  0.20.0 inrush check (ngspice): with 150 uF here instead, +5V dipped to 3.49 V instead of 3.78 V
-# on a 0.9 A PC port, so this one keeps its 220 uF.
-CP('+5V')
-# the PC mux (U401): the main mux's values throughout - OV dividers, 2.4 A limit, 100 nF soft start (its settling time
-# tSET also rides out the contact bounce of a PC cable being plugged in), PR1 / CP2 dividers
-R('22k', 'VBUS_PC1', 'PCS_OV1')
-R('5.1k', 'PCS_OV1', 'GND')
-R('22k', 'VBUS_PC2', 'PCS_OV2')
-R('5.1k', 'PCS_OV2', 'GND')
-R('47k', 'PCS_ILM', 'GND')
-C('100nF', 'PCS_SS')
-R('22k', 'VBUS_PC1', 'PCS_PR1')                       # PR1 = VBUS_PC1 x 10/32
-R('10k', 'PCS_PR1', 'GND')
-R('33k', 'VBUS_PC2', 'PCS_CP2')                       # CP2 = VBUS_PC2 x 12/45: >= VREF (fast switchover) from 4.12 V
-R('12k', 'PCS_CP2', 'GND')
+C('1uF', '5V_R')                                       # U_R's OUT bypass (5V_L has U_L's above); last in the block,
+#                                                        so the block's other references stay put
 
-# ══ 5. RP2354B: host, switching logic ══════════════════════════════════════════
-block(5)
+# ══ 6. RP2354B: host, switching logic ══════════════════════════════════════════
+block(6)
 GPIO = {
     # SPI0 -> AT32F405 #1 (left), SPI1 -> AT32F405 #2 (right)
     16: 'AT1_MISO', 17: 'AT1_CS', 18: 'AT1_SCK', 19: 'AT1_MOSI', 12: 'AT1_IRQ', 13: 'AT1_NRST', 14: 'AT1_BOOT0',
@@ -286,28 +371,25 @@ GPIO = {
     2: 'HUB0_RST', 3: 'HUB0_VBUS',
     # PC hub resets, shared open-drain with the AT32s: the RP2354B holds a hub in reset while it flashes its AT32
     6: 'HUB1_RST', 35: 'HUB2_RST',
-    # user interface, service port, power status; CC ADC inputs behind 10 k series resistors (not 5 V tolerant)
-    15: 'LED_DATA', 11: 'KEY', 0: 'SVC_SEL', 1: 'PWR_ST',
-    40: 'VSNS_PWR', 41: 'RP_CC1', 42: 'RP_CC2',
-    36: 'DBG_TX',                                              # UART1 TX -> spare pin of the SWD pads
-    # Bluetooth LE coprocessor (0.16.0, block 16): UART0 on GPIO28/29 (UART0 TX/RX in the RP2350's function table),
-    # two of the four free pins on the south side, the one facing the module.  Two wires, not four: the module's
-    # BOOT strap (IO9) shares the RP2354B's TX line, and its EN had only its RC until 0.18.0.  The planned via fan-out
-    # of pins 38/39 (GPIO30/31) sits on Hub-0's Mouse pair's corner under the RP2354B, and without vias their lines
-    # cut the crystal's off (first full runs of 0.16.0: "PAIR FAIL H0_MS ... blocked by ['ESP_EN']", then RP_XIN
-    # unrouted).  Boards 0.12-0.15 leave GPIO28/29 unconnected, and a 0.16.0 board can go without the module: the
-    # firmware reads GPIO29 with its pull-down on, and only the module's TXD0, idling high, lifts it (software.md 4.13)
+    # user interface and the two switches: GPIO0 = SVC_SEL (S_RP SEL, low = recovery, §3.4), GPIO1 = PC4_SEL
+    # (S_PC SEL, low = recovery).  Both are pulled down 10k (E2's pull-up is gone); 10k wins against the RP2350's
+    # own 36-113 kOhm pad pull-down, so the recovery path is unconditional at reset.
+    15: 'LED_DATA', 11: 'KEY', 0: 'SVC_SEL', 1: 'PC4_SEL',
+    # I2C0 to both TUSB320LAI (3V3 pull-ups): the CC role, the advertised current and the runtime role swap of §3.3.
+    # UART1 is gone (the LINK and its GPIO36/4/5 conflict are gone with it); GPIO36 stays UART1 TX for the SWD tag.
+    4: 'I2C0_SDA', 5: 'I2C0_SCL',
+    # both TUSB320 INT_N lines, wired-OR (open drain): one pin for the RP2354B to wake from CC events
+    7: 'TC_INT_N',
+    40: 'VSNS_5V',                                     # ADC: +5V x 47/147 - the sag warning measures the rail, not one port
+    41: 'PMUX_M',                                     # middle mux CP2 preference (three-state)
+    42: 'ST_M',                                       # spare ADC, used as the middle mux's ST (active low)
+    36: 'DBG_TX',                                    # UART1 TX -> spare pin of the SWD pads
+    # PMUX_L / PMUX_R: the half muxes' CP2 preference (three-state), 3V3 pads, pulled down at reset like everything else
+    30: 'PMUX_L', 31: 'PMUX_R',
+    # Bluetooth LE coprocessor (0.16.0, block 17): UART0 on GPIO28/29 (UART0 TX/RX in the RP2350's function table)
     28: 'ESP_RXD', 29: 'ESP_TXD',
-    # 0.18.0: GPIO9 to the module's EN through 1 k (block 16), driven low only (open drain): the RP2354B resets a
-    # module that hangs, or a blank one with its BOOT strap held low by a UART break, which gets it into its ROM at once.
-    # Before, the firmware could only wait for a restart the module makes by itself.  GPIO9 (pin 7, west side, free
-    # pins either side), not GPIO30/31 beside the UART: seeded from 0.17.0, pin 38's line found no way out under the
-    # crystal's B.Cu run, and re-laying the south row's lines with it (UART, OT_EN, RUN, SWD, six orders and worker
-    # counts) always left one of them unrouted (2026-11-14).
     9: 'ESP_RST',
-    # 0.20.0: GPIO4/5 are UART1 TX/RX for the rear USB-C LINK connector (block 18): through the THVD1406 the D pin
-    # drives the RS-485 bus and the receiver follows it, so no direction GPIO is needed.  GPIO7 (pin 4) is left unused.
-    4: 'LINK_TX', 5: 'LINK_RX', 8: 'A1_EN', 10: 'A1_FLT',
+    8: 'A1_EN', 10: 'A1_FLT',
 }
 rp = {'81': 'GND'}
 rp_pins = {  # QFN-80 pin -> GPIO number
@@ -346,52 +428,32 @@ part('J', 'Connector:Conn_ARM_SWD_TagConnect_TC2030-NL', 'SWD RP2354B',
 for net in ('AT1_BOOT0', 'AT2_BOOT0'):                         # AT32 boots from flash unless the RP2354B says so
     R('10k', net, 'GND')
 R('100k', 'HUB0_VBUS', 'GND')
-R('10k', 'SVC_SEL', '+3V3')                                   # blank RP2354B: USB goes to the service port (SEL = 01 =
-#                                                             USB2, which carries the service connector since rev 8)
-# ERRATA E2 (hardware/errata.md), fixed in 0.17.0: rev 8 - 0.16.0 had 100k here.  The RP2350 holds its own pad
-# pull-down on GPIO0 at reset and in the boot ROM (36-113k at 3.3 V, datasheet §14.9.4 Table 1683), so 100k left SEL0 at
-# 0.87-1.75 V against the switch's 1.3 V V_IH: the service port stayed on Hub-0.  10k gives SEL0 >= 2.58 V with the
-# strongest pull-down, and the firmware still drives it low with 0.33 mA (Hub-0 for normalized and mirrored ports).
-R('10k', 'CC1_PWR', 'RP_CC1')                                  # CC can see 5 V (bent contact, bad cable)
-R('10k', 'CC2_PWR', 'RP_CC2')
+# the sag warning ADC (GPIO40): +5V x 47/147, 1.68 V at 5.25 V, 1.87 V at the 5.85 V OV cut-off
+R('100k', '+5V', 'VSNS_5V')
+R('47k', 'VSNS_5V', 'GND')
+# the TUSB320LAI I2C: 3V3 pull-ups (the I2C pins accept 1.65-3.6 V while VDD is 5 V), and the wired-OR int line
+R('4.7k', 'I2C0_SDA', '+3V3')
+R('4.7k', 'I2C0_SCL', '+3V3')
+R('4.7k', 'TC_INT_N', '+3V3')
+R('10k', 'ST_M', '+3V3')                                        # U_M's ST (open drain): the datasheet's 6-20 kOhm pull-up
 
-# ══ 6. Service switch: RP2354B USB -> PWR/SERVICE port (SEL=00) or Hub-0 (SEL=01) ════
-block(6)
-# Rev 8: the same 1:3 part as the three front-port switches.  One switch type in the BOM - and the reason it matters,
-# the TS3USB3031 puts *every* differential pair on adjacent pins (D+ 11 / D- 10, USB1 3/4, USB2 5/6, MHL 7/8), where the
-# TS3USB30E it replaces puts each pair on opposite rows of its TSSOP (D1 2/8, D2 3/7, D 4/6, 4.3 mm apart).  That
-# straddling pinout is what forced the router's hand-built svc_breakout() (a via beside each row, both lines converging
-# under the body); with this part every USB pair here is an ordinary pad-to-pad pair.
-# Channel assignment (rev 8, third pass - measured, see tools/route.py pair_links): the service connector on USB2, Hub-0's
-# full-speed upstream on USB1, **MHL left unused** (on purpose: only it is specified at 1.5-3.3 V
-# signal levels, and a hub upstream does not belong there while a proper USB channel is free).
-# ERRATA E1 (hardware/errata.md), fixed in 0.14.0: boards 0.8-0.12 crossed D+/D- between the RP2354B and Hub-0 here.
-# The switch is passive, but its common D+ (11) switches to the *plus* pin of every channel and D- (10) to the minus
-# pins (datasheet Table 6-1).  Rev 8 put RP_DM on the common D+ pin and SVC_DM on USB2+, so that neither pair had to
-# cross over on its way to the switch, and left USB1 straight - which crossed Hub-0's pair.  0.13.0 (designed, never
-# ordered) swapped USB1 as well, which left every pair pin of the part carrying the other line's name.
-# Since 0.14.0 (2026-11-06) every pin carries its own line, as the datasheet names it: D+ 11 = RP_DP,
-# USB1+ 3 = H0_UP_DP, USB2+ 5 = SVC_DP.  The crossings that rev 8 avoided are in copper instead, one twist in each pair:
-# - the RP pair: the RP2354B's own D+ pin 67 is west of its D- pin 66, so the pair arrives with D+ on the wrong side;
-# - the service pair: the service ESD U301 has D+ on the pad west of D-, the same.
-# A twist at one end of the link does not fit at either: measured in rev 8, the service pair's A-end via lands in the
-# USB1 terminal's reserved corridor 0.8 mm away ("no pair path ... (0,380,1200)", then "lines only -0.190 mm apart"),
-# and the RP pair's ends are the 27R resistors and a point 1.6 mm west of the port's escape.  0.14.0 was therefore
-# routed from 0.12.0 (route.py --seed, seed_twist); since 0.15.0 both links put the twist inside their own run
-# (route.py pair_links: twist_at='run'), so the board routes from scratch.  check_netlist.py checks every switch
-# channel.
-part('U', 'KVM:TS3USB3031', 'TS3USB3031', 'Package_DFN_QFN:Texas_RMG0012A_WQFN-12_1.8x1.8mm_P0.4mm',
-     {'12': '+3V3', '9': 'GND', '1': 'SVC_SEL', '2': 'SVC_SEL1',
-      '11': 'RP_DP', '10': 'RP_DM',                    # common port: the RP2354B, behind its 27R series resistors
-      '3': 'H0_UP_DP', '4': 'H0_UP_DM',                # USB1: Hub-0's upstream port (full speed)
-      '5': 'SVC_DP', '6': 'SVC_DM',                    # USB2: the service connector
-      '7': None, '8': None},                           # MHL: unused (it carries no HS channel, so it stays free)
-     lcsc='C2652459', mpn='TS3USB3031RMGR')
-R('100k', 'SVC_SEL1', 'GND')                           # SEL1 low: SEL0 alone picks USB1 (00) or USB2 (01)
+# ══ 7. Service switch (S_RP): RP2354B USB -> Hub-0 (S high) or PC4 (recovery, S low) ════
+block(7)
+# Two TS3USB221 in cascade (scratch/4USB.md section 3.4): S_PC (block 4, behind PC4) and S_RP (this block).  S_RP's
+# common pins are the RP2354B's USB, its 1D the SVC link to S_PC, its 2D Hub-0's upstream.  10k pull-down on the S
+# pin (GPIO0, SVC_SEL): low = recovery - the RP2354B's ROM bootloader lands on PC4, with nothing to win against (E2's
+# pull-up is gone).  OE to GND: the switch is always on.
+part('U', 'KVM:TS3USB221', 'TS3USB221', 'Package_SON:Texas_DRC0010J',
+     {'10': '+3V3', '9': 'SVC_SEL', '6': 'GND', '5': 'GND',
+      '8': 'RP_DP', '7': 'RP_DM',                     # common: the RP2354B, behind its 27R series resistors
+      '1': 'SVC_DP', '2': 'SVC_DM',                   # 1D (S low): the SVC link to S_PC
+      '3': 'H0_UP_DP', '4': 'H0_UP_DM'},              # 2D (S high): Hub-0's upstream
+     lcsc='C324071', mpn='TS3USB221DRCR')
+R('10k', 'SVC_SEL', 'GND')                            # low = recovery (E2's pull-up is gone; the RP2350's pad pull-down agrees)
 C('100nF', '+3V3')
 
 
-# ══ 7-9. Hubs: Hub-0 (KVM host side, runs at FS), Hub-1 (PC1), Hub-2 (PC2) ════
+# ══ 8-10. Hubs: Hub-0 (KVM host side, runs at FS, front USB-A ports), Hub-1 (PC1), Hub-2 (PC2) ════
 def hub(h, up, ds, vbus_det, rst, non_rem_port1):
     """USB2514B, strap-configured (CFG_SEL = 00): self-powered, straps enabled."""
     pins = {'30': up[1], '31': up[0], '37': 'GND', '11': 'GND',
@@ -419,8 +481,8 @@ def hub(h, up, ds, vbus_det, rst, non_rem_port1):
     C('100nF', rst)
 
 
-block(7)
-# Port 4 is the Aux 1 front port since 0.19.0 (block 17): straight to its USB-A through the port's ESD, no switch - the
+block(8)
+# Port 4 is the Aux 1 front port since 0.19.0 (block 18): straight to its USB-A through the port's ESD, no switch - the
 # PC hubs have no fifth port for a passthrough.  Up to 0.18.0 it was unused, D+/D- strapped high (R707/R708).
 hub(0, ('H0_UP_DP', 'H0_UP_DM'),
     [('H0_KB_DP', 'H0_KB_DM'), ('H0_MS_DP', 'H0_MS_DM'), ('H0_A2_DP', 'H0_A2_DM'), ('A1_DP', 'A1_DM')],
@@ -429,15 +491,20 @@ hub(0, ('H0_UP_DP', 'H0_UP_DM'),
 # ports facing south).  AT32 #1 sits right of Hub-1 -> port 4 (east end); AT32 #2 sits left of Hub-2 -> port 1
 # (west end, non-removable).  The strap can only mark port 1; the flag only affects the hub descriptor.
 for n, at_port in ((1, 4), (2, 1)):
-    block(7 + n)
+    block(8 + n)
     fronts = [(f'H{n}_{p}_DP', f'H{n}_{p}_DM') for p in ('KB', 'MS', 'A2')]
     at = (f'H{n}_AT_DP', f'H{n}_AT_DM')
     hub(n, (f'PC{n}_DP', f'PC{n}_DM'), fronts + [at] if at_port == 4 else [at] + fronts,
         f'VDET_PC{n}', f'HUB{n}_RST', at_port == 1)
 
-# ══ 10-11. AT32F405 #1 / #2: the HS devices each PC sees ═══════════════════════
+# ══ 11-12. AT32F405 #1 / #2: the HS devices each PC sees ═══════════════════════
 for n in (1, 2):
-    block(9 + n)
+    block(11 + n - 1)
+    # OTGFS1: PA11/PA12 (pins 32/33), D- / D+ to the middle port.  NC today (design.md section 12); the board 0.21.0
+    # gives it a home (scratch/4USB.md section 3.7).  AT1: AT32 #1 drives PC3 directly (no switch); AT2: S_PC's 2D.
+    # SINK_OFF: PB5 (pin 41), the port's sink gate - the AT32 drives the middle port's sink gate (section 3.2).
+    fs_dm = f'PC{n + 2}_DM' if n == 1 else 'AT2_FS_DM'
+    fs_dp = f'PC{n + 2}_DP' if n == 1 else 'AT2_FS_DP'
     at = {str(p): None for p in range(1, 49)}
     at.update({'1': '+3V3', '28': '+3V3', '48': '+3V3', '9': '+3V3', '8': 'GND', '23': 'GND', '47': 'GND',
                '5': f'AT{n}_XI', '6': f'AT{n}_XO', '7': f'AT{n}_NRST', '44': f'AT{n}_BOOT0',
@@ -445,7 +512,8 @@ for n in (1, 2):
                '14': f'AT{n}_CS', '15': f'AT{n}_SCK', '16': f'AT{n}_MISO', '17': f'AT{n}_MOSI',
                '22': f'AT{n}_IRQ', '19': f'HUB{n}_RST',
                '10': f'VDET_PC{n}', '11': f'AT{n}_CC1', '18': f'AT{n}_CC2',
-               '34': f'AT{n}_SWDIO', '37': f'AT{n}_SWCLK', '2': f'AT{n}_ROLE'})
+               '34': f'AT{n}_SWDIO', '37': f'AT{n}_SWCLK', '2': f'AT{n}_ROLE',
+               '32': fs_dm, '33': fs_dp, '41': f'SINK_OFF_PC{n + 2}'})
     part('U', 'KVM:AT32F405CCT7', 'AT32F405CCT7', 'Package_QFP:LQFP-48_7x7mm_P0.5mm', at,
          lcsc='C47115471', mpn='AT32F405CCT7')
     decouple('+3V3', '100nF', '100nF', '100nF', '100nF', '4.7uF', '1uF')   # 3x VDD, VDDA (+1 uF)
@@ -460,10 +528,10 @@ for n in (1, 2):
     R('10k', f'CC1_PC{n}', f'AT{n}_CC1')              # CC ADC inputs: FTa pins are not 5 V tolerant in analog mode
     R('10k', f'CC2_PC{n}', f'AT{n}_CC2')
 
-# ══ 12-14. Front ports: USB-A, ESD, 1:3 router, current-limited VBUS ═══════════
-# Aux 2 (block 14, nets A2_*) was the Other port (OT_*) up to 0.18.0; the new port without a router is Aux 1 (block 17).
+# ══ 13-15. Front ports: USB-A, ESD, 1:3 router, current-limited VBUS ═══════════
+# Aux 2 (block 15, nets A2_*) was the Other port (OT_*) up to 0.18.0; the new port without a router is Aux 1 (block 18).
 for k, (p, label) in enumerate([('KB', 'Keyboard'), ('MS', 'Mouse'), ('A2', 'Aux 2')]):
-    block(12 + k)
+    block(13 + k)
     part('J', 'Connector:USB_A', f'USB-A {label}', 'Connector_USB:USB_A_Molex_67643_Horizontal',
          {'1': f'VBUS_{p}', '2': f'{p}_DM', '3': f'{p}_DP', '4': 'GND', 'SH': 'GND'}, lcsc='C2798029', mpn='676430910')
     usblc6(f'{p}_DM', f'{p}_DP', f'VBUS_{p}')
@@ -495,8 +563,8 @@ for k, (p, label) in enumerate([('KB', 'Keyboard'), ('MS', 'Mouse'), ('A2', 'Aux
     # instead of 220 uF keeps +5V at 3.78 V instead of 3.12 V even on a 0.9 A PC port.
     CP(f'VBUS_{p}', uf=150)
 
-# ══ 15. MX key, status LEDs ═══════════════════════════════════════════════════
-block(15)
+# ══ 16. MX key, status LEDs ═══════════════════════════════════════════════════
+block(16)
 # assembled by JLC with everything else (the board is double-sided assembly anyway, since 2026-10-27): the hot-swap
 # socket for the MX switch (bottom side; the switch itself is plugged in afterwards) and the reverse-mount RGB LED
 # that shines up into the switch (bottom side, through a cut-out).  Socket: HanElectricity CPG151101S11-2, the
@@ -522,8 +590,8 @@ for k, name in enumerate(LED_NAMES):
 for k in range(4):
     part('H', 'Mechanical:MountingHole', 'M3', 'MountingHole:MountingHole_3.2mm_M3', {}, in_bom=False)
 
-# ══ 16. Bluetooth coprocessor: ESP32-MINI-1 (0.19.0, fitted on the BT variant only) ══════════════════════════════════
-block(16)
+# ══ 17. Bluetooth coprocessor: ESP32-MINI-1 (0.19.0, fitted on the BT variant only) ══════════════════════════════════
+block(17)
 fit('BT')
 # Bluetooth Classic and LE keyboards, mice and pads, and Bluetooth LE hosts (design.md 16).  0.16.0-0.18.0 had an
 # ESP32-C3-MINI-1 here (LE only); the original ESP32 is the one chip that also does Classic (the 5-series pad), and the
@@ -533,15 +601,15 @@ fit('BT')
 # Strapping (datasheet section 4): IO0 low at reset = UART download, high (its own pull-up) = boot from flash; IO2 must be
 # low or floating for the download (internal pull-down: left open); MTDI (IO12) low = 3.3 V flash (internal pull-down:
 # left open); MTDO (IO15) and IO5 keep their pull-ups (the ROM logs on TXD0, which the RP2354B reads past).
-# IO0 is on ESP_RXD, as the ESP32-C3's IO9 was (software.md 4.13): the line idles high (the UART's idle level, and R1602
+# IO0 is on ESP_RXD, as the ESP32-C3's IO9 was (software.md 4.13): the line idles high (the UART's idle level, and R1702
 # before the RP2354B drives it), so the module boots its firmware; the RP2354B holds it low (a UART break) across a reset
 # on EN to get the ROM bootloader.  After reset IO0 is only an input the firmware never drives.
 # EN: Espressif's RC (datasheet figure 10, R1 / C3: 10 k / 1 uF) for power-on, and the RP2354B's GPIO9 (ESP_RST) through
 # 1 k: driven low, EN sits at 0.3 V, and the pin's current stays at 3.3 mA while it empties the 1 uF (1 ms).
 # The RP2354B's pads come out of reset with a pull-down, 36-113 k at 3.3 V (RP2350 datasheet, pad table), which the
 # firmware turns off at the start of main.  Until then (its boot ROM, BOOTSEL, a debugger holding it in reset) EN sits at
-# 2.60-2.98 V against the 10 k + 1 k, and IO0 at 2.93-3.17 V against R1602 (5.1 k with the chip's own ~45 k pull-up),
-# both above the ESP32's high level (0.75 x VDD = 2.48 V).  Without R1602, IO0 would sit near 1.5 V while the RP2354B
+# 2.60-2.98 V against the 10 k + 1 k, and IO0 at 2.93-3.17 V against R1702 (5.1 k with the chip's own ~45 k pull-up),
+# both above the ESP32's high level (0.75 x VDD = 2.48 V).  Without R1702, IO0 would sit near 1.5 V while the RP2354B
 # boots, and the module could start in its ROM.
 # Power: 3.3 V from the TLV62569, with Espressif's 22 uF + 100 nF at the 3V3 pad (datasheet figure 10).  The firmware
 # runs Bluetooth only; the module's worst case is Wi-Fi's 379 mA (table 16).  Budget: design.md 6.1.
@@ -563,8 +631,8 @@ fit(None)
 # firmware can put a UART's TX there; the ESP32-C3 had its log on IO3)
 part('TP', 'Connector:TestPoint', 'ESP LOG', 'TestPoint:TestPoint_Pad_D1.0mm', {'1': 'ESP_LOG'}, in_bom=False)
 
-# ══ 17. Front port: Aux 1 (0.19.0) - USB-A, ESD, current-limited VBUS, on Hub-0's port 4 ═══════════════════════════════
-block(17)
+# ══ 18. Front port: Aux 1 (0.19.0) - USB-A, ESD, current-limited VBUS, on Hub-0's port 4 ═══════════════════════════════
+block(18)
 # Normalized and mirrored only (design.md 4): its lines go straight to Hub-0's fourth port through the ESD, with no
 # 1:3 router - each PC hub has one port to its AT32F405 and three to the other routers, none left for a passthrough.
 # The same power switch, limit and bulk as the other three ports.
@@ -578,98 +646,31 @@ C('1uF', '+5V')
 R('22k', 'A1_ILIM', 'GND')                            # ~1.18 A, the same as the other three ports
 R('10k', '+3V3', 'A1_FLT')
 R('100k', 'A1_EN', 'GND')                             # port unpowered until firmware enables it
-CP('VBUS_A1', uf=150)                                 # >= 120 uF per port (USB 2.0 7.2.4.1): see block 12-14
+CP('VBUS_A1', uf=150)                                 # >= 120 uF per port (USB 2.0 7.2.4.1): see block 13-15
 
-# ══ 18. Rear USB-C LINK (0.20.0): RS-485 bus + 5 V feed to the extension boxes ══════════════════════════════════
-block(18)
-# The desk KVM's one LINK port, next to PC1: a standard USB-C receptacle carrying the RS-485 bus and the 5 V feed to
-# the extension boxes (extensions_plan.md §2).  D+ (A6/B6) is RS-485 A and D- (A7/B7) is RS-485 B, both shorted across
-# the A/B rows for cable reversibility.
-# CC (2026-12-02, scratch/analysis.md 2.2): a TUSB320LAI in DFP-only mode (PORT tied to its VDD = +5V, ADDR open = GPIO
-# mode) puts Rp on CC1/CC2, and the LINK's VBUS is on only while a sink is attached.  Before 2026-12-02 the CC
-# pins were open and LINK_5V was always on, so a PC or laptop plugged in by mistake had 5 V pushed into its own VBUS
-# (the eFuse only blocks current back into +5V).  Its ID (open drain, low = attached as source) holds a 2N7002's gate
-# low; while ID is released, the 100k pull-up turns the FET on and it shorts the eFuse's EN/UVLO divider to GND.  A box
-# presents Rd on its port (dead-battery Rd while unpowered, its DRP's sink phase while powered), so the KVM attaches
-# after tCCDebounce (100-200 ms) and switches LINK_5V on; the box's TUSB320LAI attaches as a sink there, its ID stays high
-# and its TPS2552 off, as before.  A source-only PC port (Rp against Rp) never attaches, so it never gets 5 V.  A charger
-# never negotiates 9-20 V either: there is no PD on this port.
-# VBUS (0.20.0, 2026-11-30): fed forward through a TPS259472A eFuse (back-to-back FETs), not the LM66100 of the first
-# draft, and still the one port that stays on without a firmware switch.  The LM66100 had 6 V absolute maximum on the
-# pin facing the connector, no current limit (a shorted cable or box pulled +5V into the main mux's 2.4 A limit and the
-# KVM down), and with CE on VOUT it let 0.5-1 A flow back from an adapter at the end of the chain before it opened.  The
-# TPS25947: OUT rated min(28 V, VIN + 21 V); reverse blocking by voltage (off within 1 us once OUT is 22-36 mV above IN);
-# 4.7 kOhm on ILM = 0.71 A (3.33 A*kOhm / RILM; the boxes draw well under 0.5 A), 500 ns fast trip, auto-retry;
-# OVCSEL open = its 5.7 V output clamp (5.25-6.2 V) for the boxes; PG/PGTH/ITIMER open (datasheet test conditions);
-# 10 nF on dVdt = 0.2 V/ms, so the LINK_5V bulk charges with ~44 mA.  EN/UVLO through 22k/10k: on above 3.8 V, off below
-# 3.5 V, and the pin stays under its 5 V rating with +5V at the OV limit (5.85 V -> 1.83 V).
-# RS-485: a THVD1406 auto-direction transceiver (RE/SHDN tied high).  D low drives the bus low (A < B); D high drives it
-# high for t_auto-dir and then lets go, the bias holding the idle state; the receiver output R is high-impedance while D
-# is low and for t_auto-dir after it rises (datasheet tables 8-1 / 8-2), so the RP2354B does not hear itself.  One GPIO
-# pair (GPIO4/5, UART1 TX/RX), no DE GPIO.  The bus is half duplex and answered: the boxes reply (discovery by chip ID),
-# and their own THVD1406s turn round the same way.  Pull-ups (0.20.0): LINK_TX 10k, because the RP2354B's pads come out
-# of reset with a 36-113 kOhm pull-down (the firmware leaves GPIO4/5 on it): without it, D sat low and the transceiver
-# drove the whole chain low during reset, BOOTSEL and any firmware that does not use the LINK (10k: >= 2.58 V against
-# D's 2.0 V V_IH).  LINK_RX 10k: R floats whenever the transceiver itself transmits.
-# The transceiver's built-in ±16 V bus-fault tolerance and ±12 kV IEC contact ESD protection mean no TVS/ESD on the
-# A/B lines.  A mild 2.2 kΩ bias pair (A to +3V3, B to GND) holds the idle bus high at the desk KVM; no 120 ohm
-# terminator - a few metres of cable at <= 500 kbit/s are far shorter than the driver's edges.
-usb_c('LINK_5V', 'LINK_CC1', 'LINK_CC2', 'LINK_A', 'LINK_B')
-part('U', 'KVM:THVD1406', 'THVD1406', 'Package_SO:SOIC-8_3.9x4.9mm_P1.27mm',
-     {'1': 'LINK_RX', '2': 'LINK_RESHDN', '3': 'LINK_RESHDN', '4': 'LINK_TX', '5': 'GND',
-      '6': 'LINK_A', '7': 'LINK_B', '8': '+3V3'}, lcsc='C5215918', mpn='THVD1406DR')
-part('U', 'KVM:TPS259472ARPW', 'TPS259472A', 'CustomFootprints:TI_RPW0010A_VQFN-HR-10_2x2mm_P0.45mm',
-     {'5': '+5V', '6': 'LINK_5V', '1': 'LINK_EN', '2': None, '3': None, '4': None, '7': 'LINK_DVDT', '8': 'GND',
-      '9': 'LINK_ILM', '10': None}, lcsc='C3662789', mpn='TPS259472ARPWR')
-R('10k', 'LINK_RESHDN', '+3V3')                      # RE/SHDN to logic high: auto-direction mode
-R('2.2k', 'LINK_A', '+3V3')                          # mild bias (no 120 ohm terminator): A pulled up to 3.3 V
-R('2.2k', 'LINK_B', 'GND')                           # mild bias: B pulled down to GND
-C('100nF', '+3V3')                                   # decoupling at the THVD1406 VCC
-C('1uF', '+5V')                                      # the eFuse's input cap
-CP('LINK_5V')                                        # 220 uF: a box plugged in draws on it, not on +5V
-R('22k', '+5V', 'LINK_EN')                           # EN/UVLO divider: 1.2 V x 32/10 = 3.84 V rising
-R('10k', 'LINK_EN', 'GND')
-R('4.7k', 'LINK_ILM', 'GND')                         # 0.71 A limit
-C('10nF', 'LINK_DVDT')                               # 0.2 V/ms soft start (50 V X7R: the pin wants VIN + 5 V)
-R('10k', '+3V3', 'LINK_TX')                          # D idles high while the RP2354B's pad is not driving
-R('10k', '+3V3', 'LINK_RX')                          # R is high-impedance while the transceiver transmits
-# CC: the DFP-only TUSB320LAI and the eFuse gate (see above).  Added after the parts above so their references stay.
-cc_tvs('LINK_CC1', 'LINK_CC2')                       # D1801: the same CC clamp as the boxes' ports
-part('U', 'KVM:TUSB320LAI', 'TUSB320LAI', 'CustomFootprints:Texas_RWB0012A_X2QFN-12-1.6x1.6mm_P0.4mm',
-     {'1': 'LINK_CC1', '2': 'LINK_CC2', '3': 'LINK_CC_VDD', '4': 'LINK_VBUS_DET', '5': None, '6': None, '7': None,
-      '8': None, '9': 'LINK_ID', '10': 'GND', '11': 'GND', '12': 'LINK_CC_VDD'}, lcsc='C132554', mpn='TUSB320LAIRWBR')  # U1803
-C('100nF', 'LINK_CC_VDD')                            # C1805: its VDD
-R('910k', 'LINK_5V', 'LINK_VBUS_DET')                # R1809: the one series resistor VBUS_DET wants (855-920k)
-R('100k', 'LINK_ID', 'LINK_CC_VDD')                  # R1810: ID released (unattached) = FET on = eFuse off
-part('Q', 'Transistor_FET:2N7002', '2N7002', SOT23, {'1': 'LINK_ID', '2': 'GND', '3': 'LINK_EN'},
-     lcsc='C8545', mpn='2N7002')                     # Q1801
-# its supply (2026-12-02, scratch/analysis-2.md 1.2): +5V through a BAT54WS (about 0.2 V at its ~0.1 mA) - the
-# TUSB320LAI's recommended VDD is 2.7-5.0 V (6 V absolute) and +5V runs 5.0-5.25 V, up to the main mux's 5.37-5.85 V
-# cut-off with a high adapter; PORT (DFP = VDD) and the ID pull-up sit on the same rail, as ID may not exceed VDD + 0.3 V
-part('D', 'Device:D_Schottky', 'BAT54WS', 'Diode_SMD:D_SOD-323', {'1': 'LINK_CC_VDD', '2': '+5V'},
-     lcsc='C124205', mpn='BAT54WS-7-F')              # D1802
-FLAGS =['GND', '+3V3', 'RP_VREG', 'VBUS_PC1', 'VBUS_PC2', 'VBUS_PWR', 'LINK_CC_VDD']
+FLAGS = ['GND', '+3V3', 'RP_VREG', 'VBUS_PC1', 'VBUS_PC2', 'CC_VDD_PC3', 'CC_VDD_PC4']
 
 BLOCK_TITLES = {
-    1: '1. PC1 USB-C (upstream to Hub-1)', 2: '2. PC2 USB-C (upstream to Hub-2)',
-    3: '3. PWR / SERVICE USB-C', 4: '4. Power path (TPS2121 priority, TPS2121 PC1/PC2 OR), 3.3 V buck, 1.1 V LDO',
-    5: '5. RP2354B: USB host + switching logic (core 1.1 V from external LDO, VREG disabled)',
-    6: '6. Service switch: RP2354B USB -> SERVICE port (S=0, default) / Hub-0 (S=1)',
-    7: '7. Hub-0 (KVM host side, FS)', 8: '8. Hub-1 (PC1)', 9: '9. Hub-2 (PC2)',
-    10: '10. AT32F405 #1 (HS device to PC1)', 11: '11. AT32F405 #2 (HS device to PC2)',
-    12: '12. Front port: Keyboard', 13: '13. Front port: Mouse', 14: '14. Front port: Aux 2',
-    15: '15. MX key + under-key LED (hand-assembled), status LEDs, mounting holes',
-    16: '16. Bluetooth coprocessor ESP32-MINI-1 (fitted on the BT variant only, Fit = BT)',
-    17: '17. Front port: Aux 1 (Hub-0 port 4, normalized / mirrored only)',
-    18: '18. Rear USB-C LINK (RS-485 bus + 5 V feed to the extension boxes)',
+    1: '1. PC1 USB-C (upstream to Hub-1, sink-only)', 2: '2. PC2 USB-C (upstream to Hub-2, sink-only)',
+    3: '3. PC3 USB-C (middle port - DRP, eFuse, OV-off FET, sink gate)',
+    4: '4. PC4 USB-C (middle port - DRP, eFuse, OV-off FET, sink gate)',
+    5: '5. Power path (3 x TPS2121 cascade), 3.3 V buck, 1.1 V LDO',
+    6: '6. RP2354B: USB host + switching logic (core 1.1 V from external LDO, VREG disabled)',
+    7: '7. Service switch S_RP: RP2354B USB -> PC4 via S_PC (S low, default = recovery) / Hub-0 (S high)',
+    8: '8. Hub-0 (KVM host side, FS)', 9: '9. Hub-1 (PC1)', 10: '10. Hub-2 (PC2)',
+    11: '11. AT32F405 #1 (HS device to PC1)', 12: '12. AT32F405 #2 (HS device to PC2)',
+    13: '13. Front port: Keyboard', 14: '14. Front port: Mouse', 15: '15. Front port: Aux 2',
+    16: '16. MX key + under-key LED (hand-assembled), status LEDs, mounting holes',
+    17: '17. Bluetooth coprocessor ESP32-MINI-1 (fitted on the BT variant only, Fit = BT)',
+    18: '18. Front port: Aux 1 (Hub-0 port 4, normalized / mirrored only)',
 }
 # block -> (column x, top y) on the A0 sheet; blocks flow downward within a column
-LAYOUT = {1: (20, 30), 2: (20, 120), 3: (20, 210), 4: (20, 300),
+LAYOUT = {1: (20, 30), 2: (20, 150), 3: (20, 290), 4: (20, 430),
           5: (250, 30), 6: (250, 300),
-          7: (480, 30), 8: (480, 190), 9: (480, 350),
-          10: (710, 30), 11: (710, 230),
-          12: (940, 30), 13: (940, 190), 14: (940, 350), 15: (710, 440), 16: (250, 440),
-          17: (940, 510), 18: (480, 510)}
+          7: (480, 30), 8: (480, 190), 9: (480, 350), 10: (480, 510),
+          11: (710, 30), 12: (710, 250),
+          13: (940, 30), 14: (940, 190), 15: (940, 350), 16: (710, 470), 17: (250, 545),
+          18: (940, 510)}
 COLUMN_W = 230
 NOTES = [
     'Generated by tools/gen_schematic.py from the netlist in that file - edit the generator, not this sheet.',
@@ -700,14 +701,14 @@ GAP = 0.35              # minimum courtyard gap for auto-placed parts: room for 
 
 USB_C_Y = Y0 + 3.65                 # receptacle face flush with the rear edge (OpenRower geometry)
 USB_A_Y = Y1 - 13.2                 # pad row; receptacle face flush with the front edge
-REAR_X = {'J101': 115.0, 'J301': 160.0, 'J201': 205.0}     # USB-C centres, 45 mm pitch
+REAR_X = {'J101': 115.0, 'J301': 145.0, 'J401': 175.0, 'J201': 205.0}  # USB-C centres, 30 mm pitch (4USB.md section 2.1)
 # USB-A centres (0.19.0): four ports at a 26 mm pitch, symmetric about the board's centre line, so each outer port's
-# courtyard is 12.37 mm from its side edge.  Aux 1 (block 17, no router) sits between Mouse and Aux 2 (block 14, the
+# courtyard is 12.37 mm from its side edge.  Aux 1 (block 18, no router) sits between Mouse and Aux 2 (block 15, the
 # Other port up to 0.18.0).  Up to
 # 0.18.0: three ports at a 35 mm pitch (125 / 160 / 195), each macro's parts west of its connector and its LED at the
 # front edge beside it; four did not fit that way.
 PORT_C = {'KB': 121.0, 'MS': 147.0, 'A1': 173.0, 'A2': 199.0}
-PORT_BLOCK = {'KB': 12, 'MS': 13, 'A2': 14, 'A1': 17}
+PORT_BLOCK = {'KB': 13, 'MS': 14, 'A2': 15, 'A1': 18}
 PORT_X = {p: c - 3.5 for p, c in PORT_C.items()}           # USB-A pin 1 (VBUS); D-/D+ at +2.5/+4.5
 # Side LEDs at 0 degrees: the lens (the footprint's +Y side, away from its pads) faces the front edge, 0.5 mm from it.
 # Up to 0.16.0 they sat at 180 degrees, pads 0.5 mm from the edge, and shone into the board (errata E3).  The
@@ -745,8 +746,9 @@ IN_MACRO = {   # {p} = USB-C block, {h} = hub block: (dx from the USB-C centre, 
     # NR0 strap resistor in the hub's north-west corner, which the upstream pair now leaves free (tools/route.py
     # UPSTREAM_LANES); its signal pad faces pin 28
     'R{h}05': (-2.85, 117.85, 180),
-    # crystal load caps right at the crystal: XI beside pad 1 (bottom left), XO above pad 3 (top right)
-    'C{h}10': (-12.85, 122.45, 180), 'C{h}11': (-8.4, 118.6, 90),
+    # crystal load caps right at the crystal: XI under pad 1 (bottom left; until 2026-12-08 west of it, on Hub-1's side
+    # in the 5 V band at the board's west edge, where its GND via stood on the band), XO above pad 3 (top right)
+    'C{h}10': (-10.6, 124.5, 270), 'C{h}11': (-8.4, 118.6, 90),
 }
 # Output macro (0.19.0).  {b} = port block.  Two frames: the connector, its bulk and its LED are placed from the
 # USB-A centre c (CONN_PARTS), everything else from the port's column xc = c + COLUMN_DX[port] (COLUMN_PARTS); y is
@@ -775,21 +777,23 @@ COLUMN_PARTS = {  # (dx from xc, y, rotation)
     'R{b}04': (-6.3, 162.3, 0),                      # FAULT pull-up
     'R{b}05': (-8.05, 160.4, 90),                    # EN pull-down, west of EN (pin 3)
 }
-# The Aux 1 port (block 17) has no router: its ESD sits 0.5 mm east of its pins (the key's clearance ends at x 171.25)
+# The Aux 1 port (block 18) has no router: its ESD sits 0.5 mm east of its pins (the key's clearance ends at x 171.25)
 # and its switch, turned 180 degrees so that OUT faces the ESD, east of it.  Its 220 uF is in the gap west of it like
 # the others' (centred under the key's south edge, outside the lid's key cut-out).
 A1_PARTS = {
-    'J1701': (PORT_C['A1'] - 3.5, USB_A_Y, 0),
-    'C1702': (PORT_C['A1'] - 13.0, USB_A_Y + 2.7, 90),
-    'U1701': (PORT_C['A1'] + 0.5, 160.3, 90),        # ESD
-    'U1702': (178.8, 159.45, 180),                   # VBUS switch: OUT / ILIM / FAULT west, IN / GND / EN east,
+    'J1801': (PORT_C['A1'] - 3.5, USB_A_Y, 0),
+    'C1802': (PORT_C['A1'] - 13.0, USB_A_Y + 2.7, 90),
+    'U1801': (PORT_C['A1'] + 0.5, 160.3, 90),        # ESD
+    'U1802': (178.8, 159.45, 180),                   # VBUS switch: OUT / ILIM / FAULT west, IN / GND / EN east,
     #                                                  1.46 mm off the ESD
-    'R1702': (177.65, 156.8, 0),                     # FAULT pull-up, over FAULT (pin 4, north-west)
-    'R1703': (179.95, 156.8, 0),                     # EN pull-down, over EN (pin 3, north-east)
-    'R1701': (177.65, 162.3, 0),                     # ILIM, below the switch's west end
-    'C1701': (179.95, 162.3, 0),                     # 1 uF input cap, below IN (pin 1, south-east)
+    # FAULT pull-up and EN pull-down east of the switch (EN is its north-east pin): over it, where 0.20.0 had them, they
+    # sat in the band Hub-0's Mouse and Aux 1 lanes take to the key (0.21.0, tools/route.py H0_LANES)
+    'R1802': (182.3, 160.75, 90),                     # FAULT pull-up
+    'R1803': (182.3, 158.55, 90),                     # EN pull-down
+    'R1801': (177.65, 162.3, 0),                     # ILIM, below the switch's west end
+    'C1801': (179.95, 162.3, 0),                     # 1 uF input cap, below IN (pin 1, south-east)
 }
-MACRO_TWINS = {1: [(3, 45.0), (2, 90.0)], 8: [(7, 45.0), (9, 90.0)]}
+MACRO_TWINS = {1: [(2, 90.0)], 9: [(10, 90.0)]}  # PC1 -> PC2 (+90); Hub-1 -> Hub-2 (+90).  Hub-0 is placed on its own
 AT_X = 34.0                         # AT32 #2's offset from the centre line (it sits at 160 + AT_X)
 AT1_X, AT1_Y = 114.0, 139.0         # AT32F405 #1: another 10 mm left, so the PC1 USB-C block (connector, ESD, hub
                                     # and their passives) and the PWR/SERVICE block above it get vertical room. It
@@ -805,231 +809,204 @@ RP_X, RP_Y = 148.0, 136.0           # RP2354B: another 10 mm left, freeing the m
 PLACEMENT = {
     # ref: (x, y, rotation_deg[, 'B' = bottom side])
     # row 2: AT32 #1 (OTGHS north, SPI east) | RP2354B | AT32 #2 (OTGHS south, SPI west); crystals, SWD pads, RREF
-    'U1001': (AT1_X, AT1_Y, 90), 'Y1001': (AT1_X - 0.5, AT1_Y + 8.8, 0),   # crystals clear of
-    'J1001': (AT1_X - 7.65, AT1_Y, 90), 'R1002': (AT1_X + 4.45, AT1_Y - 6.2, 0),
-    'U1101': (160 + AT_X, AT2_Y, 270), 'Y1101': (160 + AT_X + 0.5, AT2_Y - 8.8, 0),  # the via fan-out
-    'R1101': (160 + AT_X + 8.3, AT2_Y - 8.6, 90),    # ROLE strap: where AT32 #1's lands, turned with the chip
+    'U1101': (AT1_X, AT1_Y, 90), 'Y1101': (AT1_X - 0.5, AT1_Y + 8.8, 0),   # crystals clear of
+    'J1101': (AT1_X - 7.65, AT1_Y, 90), 'R1102': (AT1_X + 4.45, AT1_Y - 6.2, 0),
+    'U1201': (160 + AT_X, AT2_Y, 270), 'Y1201': (160 + AT_X + 0.5, AT2_Y - 8.8, 0),  # the via fan-out
+    'R1201': (160 + AT_X + 8.3, AT2_Y - 8.6, 90),    # ROLE strap: where AT32 #1's lands, turned with the chip
     # NRST cap and pull-up beside each AT32's NRST pin, off its SPI side (on that side they sit in the SPI bus)
-    'C1009': (AT1_X + 8.6, AT1_Y + 8.55, 0), 'R1003': (AT1_X + 8.6, AT1_Y + 10.2, 180),
-    'C1109': (160 + AT_X - 8.6, AT2_Y - 8.55, 180), 'R1103': (160 + AT_X - 8.6, AT2_Y - 10.2, 0),
+    'C1109': (AT1_X + 8.6, AT1_Y + 8.55, 0), 'R1103': (AT1_X + 8.6, AT1_Y + 10.2, 180),
+    # (AT32 #2's: 0.21.0 moved them 3.5 mm east, off S_PC's east side, where the SVC pair turns into its pins, and their
+    # plane pads east, away from the two B.Cu lanes down x 185.4 / 187.0 - tools/route.py LANES (1, 'A2'), AT2_FS)
+    'C1209': (160 + AT_X - 5.5, AT2_Y - 9.6, 0), 'R1203': (160 + AT_X - 5.0, AT2_Y - 11.4, 180),
     # AT32 crystal load caps beside their crystal's pads: XI left of pad 1 (bottom left), XO right of pad 3 (top
     # right; both crystals sit unturned)
-    'C1007': (AT1_X - 4.3, AT1_Y + 8.8 + 0.85, 180), 'C1008': (AT1_X - 0.5 + 3.35, AT1_Y + 8.8 - 0.85, 0),
-    'C1107': (160 + AT_X + 0.5 - 3.4, AT2_Y - 8.8 + 0.85, 180), 'C1108': (160 + AT_X + 0.5 + 3.35, AT2_Y - 8.8 - 0.85, 0),
-    'J1101': (160 + AT_X + 8.0, AT2_Y, 90), 'R1102': (160 + AT_X - 4.45, AT2_Y + 6.2, 0),
-    'U501': (RP_X, RP_Y, 0), 'Y501': (RP_X + 13.5, RP_Y + 5.5, 0),   # crystal east of the RP's XIN/XOUT pins (the
+    'C1107': (AT1_X - 4.3, AT1_Y + 8.8 + 0.85, 180), 'C1108': (AT1_X - 0.5 + 3.35, AT1_Y + 8.8 - 0.85, 0),
+    'C1207': (160 + AT_X + 0.5 - 3.4, AT2_Y - 8.8 + 0.85, 180), 'C1208': (160 + AT_X + 0.5 + 3.35, AT2_Y - 8.8 - 0.85, 0),
+    'J1201': (160 + AT_X + 8.0, AT2_Y, 90), 'R1202': (160 + AT_X - 4.45, AT2_Y + 6.2, 0),
+    'U601': (RP_X, RP_Y, 0), 'Y601': (RP_X + 13.5, RP_Y + 5.5, 0),   # crystal east of the RP's XIN/XOUT pins (the
     # middle of its south side: below them the south fan-out, east of x 148.75 the keycap's clearance), clear of the
     # east fan-out; load caps at its pads (XIN at pad 1, XO beside pad 3).  The XOUT series R sits right below pin 31,
     # pad 1 (XOUT) north, as in Raspberry Pi's minimal design (R2 3 mm from XOUT): the long line to the crystal is the
-    # 1 kOhm side, and the chip's output sees no track (rev 12; rev 11 had R502 at the crystal, 14 mm from the pin)
-    'C517': (RP_X + 12.4, RP_Y + 8.4, 270), 'R502': (RP_X + 0.25, RP_Y + 7.05, 270), 'C518': (RP_X + 16.8, RP_Y + 4.65, 180),
-    # USB 27R series resistors at the north-east corner, outside both pin combs, on the way to the service switch
-    'R503': (144.8, 124.4, 90), 'R504': (146.0, 124.4, 90),     # rev 8: between the RP2354B's USB pins (south) and the
-    # service switch's south-facing common port (north), so both RP-side pairs are short and straight.  Side by side in x
-    # with pad 1 south - the RP side, which check_aux wants nearer the RP2354B's pin - and pad 2 north, facing the port.
+    # 1 kOhm side, and the chip's output sees no track (rev 12; rev 11 had R602 at the crystal, 14 mm from the pin)
+    'C617': (RP_X + 12.4, RP_Y + 8.4, 270), 'R602': (RP_X + 0.25, RP_Y + 7.05, 270), 'C618': (RP_X + 16.8, RP_Y + 4.65, 180),
     # SWD pads (SWCLK/SWDIO/RUN leave the south side eastwards) just beyond the crystal, so those lines end before
-    # the Other-port lines (south-east corner pins) turn south past them
-    'J501': (RP_X + 22.0, RP_Y + 5.5, 0), 'U404': (RP_X - 12.5, RP_Y - 6.0, 0),
-    # RUN cap and pull-up right under the SWD pads' RUN / GND / +3V3 row (south of the AT32 #2 SPI bus, which RUN
-    # cannot cross; west of them Hub-0's Other pair comes up on F.Cu, south the Hub-2 band on B.Cu)
-    'C519': (RP_X + 22.6, RP_Y + 8.3, 0), 'R505': (RP_X + 24.3, RP_Y + 8.75, 90),
-    # top row between the input macros: BOOTSEL; service switch and power path right of PWR/SERVICE, 2 mm further
-    # down so the rear USB-C pad rows and their VBUS / CC lines keep the strip along the rear edge
-    # 0.20.0: the SW501 (BOOTSEL pinhole button) moves east to the midpoint between the new USB-C LINK connector (x
-    # 137.5) and the Service/power USB-C (x 160.0) - 148.75 - to clear the LINK block.  The LINK block sits below the
-    # new connector; SW501 stays on the rear strip between the two USB-C's.
-    'SW501': (148.75, 105.5, 0), 'U601': (144.5, 114.0, 90),    # the service switch (TS3USB3031, rev 8) moved 4.5 mm east
-    # The service switch sits in the open strip west of Hub-0 and north of the RP2354B (moved there 2026-10-25:
-    # 15 mm left, 5 mm up, and rotated).  At 90 its two channel pairs (USB1 3/4 = Hub-0's upstream, USB2
-    # 5/6 = the service connector) face **east**, straight at the service ESD (160,115) and Hub-0's upstream pins
-    # (159.06,121.0/121.5), so both channel pairs leave through open copper with no wrap - which is what keeps their skew
-    # in the design's 0.00-0.99 mm range (at 270 they faced west and wrapped round the chip: 23.7 / 25.8 mm with 1.63 /
-    # 1.13 mm of skew, measured).  Its common port (the RP2354B side) therefore faces **west**, and the RP2354B's own USB
-    # pins are south-east of here, so the RP_DP pair has to come round the chip to reach that port; the 27R series
-    # resistors sit between the two ends to keep both RP-side sections as short as that allows.
-    # One of Hub-0's passives has to be hand-placed because U601 now sits where the hub macro puts it: R304 (the
-    # VSNS_PWR divider leg for U501.49) was auto-placed into the switch's keep-free box, so it moved 23 mm out and
-    # flipped its far pad onto the RP; pinned east of the RP2354B at pin 49's level, rot 0 so the VSNS_PWR pad faces the
-    # chip.  (Hub-0's R705 needs the same treatment, but it is written by the IN_MACRO loop, so its override is below
-    # that loop, not here.)
-    # R304 moved 1.4 mm east (2026-10-26: almost to the pad of C514) so that the RP2354B's east
-    # row gets its escape corridor back: at 155.90 its pads (y 136.28-136.92) sat across pin 48's row and forced
-    # AT2_NRST's track down to y >= 137.145, where AT2_IRQ's own pad row (137.40) left it 0.255 mm for a 0.30 mm
-    # spacing - see PAD_ESCAPE_PATH in route.py.  Its courtyard now runs 156.33-158.28, i.e. 0.26 mm from C514's.
-    'R304': (157.3, 136.6, 0),
-    # C514 turned 180 degrees (rot 90 -> 270) at the same position: its GND pad (pad 2, now the south one, 159.05,136.28)
-    # faces R304's GND pad (157.81,136.60) across 1.3 mm of open copper, so the two can share one GND via instead of
-    # each getting its own and blocking the corridor east of the RP2354B.
-    'C514': (159.05, 135.8, 270),
-    # U401, the PC mux (0.20.0: a TPS2121 instead of the LM66200), turned 180 degrees: its PR1/OV1/OV2/CP2 pins face
-    # west, where their four dividers find room, away from the +5V rail lane south-east of it (route.py RAIL_LANES; at
-    # 0 degrees the auto-placer put R413/R418 on the lane, which then was not laid, and walled in OV1 - run 2, 2026-11-30)
-    'U402': (175.5, 108.0, 0), 'U401': (175.5, 115.5, 180), 'U403': (188.0, 108.0, 0), 'L401': (188.0, 114.0, 0),
-    'C411': (182.5, 119.5, 0),                                       # the buck's 22 uF (this entry meant the +5 V
-    #                                                                  polymer before block 4's refs shifted; that is C415)
-    'C415': (181.65, 108.65, 90),                                    # +5 V hold-up (polymer can): where the auto-placer
-    #                                                                  always put it, pinned since the +5V rail lane starts at its pad
-    # U401's own parts, by hand (0.20.0).  West: one divider per row, the rows in the order of U401's west pins (CP2
-    # 114.75, OV2 115.25, OV1 115.75, PR1 116.25), so their lines fan out without crossing.  2026-12-02: the two
-    # resistors of a row stacked, the VBUS -> node one on F.Cu and the node -> GND one on B.Cu right under it, both node
-    # pads east towards the chip and joined by one via between the row and U401, a short line from it to the pin
-    # (route.py RAIL_LANES_MORE plans the four).  Until then the two sat side by side on F.Cu, the GND one nearer the
-    # chip, so every tap line had to pass its GND pad in the row gaps the GND vias needed too: whichever line the
-    # router laid first walled in the next (PCS_CP2 unrouted in three runs), and planning them walled in the rest.  Now
-    # nothing crosses: VBUS pads west on F.Cu (rows 1-2 VBUS_PC2, rows 3-4 VBUS_PC1), GND pads west on B.Cu (the pour).
-    'R420': (171.8, 113.7, 0), 'R421': (171.8, 113.7, 0, 'B'),    # CP2: 33k from VBUS_PC2, 12k to GND
-    'R415': (171.8, 115.1, 0), 'R416': (171.8, 115.1, 0, 'B'),    # OV2: 22k from VBUS_PC2, 5.1k to GND
-    'R413': (171.8, 116.5, 0), 'R414': (171.8, 116.5, 0, 'B'),    # OV1: 22k from VBUS_PC1, 5.1k to GND
-    'R418': (171.8, 117.9, 0), 'R419': (171.8, 117.9, 0, 'B'),    # PR1: 22k from VBUS_PC1, 10k to GND
-    # East: SS (pin 11) and ILM (pin 10) north-east, SS's cap above ILM's resistor, so their lines do not cross (SS turns
-    # north west of ILM's resistor, ILM runs straight in under it); clear of C415's courtyard box and of the +5V lane
-    'C416': (178.6, 114.05, 0), 'R417': (178.6, 115.4, 0),
-    # The 1 uF input caps by hand too (the pin-cap pass found no spot, and the auto-placer put C401 / C403 across the
-    # VBUS_PCS path and C405 11 mm from its pin): VBUS_PCS runs straight up x 175.85 from U401's OUT (pin 1, top) to
-    # U402's IN2 (pin 2, bottom), with C401 (U401 OUT) and C405 (U402 IN2) beside it, VBUS_PCS pad on the line; C403 at
-    # IN2's top end (VBUS_PC2, pad 1 down), C402 under IN1's bottom end (VBUS_PC1)
-    'C405': (176.75, 110.3, 0), 'C401': (176.75, 112.0, 0),
-    'C403': (174.45, 112.75, 90), 'C402': (175.4, 118.35, 0),
-    # U402's OV1 divider top (VBUS_PWR -> OV1, 22k) east of R410, its OV1 pad towards R410's: the auto-placer put it
-    # under the rear 'PWR / SERVICE' label (DRC silk warnings, run 3, 2026-11-30)
-    'R409': (185.2, 102.25, 180),
-    # The rest of U402's control parts and the buck's FB pull-up at the spots run 3 routed them in (pinned when R409
-    # moved, 2026-11-30: one more hand-placed part re-ordered the auto-placer and moved all of them)
-    'R401': (173.35, 105.1, 0), 'R402': (176.65, 103.1, 90), 'R403': (172.85, 103.4, 0), 'R404': (174.9, 103.1, 90),
-    'R407': (178.65, 102.6, 0), 'R408': (181.15, 102.7, 0), 'R410': (183.15, 102.25, 90),
-    'R411': (167.85, 108.1, 90), 'R412': (170.35, 102.2, 180), 'C404': (175.85, 105.1, 0),
-    'R405': (189.15, 104.85, 180), 'R406': (191.5, 107.05, -90),
-    # +5 V bulk of the TPS2121 (2 x 22 uF): the mux ring is full (its per-pin 1 uF input caps and the 100 nF/10 uF
-    # output pair sit within 3 mm), so the bulk pair goes on the free strip west of the power block - 3.0 x 1.6 mm
-    # courtyards, the nearest free spots (measured, rev 9)
-    'C407': (170.0, 105.0, 90), 'C408': (170.0, 111.0, 90),
-    # the rear USB-C LINK connector (block 18, 0.20.0): a standard USB-C receptacle, opening north, its face flush
-    # with the rear edge (USB_C_Y = Y0 + 3.65, the same as the three port connectors).  x 137.5: the midpoint between
-    # PC1's USB-C (x 115.0) and the Service/power USB-C (x 160.0) - SW501 (BOOTSEL) moves east to 148.75 to sit
-    # between the two USB-C's.  Below it: the THVD1406 transceiver (A/B north, D/R south, rot 90), the 2.2k bias
-    # resistors (A to +3V3, B to GND) and the 10k RE/SHDN pull-up to its east, the VCC decoupling, and the LINK_5V
-    # eFuse (the LM66100's spot since 2026-11-30: IN west, OUT east, rot 0) near the LINK_5V polymer cap; the 220 uF polymer film sits on
-    # LINK_5V, rot 90, exactly midway between PC1 (x 115.0) and the LINK connector (x 137.5) and at C415's y
-    # (108.65), between the two leftmost USB-C's.
-    # hand-moved in pcbnew 2026-11-28 and backported here, with the 2.2k bias pair's x corrected so the LINK_A /
-    # LINK_B pads sit exactly under U1801's LINK_A / LINK_B pads (135.135 / 133.865); 2026-11-29 hand-moved again
-    # (C1802, and the bias pair re-checked) and backported here
-    'J1801': (137.5, 103.65, 180),
-    'U1801': (134.5, 116.0, 90),                                      # y 115.0 -> 116.0
-    'U1802': (129.6625, 117.85, 0),                                   # (127.5, 116.5, 0) -> (129.6625, 117.85, 0)
-    'R1801': (136.5, 120.5, 0),                                       # y 120.0 -> 120.5
-    'R1802': (135.645, 111.023, 0),                                   # LINK_A pad at x 135.135, under U1801's LINK_A pad (135.135)
-    'R1803': (133.355, 111.008, 180),                                 # LINK_B pad at x 133.865, under U1801's LINK_B pad (133.865)
-    'C1801': (131.000, 111.600, 180),                                 # (130.0, 114.5, 180) -> (131.0, 113.0, 180) -> y 111.6: its courtyard overlapped U1801's by 0.2 mm
-    'C1802': (126.6839, 117.1736, 180),                               # (143.5, 110.5, 180) -> (128.5, 120.0, -90) -> (126.6839, 117.1736, 180), 2026-11-29 hand-moved in pcbnew (unfortunate placement)
-    'C1803': (126.25, 108.65, 90),
-    # the LINK's CC (2026-12-02): the CC clamp, the DFP-only TUSB320LAI and its three passives in one row in the strip
-    # under the receptacle (y 109.3-112.7), east of its CC1 pad (A5, x 138.75; CC2 = B5 at x 135.75 crosses the data pair
-    # on B.Cu).  Not further south: x 140-145.5 / y 113.5-116.5 is the RP pair's twist loop into the service switch U601
-    # and its planned lanes (the first try, with the TUSB320LAI at (140.3, 115.0), left RP_DP/RP_DM unrouted).  The
-    # clamp's and the TUSB320LAI's CC pins face west, towards the pads.
-    'D1801': (140.55, 111.0, 0), 'U1803': (144.25, 110.65, 0),
-    'C1805': (146.9, 109.75, 0), 'R1810': (146.9, 111.1, 0), 'R1809': (148.75, 110.95, 90),
-    'D1802': (147.4, 110.45, 0, 'B'),                                 # the CC controller's supply Schottky, on B.Cu under its passives
-    'Q1801': (128.85, 123.25, 90),                                    # the eFuse gate: south of the eFuse's EN divider, off the RP loop
-    'C413': (133.8, 127.35, 180),                                    # TLV73311 input 1 uF: beside its +3V3 pins (the auto
-    #                                                                  pass anchored it to the buck instead, 45 mm away)
+    # the Other-port lines (south-east corner pins) turn south past them; the 1.1 V LDO west of the RP2354B's north-west
+    # corner, by its +1V1 pins
+    'U505': (RP_X - 12.5, RP_Y - 6.0, 0),
     # the RP2354B's bulk caps keep their rev-8 spots: with the per-pin 100 nF caps gone to B.Cu, the auto pass moved the
     # 10 uF to (141.45,147.55) - straight into H0_MS's corridor, and that pair then squeezed itself ("lines only
     # 0.075 mm apart ... P via (139.60,147.35) / N track (139.15,147.65)")
-    'C512': (137.45, 123.9, 90), 'C516': (163.05, 135.45, 270),
+    'C612': (137.45, 123.9, 90), 'C616': (163.05, 135.45, 270),
     # MX key (hot-swap socket on the bottom) with its RGB LED on the bottom, under the switch's LED window
-    'SW1501': (KEY[0], KEY[1], 0), 'D1501': (KEY[0], KEY[1] + 5.08, 0, 'B'),
-    'U1501': (134.0, 141.4, 0),                                      # LED data buffer west of the key's corner, west of
-    'C1502': (131.1, 140.4, 90), 'C1503': (131.1, 142.45, 90),       # the RP2354B's fan-out; its and the key LED's caps
+    'SW1601': (KEY[0], KEY[1], 0), 'D1601': (KEY[0], KEY[1] + 5.08, 0, 'B'),
+    'U1601': (134.0, 141.4, 0),                                      # LED data buffer west of the key's corner, west of
+    'C1602': (131.1, 140.4, 90), 'C1603': (131.1, 142.45, 90),       # the RP2354B's fan-out; its and the key LED's caps
     # status LEDs on the front edge, all six on the bottom since 0.19.0, left to right: PC1, KB, MS, A1, A2 (each under
     # its port), PC2.  PC1 / PC2 sit just inboard of the front mounting holes: the case's corner posts keep only their
     # outboard arm towards the front wall there (case/gen_case.py), so the LEDs and their windows are clear of them
-    'D1502': (107.0, LED_Y, 0, 'B'), 'D1507': (213.0, LED_Y, 0, 'B'),
-    'C1504': (107.45, LED_Y - 1.8, 0, 'B'), 'C1509': (213.45, LED_Y - 1.8, 0, 'B'),
-    'H1501': (104.0, 104.0, 0), 'H1502': (216.0, 104.0, 0), 'H1503': (104.0, 170.0, 0), 'H1504': (216.0, 170.0, 0),
+    'D1602': (107.0, LED_Y, 0, 'B'), 'D1607': (213.0, LED_Y, 0, 'B'),
+    'C1604': (107.45, LED_Y - 1.8, 0, 'B'), 'C1609': (213.45, LED_Y - 1.8, 0, 'B'),
+    'H1601': (104.0, 104.0, 0), 'H1602': (216.0, 104.0, 0), 'H1603': (104.0, 170.0, 0), 'H1604': (216.0, 170.0, 0),
 }
-for j, pb, hb in (('J101', 1, 8), ('J301', 3, 7), ('J201', 2, 9)):
+for j, pb, hb in (('J101', 1, 9), ('J201', 2, 10)):
     for key, (dx, y, rot) in IN_MACRO.items():
         PLACEMENT[key.format(p=pb, h=hb)] = (REAR_X[j] + dx, y, rot)
+# Middle ports (PC3/PC4, blocks 3/4): the connector and its ESD on the same rows as the PC1/PC2 input macros, no hub
+MID_MACRO = {'J{p}01': (0.0, USB_C_Y, 180), 'U{p}01': (0.0, 113.0, 270)}
+for j, pb in (('J301', 3), ('J401', 4)):
+    for key, (dx, y, rot) in MID_MACRO.items():
+        PLACEMENT[key.format(p=pb)] = (REAR_X[j] + dx, y, rot)
 for p in ('KB', 'MS', 'A2'):
     for key, (dx, y, rot) in CONN_PARTS.items():
         PLACEMENT[key.format(b=PORT_BLOCK[p])] = (PORT_C[p] + dx, y, rot)
     for key, (dx, y, rot) in COLUMN_PARTS.items():
         PLACEMENT[key.format(b=PORT_BLOCK[p])] = (PORT_C[p] + COLUMN_DX[p] + dx, y, rot)
 PLACEMENT.update(A1_PARTS)
-# The Keyboard port's bulk cannot sit in the gap west of it: mounting hole H1503 is there (100.5-107.5 x 166.5-173.5).
+# The Keyboard port's bulk cannot sit in the gap west of it: mounting hole H1603 is there (100.5-107.5 x 166.5-173.5).
 # It goes north-west of the connector instead, behind the hole, west of the switch's EN pull-down.
-PLACEMENT['C1203'] = (107.9, 160.5, 90)
+PLACEMENT['C1303'] = (107.9, 160.5, 90)
 for k, p in enumerate(('KB', 'MS', 'A1', 'A2')):
-    PLACEMENT[f'D{1503 + k}'] = (PORT_C[p], LED_Y, 0, 'B')          # port status LED, under its port (bottom side)
-    PLACEMENT[f'C{1505 + k}'] = (PORT_C[p] + 0.45, LED_Y - 1.8, 0, 'B')   # its 100 nF, at its +5V pad (mirrored)
-# rev 8: the service switch (U601, PLACEMENT above) sits exactly where the hub macro puts its NR0 strap resistor, so
-# Hub-0's copy of R{h}05 is overridden here, after the macro has written it (an entry in the literal above would be
-# overwritten by the loop).  Only Hub-0 is affected - it is the one hub with a switch beside it.  The new spot is south
-# of the switch, still on pin 28's side and with the NR0 pad the nearer one (check_aux), and clear of the two pairs that
-# leave the switch's north side and of the RP2354B's pair thread down to R503/R504.
-PLACEMENT['R705'] = (153.0, 124.5, 180)
-# rev 9: Hub-0's strap pull-downs are placed in *pin* order, each on its own pin's side.  The auto-placer wrote them
-# west to east as R704, R702, R703 while the pins run west to east as 25 (CFG1), 24 (CFG0), 22 (NR1), so H0_CFG1's and
-# H0_CFG0's tracks had to cross in the 2 mm strip north of the hub - and that crossing is where H0_CFG1 lost its way out
-# (rev-9 board: four rip-up rounds, then unrouted; routing the straps before HUB0_RST instead walled in HUB0_RST,
-# H0_CFG0 and AT1_NRST).  With the order reversed the three corridors nest: pin 25 -> R703 (164.3), pin 24 -> R702
-# (165.5), pin 22 -> R704 (166.7).  All three are 10k pull-downs, so only the x-order changes; each stays vertical with
-# its pad 1 toward the hub (check_aux).
-for _ref, _x in (('R703', 164.3), ('R702', 165.5), ('R704', 166.7)):
-    PLACEMENT[_ref] = (_x, 115.8, 90)
-# The service ESD (U301, written by the IN_MACRO loop above) used to move 1.0 mm SOUTH of the macro spot, and C711
-# above it moves 1.6 mm north.  Both are for the two pairs that meet on the ESD, which need the crossover zones their
-# two ends force (see tools/route.py pair_links - the ESD is straight-through and both of its pairs change which side
-# D+ is on):
-#  - the connector's pair takes the zone *north* of the ESD's escape (its own A end, the connector's 0.5 mm-pitch
-#    fan-out, has no room), so that 1.6 mm + approach has to clear the connector's courtyard (south edge 108.97).
-#    rev 6 measured "no pair path ... (0,164,1200)", y 108.2 at the macro spot, and moved the ESD 1.0 mm south (zone
-#    at y 110.4); in rev 9 the zone sits at 109.9 and the first height that fails is 2.0 mm north of here (y 112.5).
-#  - the switch's pair takes its zone at the *switch* end instead, which leaves only ~0.4 mm of headroom under Hub-0's
-#    north pad row (118.61) for the pair's own escape: 1.0 mm south puts that escape at y 117.5, so the pair's edge is
-#    0.9 mm clear.
-# C711 (Hub-0's XO load cap) moves north because the MHL pair now leaves the switch's west side and its escape at
-# (153.4,119.0) is 1.3 mm from C711's courtyard - the pair has to turn south there, and with C711 in place the turn
-# folded its own lines (measured "lines only -0.325 mm apart at (153.97,118.67)").
-# rev 9: 1.5 mm of that 1.0 mm goes back north.  The strip between U301's south pad edge and Hub-0's north pad row is
-# the only way out for Hub-0's north-row pins, its reset line, VBUS_PC1 and the PWR port's VBUS; at the 1.0 mm spot it
-# is 2.495 mm (pad edge to pad edge, 1.53 mm courtyard to courtyard) and three nets plus the SVC pair's convergence
-# have to share it, which left Hub-0's pin 25 without a fan-out via (its 1 mm funnel beside the pair was HUB0_RST's way
-# out too) and VBUS_PWR unable to reach U301.5 through the pair's exit stubs at all.  1.5 mm north (y 113.0) makes the
-# strip 4.495 mm (3.53 mm courtyard to courtyard, measured: south pad edge 114.44 mm, Hub-0's north pad edge 118.935).
-# 1.5 mm is the measured maximum, not a preference: the connector's pair needs its crossover zone in the 1.6 mm plus
-# approach *below the connector's courtyard* (south edge 108.97) - its A end has no room of its own - and that zone
-# shrinks 1:1 with this move.  Pairs-only measurements at rev 9: y 113.0 (1.5 mm) routes both SVC links (J301->U301 38
-# cells, skew 0.59 mm; U601->U301 380 cells, skew 0.61 mm), y 112.5 (2.0 mm) fails the connector's link ("lines only
-# -0.099 mm apart" at its A end), y 112.0 (2.5 mm) fails it with "no pair path" at all.  Rotating the ESD 180 degrees
-# (pads 1/3 swapped) does not help: the connector's A6/A7 and B6/B7 pads are one net each on 0.5 mm pitch, so the pair
-# still has to join both and the zone is still needed ("lines only -0.150 mm apart").
-# The trap at U301.5 is pad-level (pads 4 and 6 0.35 mm either side, the SVC pair's stubs converging south of it), so
-# the wider strip does not remove it: PAD_ESCAPE_INWARD in route.py still gives VBUS_PWR its way out of the slot.
-# U301 itself now takes the macro spot (0.0, 113.0, 270) like the other two input ESDs - no override needed.
-PLACEMENT['C711'] = (151.6, 117.0, 90)
-# Hub-0's port 4 is the Aux 1 port since 0.19.0: no port-4 pull-ups any more (R707/R708 up to 0.18.0).
-# The SVC_SEL pull-up follows the switch: it is on the net the RP2354B drives into U601.2, and with the switch at
-# (144.5,114) the auto-placed spot left its served pad *further* from that pin than its GND pad (check_aux: "pad on that
-# net 8.32 mm, other pad 7.32 mm").  It must not sit in the common port's escape ray either - pin 2 is on the switch's
-# east side but the port faces south, and at (144.7,117.2) this resistor blocked the whole RP_DP pair ("no pair path
-# from (0,454,908) to (0,344,800)").  West of the ray, pad 1 (SVC_SEL, 10k to +3V3) north.
-PLACEMENT['R510'] = (140.0, 120.5, 270)
-# +4.5 mm east with the switch: C601 (100 nF, +3V3 -> GND) and R601 (100k, SVC_SEL1 -> GND), still beside the switch,
-# rot 180 / rot 0 respectively so their far pads face the switch's common port side
-PLACEMENT['C601'] = (143.6, 117.5, 180)
-PLACEMENT['R601'] = (146.35, 117.5, 0)
-# Two parts of the RP2354B's decoupling ring move clear of the pairs that have to pass them.  C510 (auto-placed,
-# 143.25-145.16 x 121.44-122.45) sat across the corridor the RP_DP pair needs on its way from the 27R resistors
-# (145.4,122.7) round the chip to the service switch's west-facing common port escape at (136.8,114.0), and C710 (Hub-0's
-# XI load cap, from the macro) pinched the same corridor from the east.  C510 moves 1.2 mm south, C710 2 mm north; each
-# stays beside what it decouples (C510 on the RP2354B's north side, C710 on Hub-0's XI/XO row, still near its crystal).
-PLACEMENT['C510'] = (142.5, 123.6, 180)
-PLACEMENT['C710'] = (147.15, 120.5, 180)
+    PLACEMENT[f'D{1603 + k}'] = (PORT_C[p], LED_Y, 0, 'B')          # port status LED, under its port (bottom side)
+    PLACEMENT[f'C{1605 + k}'] = (PORT_C[p] + 0.45, LED_Y - 1.8, 0, 'B')   # its 100 nF, at its +5V pad (mirrored)
+# ── 0.21.0 floor plan (user, 2026-12-08) ──────────────────────────────────────────────────────────────────────────────
+# The rear strip between the four USB-C ports (x 115 / 145 / 175 / 205; connector courtyards 9.6 mm wide, so 19.3 mm
+# gaps) and the area behind it:
+#  - gap 1 (PC1 | PC3): U_L, the PC1 / PC3 mux, in the shared mux macro (MUX_MACRO).
+#  - gap 2 (PC3 | PC4): BOOTSEL and the +5V 220 uF bulk dead centre, one behind the other; west of them PC3's output
+#    power macro (OUT_PWR_MACRO), east of them the 3.3 V buck.  Below the bulk, on 0.20.0's Hub-0 spot, U_M, the
+#    common stage that joins 5V_L and 5V_R into +5V, in the same mux macro.
+#  - gap 3 (PC4 | PC2): PC4's output power macro (PC3's, 30 mm east) and U_R, the PC2 / PC4 mux (U_L's, 60 mm east).
+#  - each USB-C port keeps its own macro: PC1 / PC2 the input macro (IN_MACRO), PC3 / PC4 the middle-port macro
+#    (MID_MACRO: connector, ESD, CC clamp, VBUS clamp and caps) plus the output power macro.
+#  - Hub-0 on the patch east of the key (the OpenDynKVM logo's spot until 0.21.0), S_RP between it and the RP2354B's USB
+#    (the SWD pads' old spot), S_PC east of PC4 on the way to AT32 #2's OTGFS1.
+# A shared macro means the same parts at the same offsets: the two muxes' routing differs (U_L's inputs come from west
+# (IN1 = PC1) and east (IN2 = PC3); U_R's come the other way round (IN1 = PC2 east, IN2 = PC4 west), so one of its
+# inputs crosses the other on another layer - a top-side TPS2121 cannot be mirrored).
+MID_MACRO.update({
+    'D{p}02': (7.6, 109.85, 0),      # CC clamp east of the connector, CC1/CC2 pins west (as PC1's D101)
+    'C{p}01': (3.15, 111.4, 270),    # 1 uF on VBUS beside the ESD, VBUS pad north towards the connector's VBUS pins
+    'C{p}04': (3.3, 114.4, 270),     # the port's 10 uF (cSnkBulk: no more on a sink port), VBUS pad north
+    'D{p}01': (-3.3, 112.4, 270),    # VBUS clamp west of the ESD, VBUS pad north
+})
+for j, pb in (('J301', 3), ('J401', 4)):
+    for key, (dx, y, rot) in MID_MACRO.items():
+        PLACEMENT[key.format(p=pb)] = (REAR_X[j] + dx, y, rot)
+# The output power macro of a middle port (PC3 / PC4): what makes it a source.  East of its connector: the two FETs in
+# the strip between the connector bodies (x c+5.4 ... c+11.2 - in gap 2 BOOTSEL bounds it), the TUSB320LAI under the
+# CC clamp (CC pins west, facing the clamp), the eFuse under it turned so IN (+5V) faces east, towards the bulk, and
+# OUT (VBUS) west, towards the port.
+OUT_PWR_MACRO = {  # (dx from the USB-C centre, y, rotation)
+    'Q{p}02': (8.3, 102.45, 180),    # AO3401A OV-off: gate (ID) and source (+5V) east, drain (OV_OFF) west
+    'Q{p}01': (8.3, 106.3, 180),     # 2N7002 eFuse enable: gate (ID) and source (GND) east, drain (EN) west
+    'U{p}02': (7.85, 113.4, 0),      # TUSB320LAI
+    'R{p}01': (5.25, 114.6, 270),    # 910k VBUS -> VBUS_DET, VBUS pad north (at the 10 uF's)
+    'C{p}02': (8.05, 115.8, 0),      # VDD 100 nF, under the VDD / VBUS_DET pins
+    'D{p}03': (10.25, 113.9, 270),   # BAT54WS +5V -> VDD, VDD pad north
+    'R{p}02': (10.35, 110.4, 270),   # 100k VDD -> ID, ID pad north
+    'U{p}03': (7.6, 119.0, 180),     # TPS259472A: IN east, OUT west
+    'C{p}03': (10.4, 118.4, 90),     # its 1 uF on IN
+    'C{p}05': (5.25, 117.9, 270),    # dVdt 10 nF
+    'R{p}05': (5.25, 120.1, 270),    # ILM 4.7k
+    'R{p}03': (10.4, 120.6, 90),     # EN divider: 22k from +5V ...
+    'R{p}04': (8.4, 121.9, 0),       # ... and 10k to GND
+}
+for j, pb in (('J301', 3), ('J401', 4)):
+    for key, (dx, y, rot) in OUT_PWR_MACRO.items():
+        PLACEMENT[key.format(p=pb)] = (REAR_X[j] + dx, y, rot)
+# The mux macro (0.20.0's PC mux, U401 on the committed 0.20.0 board, turned 90 degrees): a TPS2121 at 90 degrees - IN1
+# at its west end, IN2 at its east end, OUT leaving south at both ends; the taps PR1 / OV1 / OV2 / CP2 along its north
+# edge (x -0.75 ... +0.75), ST / ILM / SS / GND along its south edge.  North of it one upright divider per tap at a
+# 1.4 mm pitch: the input leg on F.Cu (input pad north, node pad south), the GND leg on B.Cu right under it (on B.Cu 90
+# puts its node pad south too), so each node is one via and a short line to its pin.  ILM's resistor and SS's cap below
+# the chip, ILM west of SS like their pins; the 1 uF input caps at the two ends, the output's 1 uF south-east.
+#   role: (dx, dy, rotation[, 'B'])
+MUX_MACRO = {
+    'pr1': (-2.4, -3.7, 270), 'pr1_g': (-2.4, -3.7, 90, 'B'),
+    'ov1': (-1.0, -3.7, 270), 'ov1_g': (-1.0, -3.7, 90, 'B'),
+    'ov2': (0.4, -3.7, 270), 'ov2_g': (0.4, -3.7, 90, 'B'),
+    'cp2': (1.8, -3.7, 270), 'cp2_g': (1.8, -3.7, 90, 'B'),
+    'ilm': (0.1, 3.1, 270), 'ss': (1.45, 3.1, 270),
+    'c_in1': (-2.85, -0.1, 270), 'c_in2': (2.75, -1.05, 0), 'c_out': (3.5, 1.25, 270),
+    # a middle port's OV extras on the mux whose OV2 it feeds (U_L: PC3, U_R: PC4): the OV-off FET's 10k and the
+    # sink gate (10k + BAT54WS from the AT32's GPIO), east of the array, their OV pads west towards OV2's node
+    'ov_off': (3.45, -3.9, 180), 'sink_on': (3.45, -2.4, 180), 'sink_d': (5.6, -3.15, 90),
+}
+# U_L / U_R at y 108.4 (2026-12-08, the user: 3 mm south of 0.21.0's first spot, to clear the 5 V band on In2.Cu,
+# y 100.85-102.35 - their tap dividers sat on it, and a foreign via may not stand within 0.5 mm of it: route.py BAND_CLR)
+MUXES = {   # chip, centre, the part in each role
+    'U501': ((131.0, 108.4), dict(pr1='R505', pr1_g='R506', ov1='R501', ov1_g='R502', ov2='R308', ov2_g='R309',
+                                  cp2='R507', cp2_g='R508', ilm='R521', ss='C513', c_in1='C501', c_in2='C502',
+                                  c_out='C507', ov_off='R306', sink_on='R307', sink_d='D304')),
+    'U502': ((191.0, 108.4), dict(pr1='R509', pr1_g='R510', ov1='R503', ov1_g='R504', ov2='R408', ov2_g='R409',
+                                  cp2='R511', cp2_g='R512', ilm='R522', ss='C514', c_in1='C503', c_in2='C504',
+                                  c_out='C521', ov_off='R406', sink_on='R407', sink_d='D404')),
+    'U503': ((160.0, 123.9), dict(pr1='R513', pr1_g='R514', ov1='R523', ov1_g='R524', ov2='R525', ov2_g='R526',
+                                  cp2='R515', cp2_g='R516', ilm='R520', ss='C512', c_in1='C505', c_in2='C506',
+                                  c_out='C508')),
+}
+for _u, ((_cx, _cy), _roles) in MUXES.items():
+    PLACEMENT[_u] = (_cx, _cy, 90)
+    for _role, _ref in _roles.items():
+        _dx, _dy, *_rest = MUX_MACRO[_role]
+        PLACEMENT[_ref] = (_cx + _dx, _cy + _dy, *_rest)
+PLACEMENT.update({
+    # BOOTSEL and the +5V bulk, dead centre between PC3 and PC4 (the lid's pinhole follows BOOTSEL: case/gen_case.py);
+    # the bulk's + pad south, towards U_M's output
+    'SW601': (160.0, 105.5, 0), 'C515': (160.0, 114.0, 90),
+    # the 3.3 V buck east of them: VIN cap at VIN (pin 4, south-east), the inductor under SW (pin 3, south-west), its
+    # output caps under the inductor; the feedback divider on B.Cu under the chip's FB side (pin 5, north-east)
+    'U504': (166.4, 103.2, 0), 'C516': (168.75, 106.65, 270), 'C511': (168.75, 109.3, 270),
+    'L501': (165.9, 107.0, 270), 'C517': (166.0, 110.3, 0), 'C518': (166.0, 112.6, 0),
+    'R528': (166.4, 102.4, 0, 'B'), 'R527': (166.4, 103.9, 180, 'B'),
+    # S_PC at 180 degrees east of PC4, where its pair turns towards AT32 #2: common port (pins 7/8) west towards PC4's
+    # ESD, 2D (AT32 #2's OTGFS1, pins 3/4) north-east, 1D (the SVC link to S_RP, pins 1/2) south-east
+    'U404': (182.0, 124.6, 180),
+    # S_PC's SEL pull-down south-west of SEL (pin 9), SEL pad east: auto-placed it sat at (178.1, 125.1), its pad on the
+    # PC4 pair's way into pins 8 / 7
+    'R410': (178.6, 126.6, 180),
+    # S_RP between the RP2354B's USB and Hub-0's upstream, on the SWD pads' old spot, at 180 degrees: common port (pins
+    # 8/7) west, where the RP2354B's pair comes in; 2D (Hub-0 upstream, pins 3/4) and 1D (SVC, pins 1/2) east, the
+    # upstream pair north of the service pair.  The two cross (upstream goes south-east to Hub-0, SVC north-east to
+    # S_PC) - with the RP2354B's pair west there is no rotation without a crossing - so the upstream pair drops to B.Cu
+    # at once and SVC passes over it (tools/route.py LANES).  SEL's pull-down south-west of SEL (pin 9).
+    'U701': (169.5, 139.75, 180), 'R701': (166.8, 141.75, 270),
+    # the key's 100 nF on B.Cu beside the hot-swap socket's KEY pad (B.Cu, x 164.6-167.1): auto-placed it sat on the
+    # S_RP pairs' way east
+    'C1601': (168.4, 148.4, 90, 'B'),
+    # the RP2354B's 27R USB series resistors right at its USB pins (149.4 / 149.8, 131.05), pad 1 south (RP side)
+    'R603': (149.4, 127.6, 90), 'R604': (150.6, 127.6, 90),
+    # the SWD pads west of the key (the user's spot, 2026-12-07)
+    'J601': (133.5, 150.37, 0),
+    # Hub-0 (block 8) east of the key, on the OpenDynKVM logo's old spot: ports south (Keyboard / Mouse west, Aux 2 /
+    # Aux 1 east), upstream and crystal west, straps north.  At (181.5, 150.0) (the user's spot, 2026-12-08): 1.5 mm
+    # west of 0.21.0's first spot, so Hub-1's Aux 2 lane (B.Cu) and Hub-2's Mouse lane (F.Cu) cross between it and AT32 #2,
+    # and 0.5 mm south, so Hub-2's Mouse lane passes north of its straps (tools/route.py LANES).  The upstream pair comes
+    # in straight from the west at y 149.25 (pins 30/31), with its via pair at x 174.9: the crystal sits below that line,
+    # XO's pad (3) towards the hub's XO pin, the XO load cap east of it, the XI cap west of its XI pad (1).
+    # 2026-12-08 (the user): the crystal and its load caps 2.5 mm further west, C810 0.8 mm off the key's courtyard -
+    # 4.1 mm between crystal and hub (was 1.6) for XI / XO / PLLFILT / RBIAS, which found no way through there
+    'U801': (181.5, 150.0, 90), 'Y801': (171.6, 152.0, 0),
+    # both at 270 (2026-12-08): each cap's crystal-line pad faces its line - XI's north, level with the crystal's pad 1,
+    # XO's north, on the straight run from the crystal's pad 3 to pin 32; at 90 XO had to cross XI's way into pin 33
+    'C810': (168.75, 152.85, 270), 'C811': (174.45, 151.15, 270),
+    # its CFG1 / CFG0 / NR1 straps right above their pins (25 / 24 / 22, x 180.5 / 181.0 / 182.0), signal pad south:
+    # Hub-2's Mouse lane runs west at y 142.3, north of them, and the hub's other north pins (VBUS, RST) take a via
+    # beside them; the NR0 strap and CRFILT cap at their pins
+    'R803': (180.4, 144.6, 90), 'R802': (181.6, 144.6, 90), 'R804': (182.8, 144.6, 90),
+    'R805': (176.65, 145.85, 180), 'C808': (187.25, 150.0, 0),
+    # its RBIAS resistor and PLLFILT cap on B.Cu beside their pins (35 / 34, the west row's south end), under the gap
+    # between the crystal and the hub: the band south of the hub is the ports' lanes, the west row's north end the
+    # upstream pair's, so auto-placed they ended up on the hub's far side
+    # 2026-12-08: 1.8 mm further west, under the XI line's climb (tools/route.py XTAL_LANES H0_XI, F.Cu at x 175.2):
+    # beside the pins they left PLLFILT (pin 34) no via spot between that climb and the hub - R801's pad filled it.
+    # Their vias are planned in that pocket (XTAL_LANES H0_PLLFILT / H0_RBIAS), a B.Cu line west to each.
+    'R801': (175.0, 152.2, 0, 'B'), 'C809': (175.0, 151.05, 0, 'B'),
+    # the LDO's input 1 uF beside its +3V3 pins (rev 8)
+    'C519': (133.8, 127.35, 180),
+})
 
-# ── Bluetooth module (block 16; fitted on the BT variant only) ─────────────────────────────────────────────────────────
+# ── Bluetooth module (block 17; fitted on the BT variant only) ─────────────────────────────────────────────────────────
 # ESP32-MINI-1 (0.19.0; 0.16.0-0.18.0 had the ESP32-C3-MINI-1 at (208.5, 156.0)) on the top side near the south-east
 # corner, its antenna end on the east edge (Espressif's placement guide: antenna at the board edge, no copper under it
 # on any layer).  The only board edge with room: the north edge has the three USB-C ports, the west edge and the band
@@ -1045,24 +1022,40 @@ PLACEMENT['C710'] = (147.15, 120.5, 180)
 ESP_AT = (207.3, 156.0)
 _ex, _ey = ESP_AT
 PLACEMENT.update({
-    'U1601': (_ex, _ey, 270),
-    'C1602': (_ex + 3.65, _ey - 7.75, 180),       # 100 nF at the 3V3 pad
-    'C1601': (_ex + 3.65, _ey - 9.6, 180),        # 22 uF on the 3V3 pad's line
-    'R1601': (_ex - 0.9, _ey - 7.75, 180),        # EN pull-up and EN delay cap, at the EN pad
-    'C1603': (_ex - 0.9, _ey - 9.25, 180),
-    'R1603': (_ex - 3.3, _ey - 8.5, 90),          # GPIO9 (ESP_RST) to EN, beside the EN RC
+    'U1701': (_ex, _ey, 270),
+    'C1702': (_ex + 3.65, _ey - 7.75, 180),       # 100 nF at the 3V3 pad
+    'C1701': (_ex + 3.65, _ey - 9.6, 180),        # 22 uF on the 3V3 pad's line
+    'R1701': (_ex - 0.9, _ey - 7.75, 180),        # EN pull-up and EN delay cap, at the EN pad
+    'C1703': (_ex - 0.9, _ey - 9.25, 180),
+    'R1703': (_ex - 3.3, _ey - 8.5, 90),          # GPIO9 (ESP_RST) to EN, beside the EN RC
     # IO0's pull-up (on ESP_RXD) and the IO4 log pad go on the bottom, under the module's west pads: the module's
     # north-west corner is where Hub-2's Mouse and Aux 2 lanes come down to the routers (tools/route.py LANES)
-    'R1602': (_ex - 4.8, _ey + 0.4, 90, 'B'),     # ESP_RXD / IO0 pull-up (boot from flash), under IO0 (pad 21)
-    'TP1601': (_ex - 4.7, _ey + 3.5, 0, 'B'),     # the module's spare IO4 (its log, for bring-up), from below
+    'R1702': (_ex - 4.8, _ey + 0.4, 90, 'B'),     # ESP_RXD / IO0 pull-up (boot from flash), under IO0 (pad 21)
+    'TP1701': (_ex - 4.7, _ey + 3.5, 0, 'B'),     # the module's spare IO4 (its log, for bring-up), from below
 })
 # Antenna keep-out, a board-level rule area on every copper layer (route.py honours it, and the zone filler
 # leaves every plane out of it - GND on F.Cu, In1.Cu and B.Cu, +3V3 on In2.Cu): no track, via or zone fill from the
 # antenna's start (6.6 mm beyond the pad centre: the ground pad row along the antenna end reaches 6.45, datasheet
 # figure 14) to the board edge, and 15 mm beyond the module's sides along the edge (Espressif's clearance) -
-# northwards, and southwards as far as H1504's courtyard (y 166.5; the hole is bare, a pad there is allowed).
+# northwards, and southwards as far as H1604's courtyard (y 166.5; the hole is bare, a pad there is allowed).
 # Relative to ESP_AT: (x0, y0, x1, y1).
 ANT_KEEPOUT = (6.6, -6.6 - 15.0, 220.0 - ESP_AT[0], 166.4 - ESP_AT[1])
+
+# ── the 5 V perimeter plane (split from the 3V3 plane, In2.Cu) ─────────────────
+# C-shaped: top, left and bottom edges only, never the right side (the antenna keep-out, 213.9..220 x 134.4..166.4,
+# and the deliberate absence of a ring).  The band runs 0.85 mm inside the board edge (vias must sit >= 0.8 mm from
+# the edge) and is as wide as the 2.24 A rail needs on In2.Cu - rail_width(2.24, 0.0152, drop=1.0) = 1.38 mm, plus room for the 5 V vias to keep fill on each side (0.2 mm min): 1.5 mm.  The band
+# is kept intact: no foreign via on any layer and no track on In2.Cu may cross it (route.py: keep_via / keep_trk[2]);
+# F.Cu / B.Cu tracks may cross the band's region (a track above an inner plane is normal and does not cut it).  The
+# 5 V pads reach it with a short stub and a via in the band; the 3V3 plane fills everything but the band.
+# x_stop stops 0.5 mm short of the antenna keep-out.  route.py's PERIMETER_5V is the one the router uses: it adds the
+# middle finger, the keep-outs around the mounting holes and USB-C legs, and each 5 V pad's preferred piece ('attach').
+PERIMETER_5V = {
+    'net': '+5V',
+    'width': 1.5,                  # mm, as wide as the 2.24 A rail needs on In2.Cu (rail_width(2.24, 0.0152, drop=1.0), 20 C rise and 1 mV/mm)
+    'inset': 0.85,                # mm from the board edge to the band's outer side (vias must sit >= 0.8 mm from the edge)
+    'x_stop': 213.4,             # mm, x where the top/bottom bands stop (antenna keep-out starts at 213.9)
+}
 
 # no auto-placed parts here: the key, the planned USB pair corridors (see tools/route.py) and their via sites
 KEEP_FREE = [
@@ -1073,24 +1066,36 @@ KEEP_FREE = [
     (137.4, 143.3, 138.8, 151.3),  # ... down from the band above the key
     (138.8, 143.3, 148.75, 146.4), # Hub-2 keyboard / mouse lanes above the key, west part
     (146.3, 143.3, 147.6, 152.2),  # Hub-2 mouse lane down to the mouse router
-    (171.25, 143.3, 183.3, 151.3), # Hub-2 lanes: jog east of the key, band to the hub column
-    (183.3, 145.0, 209.6, 151.3),  # Hub-2 lanes and AT32 #2 link along the band
     (204.6, 126.0, 209.6, 151.3),  # Hub-2 lanes straight down from the hub
     (AT1_X - 5.3, 126.4, AT1_X + 3.0, 127.6),                 # Hub-1 -> AT32 #1 ...
     (AT1_X + 1.5, 126.4, AT1_X + 3.0, AT1_Y - 3.1),           # ... down into its OTGHS pins
     (160 + AT_X - 2.8, AT2_Y + 3.9, 160 + AT_X - 1.2, 146.1), # Hub-2 -> AT32 #2, up into its OTGHS pins
-    (142.5, 125.6, 155.0, 127.6),  # Hub-0's ports face the RP2354B: their lines fan out in this gap
     # the Bluetooth module and its south and west sides, and its antenna keep-out (from ESP_AT: a box at a fixed place
     # pushed Hub-2's C907 off its spot, and the hub macro's twins C707 / C807 with it - C807 then sat on CC2_PC1's
     # 0.15.0 via, and CC1/CC2_PC1 went unrouted in three runs)
     (ESP_AT[0] - 7.4, ESP_AT[1] - 7.0, 220.0, ESP_AT[1] + 10.2),
     (ESP_AT[0] + 6.3, ESP_AT[1] - 21.8, 220.0, 166.5),
-    (142.8, 112.3, 146.2, 115.7),  # the service switch U601 (rev 8): Hub-0's decoupling ring must place clear of it (0.20.0: 4.5 mm east)
 ]
-for _x in REAR_X.values():                    # per input macro
+# 0.21.0 (Hub-0 east of the key, S_RP and S_PC): the planned lanes (tools/route.py LANES / H0_LANES / AT_LANES and the
+# S_RP / S_PC links) and their via pairs - no auto-placed part on them
+KEEP_FREE += [(170.5, 138.3, 174.6, 142.0),       # S_RP's east side: upstream pair's first via pair, SVC's dip
+              (172.4, 141.0, 175.0, 148.6),       # upstream pair on B.Cu down to ...
+              (174.0, 148.3, 177.9, 150.2),       # ... its second via pair and its F.Cu run into pins 30/31
+              (168.0, 141.6, 186.0, 143.1),       # Hub-2's Mouse lane: west along y 142.3, north of Hub-0's straps
+              (167.0, 143.1, 172.5, 146.9),       # ... down to the key's north corridor
+              (185.0, 141.6, 192.0, 149.0),       # ... and its diagonal between AT32 #2 and Hub-0
+              (190.0, 147.2, 200.5, 149.0),       # ... and west along y 148.1 (AT32 #2's bulk cap sat there)
+              (184.8, 123.5, 188.0, 146.0),       # Hub-1's Aux 2 lane (x 185.4) and AT2_FS (x 187.0) down AT32 #2's west
+              (186.5, 144.6, 196.0, 146.2),       # AT2_FS east under H2_AT to its via pair below AT32 #2's pins 33/32
+              (167.0, 153.7, 189.0, 157.3),       # Hub-0's ports: Keyboard / Mouse west to the key, Aux 2 east, Aux 1
+              (189.0, 153.0, 194.5, 156.0),       # Aux 2 into its router's MHL pins
+              (172.3, 156.0, 174.7, 158.2)]       # Aux 1's via pair above its ESD
+for _x in (REAR_X['J101'], REAR_X['J201']):   # per input macro (PC1/PC2 only; the middle ports have no hub)
     KEEP_FREE += [(_x - 12.5, 126.0, _x + 3.3, 129.6),   # hub ports leaving the hub
                   (_x - 4.7, 115.0, _x + 1.5, 122.0),    # ESD -> hub upstream
                   (_x - 1.7, 108.4, _x + 1.7, 112.2)]    # connector -> ESD (D+/D- straight down)
+for _x in (REAR_X['J301'], REAR_X['J401']):  # middle ports: connector -> ESD straight down only
+    KEEP_FREE += [(_x - 1.7, 108.4, _x + 1.7, 112.2)]
 for _p, _c in PORT_C.items():                 # per output macro: the connector -> ESD pair behind the connector
     _xc = _c + COLUMN_DX.get(_p, 0.5)
     KEEP_FREE += [(min(_xc, _c) - 1.8, 162.4, max(_xc, _c) + 1.8, USB_A_Y - 2.0)]
@@ -1098,13 +1103,13 @@ for _p, _c in PORT_C.items():                 # per output macro: the connector 
 # leave (or drop to B.Cu through a via) before it meets the decoupling capacitors.  It must cover the router's
 # staggered via fan-out (tools/route.py FANOUT_IC: 3.2 mm beyond the pin tips for the hubs, 3.5-4.6 mm for the
 # AT32s and the RP2354B), otherwise a capacitor lands in the fan-out and the chip's nets are left trapped
-ESCAPE_RING = {'U501': 4.8, 'U701': 3.8, 'U801': 3.8, 'U901': 3.8, 'U1001': 4.3, 'U1101': 4.3,
-               'U1202': 1.3, 'U1302': 1.3, 'U1402': 1.3, 'U601': 1.3}   # the four USB switches (rev 8)
+ESCAPE_RING = {'U601': 4.8, 'U1001': 3.8, 'U801': 3.8, 'U901': 3.8, 'U1101': 4.3, 'U1201': 4.3,
+               'U1302': 1.3, 'U1402': 1.3, 'U1502': 1.3, 'U701': 1.3, 'U404': 1.3}   # the five USB switches
 # wider gaps between the parts placed around these ICs / connectors (room for the tracks between them); the
-# input macros' first copy (J101, U101, U801) sets the gap for all three
-SPREAD = {'U501': 0.9, 'U1001': 0.5, 'U1101': 0.5, 'J101': 0.5, 'U101': 0.5, 'U801': 0.5,
-          'U601': 0.5, 'U401': 0.5, 'U402': 0.5, 'U403': 0.5}
-HORIZONTAL_FIRST = {'U501'}           # its parts spread sideways (the RP2354B has little room above and below)
+# input macros' first copy (J101, U101 and Hub-1's U901, MACRO_TWINS) sets the gap for its twins
+SPREAD = {'U601': 0.9, 'U1101': 0.5, 'U1201': 0.5, 'J101': 0.5, 'U101': 0.5, 'U901': 0.5,
+          'U701': 0.5, 'U404': 0.5, 'U501': 0.5, 'U502': 0.5, 'U503': 0.5}
+HORIZONTAL_FIRST = {'U601'}           # its parts spread sideways (the RP2354B has little room above and below)
 # ── per-pin decoupling caps on the bottom side (rev 9, 2026-10-26) ────────────────────────────────────────────────────
 # A dense IC's per-pin decoupling cap goes on B.Cu, *under the body* next to the pin it serves, so its loop is the pin's
 # via plus the planes instead of a long trace; where the underside at that pin is taken (the exposed pad's via cluster, a
@@ -1117,10 +1122,10 @@ HORIZONTAL_FIRST = {'U501'}           # its parts spread sideways (the RP2354B h
 # cap put outside them lands in one - measured, Hub-1's C806 at (117.00,126.65) sat 1.03 mm from H1_OT's waypoint
 # (117.75, 125.95) and the pair could not change layer there.  The switches keep their ring caps; the hubs get theirs
 # radially under each VDD33 pin in the HUB_PIN_CAPS pass at the end of placement (rev 11).
-PIN_CAP_CHIPS = ('U501', 'U1001', 'U1101', 'U701', 'U801', 'U901', 'U601', 'U1202', 'U1302', 'U1402',
-                 'U401', 'U402')                          # the two power muxes: their input caps go at the pin too
+PIN_CAP_CHIPS = ('U601', 'U1101', 'U1201', 'U1001', 'U801', 'U901', 'U701', 'U404', 'U1302', 'U1402', 'U1502',
+                 'U501', 'U502', 'U503')                    # the three power muxes: their input caps go at the pin too
 # half-size of the exposed-pad via cluster (route.py EP_PADS: 3x3 over size-0.9 mm) plus the cap's courtyard margin
-EP_KEEPOUT = {'U501': 1.55, 'U701': 2.0, 'U801': 2.0, 'U901': 2.0}
+EP_KEEPOUT = {'U601': 1.55, 'U1001': 2.0, 'U801': 2.0, 'U901': 2.0}
 PIN_CAP_UNDER = (1.5, 1.7, 1.9, 2.1, 2.3, 2.5, 2.7)      # fallback centre distance inside the pin, only used if the
 #                                                          geometry below cannot be measured
 VIA_GAP = 0.6 + 2 * 0.15 + 0.2   # mm of bare laminate needed between the chip's pad and the cap's pad: the cap's via
@@ -1136,33 +1141,28 @@ PIN_CAP_OUT_OK = False
 # end of placement (see main(); rev 11).  HUB_TIE_OUT: the tie via's centre past the pin tip (copper clearance 0.15 +
 # via radius 0.3 - the spot the hubs' +3V3 fan-out via took anyway); HUB_TIE_GAP: bare laminate between that via and
 # the cap's +3V3 pad, which keeps the pad 0.4 mm from the via centre, past legal_via()'s 0.35 mm pad keep-out
-HUB_PIN_CAPS = ('U701', 'U801', 'U901')
+HUB_PIN_CAPS = ('U1001', 'U801', 'U901')
 HUB_TIE_OUT, HUB_TIE_GAP = 0.45, 0.1
-# ... except two pins of Hub-0, whose caps keep their ring spots: Hub-1's Other pair crosses under Hub-0's south pin
-# row on B.Cu (y 124.95) and steps north just west of the hub (route.py LANES[(1, 'OT')]).  With them under the hub the
-# first full run failed that pair ("leg 7 -> (158.0, 123.6) on B.Cu | blocked by ['+3V3', 'H0_RBIAS']": C701 lay on
-# the crossing, C706's tie via on the step, and the west fan-out moved H0_RBIAS's via into the only way round).  Hub-0
-# is the full-speed hub; Hub-1 and Hub-2, the 480 Mb/s ones, keep all six.
-HUB_PIN_CAPS_SKIP = {('U701', '5'), ('U701', '36')}
+# (0.20.0 kept two of Hub-0's caps in its ring for a Hub-1 lane under the hub; since 0.21.0 Hub-0 sits east of the key and
+# all three hubs take all six under their pins)
+HUB_PIN_CAPS_SKIP = set()
+HUB_RING_CAPS = {}
 # parts that must sit on the side of the pin they serve, so they are placed before the decoupling caps of that IC
 # (which otherwise fill the ring and push them to the far side of the chip)
-PIN_FIRST = {'R507', 'R508',                       # AT32 BOOT0 pull-downs
-             'R1001',                              # AT32 #1's ROLE strap, same crowded west/south ring
-             'R806', 'C812',                       # Hub-1 reset pull-up and cap (the twins follow their spots)
-             'R104', 'R105'}                       # VBUS -> VDET divider legs, beside the hub's VBUS_DET pin
+PIN_FIRST = {'R607', 'R608',                       # AT32 BOOT0 pull-downs
+             'R1101',                              # AT32 #1's ROLE strap, same crowded west/south ring
+             'R906', 'C912',                       # Hub-1 reset pull-up and cap (the twins follow their spots)
+             'R103', 'R203'}                       # VBUS -> VDET divider legs, beside the hub's VBUS_DET pin
 # Hub-1 lane layer changes (via pairs)
 KEEP_FREE_CIRCLES = [(PORT_C[_p] + COLUMN_DX[_p] - 3.5, 153.75, 1.2) for _p in ('KB', 'MS', 'A2')]   # MHL escapes
 
 # auto-placement: anchor overrides (part -> footprint ref whose pins it should sit next to)
 ANCHOR_REF = {}
 # (the six side LEDs' 100 nF are hand-placed with their LEDs on the bottom, PLACEMENT)
-ANCHOR_REF.update({'C411': 'L401', 'C412': 'L401'})                    # 3.3 V buck output caps (refs shift when block 4's
-#                                                                        schematic gains a part: these were C407/C408)
-ANCHOR_REF.update({'R511': 'J301', 'R512': 'J301'})                    # CC series resistors: at the connector
-ANCHOR_REF.update({'R507': 'U1001', 'R508': 'U1101'})                   # BOOT0 pull-downs: at their AT32
-ANCHOR_REF.update({'R1807': 'U1801', 'R1808': 'U1801'})                 # LINK_TX / LINK_RX pull-ups: at the THVD1406
-ANCHOR_REF.update({'R407': 'U402', 'R411': 'U402'})                    # U402's CP2 / OV2 taps on VBUS_PCS: at U402's pins,
-#                                                                        not down at U401's OUT (the same net) 11 mm away
+ANCHOR_REF.update({'R517': 'U601', 'R518': 'U601', 'R519': 'U601'})     # PMUX_* taps: at the RP2354B's pin
+# (0.21.0: the three TPS2121s' own parts are hand-placed in MUX_MACRO.)  U_M's +5V bulk ceramics at U_M's output, not
+# at one of the many other +5V pins; the RP2354B's RUN pull-up and cap at the SWD pads' RUN pad
+ANCHOR_REF.update({'C509': 'U503', 'C510': 'U503', 'R605': 'J601', 'C619': 'J601'})
 
 FAB_REF_PREFIX = ('',)              # every reference on the fab layer, not silk: the board is dense, JLC needs none
 
@@ -1170,7 +1170,7 @@ FAB_REF_PREFIX = ('',)              # every reference on the fab layer, not silk
 # from its own body cut-out, inside the board's 0.5 mm edge clearance but above JLC's 0.2 mm for routed edges
 DRC_RULES = """(version 1)
 (rule "Key LED pads at its own cut-out"
-  (condition "A.Parent == 'D1501'")
+  (condition "A.Parent == 'D1601'")
   (constraint edge_clearance (min 0.2mm)))
 """
 
@@ -1198,7 +1198,7 @@ STACKUP = [   # (layer, type, thickness mm, dielectric Er)
 ]
 
 SILK_TEXT = [
-    ('PC1', (115.0, 110.2), 0), ('PWR / SERVICE', (171.0, 101.2), 0), ('PC2', (197.0, 106.0), 0), ('LINK', (137.5, 110.1), 0),
+    ('PC1', (115.0, 110.2), 0), ('PC3', (145.0, 110.2), 0), ('PC4 / SERVICE', (175.0, 110.2), 0), ('PC2', (205.0, 106.0), 0),
     ('KEYBOARD', (PORT_C['KB'] + 4.5, 163.45), 0), ('MOUSE', (PORT_C['MS'] + 4.5, 163.45), 0),
     ('AUX 1', (PORT_C['A1'] + 4.5, 163.45), 0), ('AUX 2', (PORT_C['A2'] + 4.5, 163.45), 0),
 ]
@@ -1208,12 +1208,17 @@ SILK_TEXT = [
 # tagged hw-vX.Y.Z and this moves on to the next one.  kvm_proto::HARDWARE_VERSION, what the firmware reports, is the
 # newest board that was ordered (0.12.0 while 0.18.0 is designed).  0.13.0 and 0.14.0 were designed and never ordered:
 # 0.14.0 replaced 0.13.0 (errata.md E1), and 0.15.0 is 0.14.0's netlist routed from scratch.  0.16.0 adds the Bluetooth
-# module (block 16, design.md 16), fitted or not.  0.17.0 fixes what the first 0.12.0 board showed: SVC_SEL's pull-up
+# module (block 17, design.md 16), fitted or not.  0.17.0 fixes what the first 0.12.0 board showed: SVC_SEL's pull-up
 # (errata.md E2) and the side LEDs' direction (E3).  0.18.0 gives the RP2354B a reset line to the module's EN (GPIO9
-# through R1605), routed by a seeded run from 0.17.0.  0.19.0 has four front ports (Aux 1, the new one, on Hub-0's port 4
+# through R1703), routed by a seeded run from 0.17.0.  0.19.0 has four front ports (Aux 1, the new one, on Hub-0's port 4
 # without a router), the ESP32-MINI-1 instead of the ESP32-C3-MINI-1 (Bluetooth Classic), the rear extension
-# connector (JST SH, Qwiic pinout) and all six status LEDs on the bottom; routed from scratch.
-HW_VERSION = '0.20.0'
+# connector (JST SH, Qwiic pinout) and all six status LEDs on the bottom; routed from scratch.  0.20.0 replaces the
+# rear JST SH extension connector with a USB-C LINK connector (THVD1406 RS-485 + TPS259472A eFuse, block 18), turns the
+# LM66200 into a second TPS2121, and moves the service switch and BOOTSEL east.  0.21.0 reworks the rear entirely (plan
+# scratch/4USB.md): four USB-C ports (PC1, PC3, PC4, PC2), the middle two on the AT32s' OTGFS1, TUSB320LAI CC controllers
+# (shared I2C0, wired-OR INT_N), TS3USB221 service switches in cascade (S_PC / S_RP), three TPS2121 in cascade, the sink
+# gate on the middle ports, and a reworked GPIO map; RS-485 and the LINK block are gone.
+HW_VERSION = '0.21.0'
 
 # The logos (2026-11-08: reworked for 0.16.0, whose Bluetooth module took the badge's corner).  Before, one badge
 # bottom right (2026-11-03): the OpenDynKVM logo over the open source hardware logo and the version.  The board has no
@@ -1228,21 +1233,17 @@ HW_VERSION = '0.20.0'
 # connector took its place).
 # 0.20.0: the OSHW logo moved to the far corner of the board (placed by the user in pcbnew, 2026-11-27); the LINK
 # connector now sits where it was.
-LOGOS = [('LOGO1', 'CustomFootprints:OpenDynKVM_Logo_14mm_SilkScreen', (182.0, 149.0), (174.3, 142.6, 189.7, 155.4)),
+# 0.21.0: Hub-0 took the OpenDynKVM logo's patch east of the key; the logo moved to gap 1's south half, under U_L (between
+# PC1's CC parts and PC3's VBUS clamp) - the one part-free 15 x 13 mm patch left on top.
+# 2026-12-09 (the user): U_L's move south (y 108.4, the 5 V band) put R521 / C513 / C507 under the logo's mark; the
+# logo moved 4 mm west and 3.5 mm south, 1.27 mm from the nearest pad and 1 mm from every courtyard, over tented vias
+# (the user: print over vias is fine), so it carries no via keep-out any more - the patch is too small for a 14 mm
+# logo clear of the vias already there.  LOGO_PRINT keeps auto-placed parts off its print.
+LOGOS = [('LOGO1', 'CustomFootprints:OpenDynKVM_Logo_14mm_SilkScreen', (128.7, 119.7), None),
          ('LOGO2', 'Symbol:OSHW-Logo2_7.3x6mm_SilkScreen', (210.0, 137.5), (206.35, 134.40, 213.65, 143.10))]
-VERSION_AT = (146.2, 101.55)   # 2026-12-02: from (143.4, 109.3), where the LINK's CC parts (U1803, D1801) sit now; between
-#                               J1801 and SW501 at the rear edge, clear of every pad and silkscreen item
-KEEP_FREE += [box for _, _, _, box in LOGOS]      # no auto-placed part on a logo's print
-# The +5V rail lane (route.py RAIL_LANES['+5V'], the trunk from C415 to the Aux 1 / Aux 2 switches): route.py lays it only
-# if no pad is in its way, and without it +5V took a long detour (0.20.0 run 2: through the LINK eFuse, twice in
-# parallel, and two nets unrouted).  The auto-placer did not know it; these boxes keep auto-placed parts (either side)
-# off its vias and its F.Cu / B.Cu runs down to the x 174.1 column (clearance 0.7 mm from the track centre lines).
-KEEP_FREE += [(180.65, 112.0, 182.55, 115.65),                  # F.Cu down x 181.65 and the first via pair
-              (179.15, 115.4, 180.85, 117.1),                   # B.Cu diagonal
-              (177.75, 116.75, 179.55, 118.55),                 # the second via pair
-              *[(_cx - 0.75, _cy - 0.75, _cx + 0.75, _cy + 0.75)   # F.Cu diagonal down to (174.1, 122.15)
-                for _cx, _cy in ((177.95, 118.3), (176.95, 119.3), (175.95, 120.3), (174.95, 121.3))],
-              (173.4, 121.4, 174.8, 131.7)]                     # F.Cu down x 174.1, its via pair to In2.Cu
+LOGO_PRINT = {'LOGO1': (121.6, 113.9, 135.8, 125.5)}
+VERSION_AT = (118.0, 101.55)   # 2026-12-06: rear strip, west of PC1's label
+KEEP_FREE += [box or LOGO_PRINT[ref] for ref, _, _, box in LOGOS]      # no auto-placed part on a logo's print
 
 def build_pcb():
     return dict(MODELS_3D=MODELS_3D, X0=X0, Y0=Y0, W=W, H=H, EDGE_MIN=EDGE_MIN, GAP=GAP,
@@ -1255,10 +1256,10 @@ def build_pcb():
               PIN_CAP_CHIPS=PIN_CAP_CHIPS, PIN_CAP_UNDER=PIN_CAP_UNDER,
               VIA_GAP=VIA_GAP, PIN_CAP_OUT=PIN_CAP_OUT, PIN_CAP_OUT_OK=PIN_CAP_OUT_OK,
               HUB_PIN_CAPS=HUB_PIN_CAPS, HUB_TIE_OUT=HUB_TIE_OUT, HUB_TIE_GAP=HUB_TIE_GAP,
-              HUB_PIN_CAPS_SKIP=HUB_PIN_CAPS_SKIP, PIN_FIRST=PIN_FIRST,
+              HUB_PIN_CAPS_SKIP=HUB_PIN_CAPS_SKIP, HUB_RING_CAPS=HUB_RING_CAPS, PIN_FIRST=PIN_FIRST,
               KEEP_FREE_CIRCLES=KEEP_FREE_CIRCLES, ESCAPE_RING=ESCAPE_RING, SPREAD=SPREAD,
               HORIZONTAL_FIRST=HORIZONTAL_FIRST, EP_KEEPOUT=EP_KEEPOUT, ANCHOR_REF=ANCHOR_REF,
-              FAB_REF_PREFIX=FAB_REF_PREFIX, DRC_RULES=DRC_RULES,
+              FAB_REF_PREFIX=FAB_REF_PREFIX, DRC_RULES=DRC_RULES, PERIMETER_5V=PERIMETER_5V,
               X1=X1, Y1=Y1, SCH=os.path.join(HERE, 'kvm.kicad_sch'),
               PCB=os.path.join(HERE, 'kvm.kicad_pcb'),
               FPLIBS={'CustomFootprints': os.path.join(HERE, 'CustomFootprints.pretty')},

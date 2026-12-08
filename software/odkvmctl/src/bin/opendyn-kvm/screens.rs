@@ -274,16 +274,17 @@ pub(crate) fn host_label(s: &Snapshot, h: Host) -> String {
     }
 }
 
-/// The hosts a screen can belong to here: both PCs, the wireless hosts paired now, and any other with a screen in
-/// `screens`.
+/// The hosts a screen can belong to here, in the rear panel's order: the board's PCs, the wireless hosts paired now,
+/// and any other with a screen in `screens`.
 fn hosts_offered(s: &Snapshot, screens: &[Screen; MAX_SCREENS]) -> Vec<Host> {
     let paired = |n: u8| s.bt.iter().any(|b| b.slot == n && b.bonded());
-    Host::ALL
+    Host::PANEL
         .iter()
         .copied()
-        .filter(|h| match h.bt_slot() {
-            None => true,
-            Some(n) => paired(n) || screens.iter().any(|x| x.host == Some(*h)),
+        .filter(|h| match (h.as_pc(), h.bt_slot()) {
+            (Some(pc), _) => s.has_pc(pc) || screens.iter().any(|x| x.host == Some(*h)),
+            (None, Some(n)) => paired(n) || screens.iter().any(|x| x.host == Some(*h)),
+            (None, None) => false,
         })
         .collect()
 }
@@ -291,7 +292,7 @@ fn hosts_offered(s: &Snapshot, screens: &[Screen; MAX_SCREENS]) -> Vec<Host> {
 /// Every host's colour: the PCs', and violet for the wireless hosts, as elsewhere.
 fn host_colors(s: &Snapshot) -> [Color32; HOSTS] {
     let pcs = pc_colors(s).map(look::color32);
-    core::array::from_fn(|i| if i < 2 { pcs[i] } else { crate::bluetooth::violet() })
+    core::array::from_fn(|i| pcs.get(i).copied().unwrap_or_else(crate::bluetooth::violet))
 }
 
 /// A picker for a profile's arrangement: none (screen hop off) or one of them. Returns the choice if it changed.
@@ -563,11 +564,11 @@ impl App {
                 self.screen_editor(ui, s, hop, &screens, i);
             }
             ui.separator();
-            // PC1 and PC2, and the wireless hosts with a screen here.
-            let hosts: Vec<Host> = Host::ALL
+            // The board's PCs, and the other hosts with a screen here.
+            let hosts: Vec<Host> = Host::PANEL
                 .iter()
                 .copied()
-                .filter(|h| h.as_pc().is_some() || screens.iter().any(|x| x.host == Some(*h)))
+                .filter(|h| h.as_pc().is_some_and(|pc| s.has_pc(pc)) || screens.iter().any(|x| x.host == Some(*h)))
                 .collect();
             egui::Grid::new("hop-mapping").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 for h in hosts {

@@ -113,6 +113,9 @@ const cv = $('cv'), ctx = cv.getContext('2d');
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const COL = { 0: css('--f-cu'), 1: css('--b-cu'), 2: css('--in2-cu'), 3: css('--in1-cu') };
+const BAND = '#f0b13a';   // the 5 V C plane: amber, distinct from any copper layer
+const TINT = '#d6a72c';   // the 3V3 plane area: the same amber, very faint
+const TINT_A = 'rgba(214,167,44,0.09)';
 let S = null, T = null, seq = -1, hl = null, show = { 0: true, 1: true, 2: true, 3: false }, showPads = true;
 let MK = [];                                        // marks, de-duplicated: a retry repeats the same spot
 let view = { s: 8, x: 0, y: 0 }, fitted = false, lastOk = 0;
@@ -159,6 +162,27 @@ function draw() {
   for (const o of S.outline) { o.forEach(([x, y], k) => k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath(); }
   ctx.fillStyle = css('--board'); ctx.fill('evenodd');
   ctx.strokeStyle = css('--edge'); ctx.lineWidth = 1.2 / view.s; ctx.stroke();
+  // the 3V3 plane area (In2.Cu): everything the board fills except the 5 V C band, faintly tinted
+  const band = S.band || null;
+  if (show[2] && band) {
+    ctx.beginPath();
+    for (const o of S.outline) { o.forEach(([x, y], k) => k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath(); }
+    for (const r of band) { r.forEach(([x, y], k) => k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath(); }
+    ctx.fillStyle = TINT_A; ctx.fill('evenodd');
+  }
+  // the 5 V C plane (In2.Cu): the band, as a marked region with a label, never hidden by copper.  S.band is its rings,
+  // [exterior, hole, ...]: the holes are the cut-outs round foreign drilled pads (the USB-C shield legs)
+  if (band) {
+    ctx.beginPath();
+    for (const r of band) { r.forEach(([x, y], k) => k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath(); }
+    ctx.fillStyle = 'rgba(240,177,58,0.42)'; ctx.fill('evenodd');   // the cut-outs round foreign holes stay empty
+    ctx.strokeStyle = BAND; ctx.lineWidth = 1.2 / view.s; ctx.stroke();
+    ctx.fillStyle = '#f6e3b4'; ctx.font = `${9 / view.s}px ui-monospace, Menlo, monospace`; ctx.textBaseline = 'middle';
+    const by = band[0].map(p => p[1]), bx = band[0].map(p => p[0]);
+    const xmid = (Math.min(...bx) + Math.max(...bx)) / 2;
+    ctx.fillText('+5V', xmid - 0.7, Math.min(...by) + 0.75);
+    ctx.fillText('+5V', xmid - 0.7, Math.max(...by) - 0.75);
+  }
   const net = hl === null ? -1 : S.nets.indexOf(hl);
   const dim = n => net >= 0 && n !== net;
   const segs = T ? T.segs : [], vias = T ? T.vias : [], hints = T ? (T.hints || []) : [];
@@ -264,7 +288,7 @@ function draw() {
   // vias: ring in the colour of every visible layer they serve, drill on top
   for (const v of vias) {
     ctx.globalAlpha = dim(v[2]) ? 0.2 : 0.95;
-    ctx.fillStyle = show[3] && S.nets[v[2]] === 'GND' ? COL[3] : (show[2] && S.nets[v[2]] === '+3V3' ? COL[2] : '#b9bcc4');
+    ctx.fillStyle = S.nets[v[2]] === '+5V' ? BAND : (show[3] && S.nets[v[2]] === 'GND' ? COL[3] : (show[2] && S.nets[v[2]] === '+3V3' ? COL[2] : '#b9bcc4'));
     ctx.beginPath(); ctx.arc(v[0], v[1], 0.3, 0, 2 * Math.PI); ctx.fill();
     ctx.fillStyle = css('--bg'); ctx.beginPath(); ctx.arc(v[0], v[1], 0.15, 0, 2 * Math.PI); ctx.fill();
   }

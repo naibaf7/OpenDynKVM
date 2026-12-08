@@ -16,7 +16,7 @@ use embassy_time::{Duration, Instant, Timer};
 use kvm_core::at32prog::{self, Attempt, Next};
 use kvm_proto::ctrl::Pc;
 use kvm_proto::descset::MAX_LEN;
-use kvm_proto::link::msg::{DESC_CHUNK, Reassembly, fragments, hello_flags};
+use kvm_proto::link::msg::{DESC_CHUNK, Dev, Reassembly, fragments, hello_flags};
 use kvm_proto::link::{Arq, FRAME_LEN, LinkMsg, MAX_MSG, Msg, PROTOCOL_VERSION, Prio};
 
 use crate::board::At32Lines;
@@ -53,9 +53,23 @@ fn encode(m: &LinkMsg) -> Option<Msg> {
     Msg::from_slice(&buf[..n]).ok()
 }
 
-/// Queues a report for IN endpoint `ep` of PC `k`; false if the queue is full.
-pub fn send_report(k: usize, ep: u8, data: &[u8]) -> bool {
-    encode(&LinkMsg::Report { ep, data }).is_some_and(|m| TO_AT_HI[k].try_send(m).is_ok())
+/// The AT32F405 and its USB controller that serve `pc`: OTGHS1 behind the hub for PC1 / PC2, OTGFS1 on the middle
+/// port for PC3 / PC4.
+pub fn at(pc: Pc) -> (usize, Dev) {
+    let (k, fs) = pc.link();
+    (k, if fs { Dev::Fs } else { Dev::Hs })
+}
+
+/// Queues a report for IN endpoint `ep` of `pc`; false if the queue is full.
+pub fn send_report(pc: Pc, ep: u8, data: &[u8]) -> bool {
+    let (k, dev) = at(pc);
+    encode(&LinkMsg::Report { dev, ep, data }).is_some_and(|m| TO_AT_HI[k].try_send(m).is_ok())
+}
+
+/// Queues a report for the LINK box chain on `pc`'s middle port; false if the queue is full.
+pub fn send_box_report(pc: Pc, data: &[u8]) -> bool {
+    let (k, _) = at(pc);
+    encode(&LinkMsg::BoxReport { data }).is_some_and(|m| TO_AT_HI[k].try_send(m).is_ok())
 }
 
 pub fn send_control(k: usize, m: &LinkMsg) -> bool {
@@ -161,6 +175,9 @@ pub async fn run<T: spi::Instance>(
             Exit::Ctl(LinkCtl::Dfu) => {
                 check = None;
                 set_fw_check(k, FwCheck::Skipped);
+                // 0.21.0: PC4 is parked off AT32F405 #2 while its ROM runs (it would offer DFU there too), until the
+                // chip is programmed or the board restarts.
+                lines.park(true);
                 at32isp::reset_to_rom(&mut lines).await;
                 info!("AT32F405 #{} is in its ROM bootloader", k + 1);
             }
@@ -309,8 +326,14 @@ async fn link_loop<T: spi::Instance>(
     }
 }
 
-fn pc(k: usize) -> Pc {
-    Pc::from_index(k)
+/// The PC that AT32F405 `k`'s controller `dev` serves.
+fn pc(k: usize, dev: Dev) -> Pc {
+    Pc::of_link(k, dev == Dev::Fs)
+}
+
+/// AT32F405 `k`'s middle port is in use (0.21.0, its TUSB320 answered).
+fn middle(k: usize) -> bool {
+    kvm::with_board(|b| b.kind.middle(pc(k, Dev::Fs)))
 }
 
 /// Link messages from AT32F405 `k` into the engine (core 0).
@@ -326,7 +349,12 @@ pub async fn dispatch(k: usize) -> ! {
             embassy_futures::select::Either::Second(()) => {
                 let up = LINK_UP[k].load(Ordering::Relaxed);
                 if was_up && !up {
-                    kvm::with(|e| e.pc_link_down(pc(k)));
+                    kvm::with(|e| {
+                        e.pc_link_down(pc(k, Dev::Hs));
+                        if middle(k) {
+                            e.pc_link_down(pc(k, Dev::Fs));
+                        }
+                    });
                 }
                 was_up = up;
                 continue;
@@ -343,25 +371,34 @@ pub async fn dispatch(k: usize) -> ! {
                     uart_log!("AT32F405 #{}: 12 MHz crystal NOT RUNNING, no USB to PC{}", k + 1, k + 1);
                 }
                 NO_CRYSTAL[k].store(no_crystal, Ordering::Relaxed);
-                kvm::with(|e| e.pc_hello(pc(k), fw_version));
+                kvm::with(|e| {
+                    e.pc_hello(pc(k, Dev::Hs), fw_version);
+                    if middle(k) {
+                        e.pc_hello(pc(k, Dev::Fs), fw_version);
+                    }
+                });
                 // Not answered (`link_loop` said this side's `Hello`); a restarted AT32F405 needs the descriptor set.
                 DESC_DIRTY[k].signal(());
             }
             LinkMsg::Status(s) => {
                 let stale = kvm::with(|e| {
-                    e.pc_status(pc(k), s);
+                    e.pc_status(pc(k, Dev::Hs), s);
                     s.desc_crc != e.descriptor_crc()
                 });
                 if stale {
                     DESC_DIRTY[k].signal(());
                 }
             }
-            LinkMsg::Report { ep, data } => kvm::with(|e| e.pc_out_report(pc(k), ep, data, now)),
-            LinkMsg::SetReport { iface, report_type, report_id, data } => {
-                kvm::with(|e| e.pc_set_report(pc(k), iface, report_type, report_id, data))
+            LinkMsg::Report { dev, ep, data } => kvm::with(|e| e.pc_out_report(pc(k, dev), ep, data, now)),
+            LinkMsg::SetReport { dev, iface, report_type, report_id, data } => {
+                kvm::with(|e| e.pc_set_report(pc(k, dev), iface, report_type, report_id, data))
             }
-            LinkMsg::ProtocolChanged { iface, protocol } => kvm::with(|e| e.pc_protocol(pc(k), iface, protocol)),
-            LinkMsg::CtrlRequest { tag, setup, offset, data } => {
+            LinkMsg::ProtocolChanged { dev, iface, protocol } => {
+                kvm::with(|e| e.pc_protocol(pc(k, dev), iface, protocol))
+            }
+            // One control transfer at a time per AT32F405, whichever controller it came from (the PC3 / PC4 side
+            // forwards only class requests on mirrored interfaces, as PC1 / PC2's).
+            LinkMsg::CtrlRequest { dev, tag, setup, offset, data } => {
                 if offset == 0 {
                     ctrl_tag = tag;
                     ctrl_setup = setup;
@@ -372,15 +409,33 @@ pub async fn dispatch(k: usize) -> ! {
                     continue;
                 }
                 if ctrl.is_complete() {
-                    kvm::with(|e| e.pc_ctrl_request(pc(k), ctrl_tag, ctrl_setup, ctrl.data()));
+                    kvm::with(|e| e.pc_ctrl_request(pc(k, dev), ctrl_tag, ctrl_setup, ctrl.data()));
                 }
             }
+            // The middle rear port (PC3 / PC4 on OTGFS1, 0.21.0): its USB device as the PC sees it, what discovery
+            // found (`middle`), and the LINK box chain's reports when it is a host.
+            LinkMsg::PortStatus(ps) => {
+                let stale = kvm::with(|e| {
+                    e.pc_port_status(pc(k, Dev::Fs), ps);
+                    ps.desc_crc != 0 && ps.desc_crc != e.descriptor_crc()
+                });
+                if stale {
+                    DESC_DIRTY[k].signal(());
+                }
+            }
+            LinkMsg::PortEvent(ev) => {
+                if crate::middle::EVENTS.try_send((k, ev)).is_err() {
+                    warn!("AT32F405 #{}: port event {} dropped", k + 1, ev);
+                }
+            }
+            LinkMsg::BoxReport { data } => kvm::with(|e| e.box_report(pc(k, Dev::Fs), data, now)),
             // RP2354B → AT32F405 only.
             LinkMsg::DescBegin { .. }
             | LinkMsg::DescData { .. }
             | LinkMsg::DescCommit
             | LinkMsg::CtrlReply { .. }
-            | LinkMsg::Command(_) => {}
+            | LinkMsg::Command { .. }
+            | LinkMsg::PortMode { .. } => {}
         }
     }
 }

@@ -1,6 +1,8 @@
-//! OpenDynKVM firmware for the AT32F405s: the USB device each PC sees (software.md §5).
+//! OpenDynKVM firmware for the AT32F405s: the USB devices the PCs see (software.md §5).
 //!
-//! One image serves both chips; the PC13 strap says which PC this one faces.
+//! One image serves both chips; the PC13 strap says which PCs this one faces: PC1 (behind its hub, on OTGHS1) and
+//! PC3 (the middle rear port, on OTGFS1) on #1, PC2 and PC4 on #2. The middle port is a USB host instead when a LINK
+//! box is plugged in there ([`port`]).
 #![no_std]
 #![no_main]
 
@@ -8,6 +10,8 @@ mod adc;
 mod board;
 mod clocks;
 mod link;
+mod otg;
+mod port;
 mod service;
 mod time;
 mod usb;
@@ -19,9 +23,9 @@ use embassy_executor::Spawner;
 use embassy_futures::select::select;
 use embassy_time::{Duration, Instant, Ticker};
 use embassy_usb_driver::{Endpoint as _, EndpointIn as _, EndpointOut as _};
-use embassy_usb_synopsys_otg as otg;
+use embassy_usb_synopsys_otg as synopsys;
 use kvm_proto::link::LinkMsg;
-use kvm_proto::link::msg::{Status, UsbSpeed, UsbState};
+use kvm_proto::link::msg::{Dev, PortRole, PortStatus, Status, UsbSpeed, UsbState};
 use kvm_usbdev::UsbCore;
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
@@ -42,30 +46,30 @@ struct FwId {
 #[used]
 static FW_ID: FwId = FwId { magic: *b"KVMAT32\x01", version: FW_VERSION };
 
-type Core = UsbCore<'static, usb::At32Driver>;
+type Core = UsbCore<'static, otg::Driver>;
 
-#[embassy_executor::task]
-async fn usb_task(core: &'static mut Core) -> ! {
-    let mut host = usb::Host::new();
+#[embassy_executor::task(pool_size = 2)]
+async fn usb_task(core: &'static mut Core, dev: Dev) -> ! {
+    let mut host = usb::Host::new(dev);
     core.run(&mut host).await
 }
 
-#[embassy_executor::task(pool_size = 7)]
-async fn ep_in(mut ep: otg::Endpoint<'static, otg::In>, index: usize) -> ! {
+#[embassy_executor::task(pool_size = 14)]
+async fn ep_in(mut ep: synopsys::Endpoint<'static, synopsys::In>, dev: Dev, index: usize) -> ! {
     loop {
-        let r = usb::IN_QUEUES[index].receive().await;
+        let r = usb::dev(dev).in_queues[index].receive().await;
         // A disabled endpoint (not configured yet) drops the report.
         let _ = ep.write(&r).await;
     }
 }
 
-#[embassy_executor::task(pool_size = 7)]
-async fn ep_out(mut ep: otg::Endpoint<'static, otg::Out>, index: usize) -> ! {
+#[embassy_executor::task(pool_size = 14)]
+async fn ep_out(mut ep: synopsys::Endpoint<'static, synopsys::Out>, dev: Dev, index: usize) -> ! {
     let mut buf = [0u8; 64];
     loop {
         ep.wait_enabled().await;
         if let Ok(n) = ep.read(&mut buf).await {
-            link::send(&LinkMsg::Report { ep: index as u8 + 1, data: &buf[..n] }).await;
+            link::send(&LinkMsg::Report { dev, ep: index as u8 + 1, data: &buf[..n] }).await;
         }
     }
 }
@@ -89,8 +93,8 @@ async fn vbus_sampler() -> ! {
     }
 }
 
-/// Status to the RP2354B every 100 ms and whenever something changes. Also holds the PC hub in reset while the PC
-/// gives no 5 V (`board::hold_hub`), and lets it go as soon as the 5 V is back.
+/// Status and port status to the RP2354B every 100 ms and whenever something changes. Also holds the PC hub in reset
+/// while the PC gives no 5 V (`board::hold_hub`), and lets it go as soon as the 5 V is back.
 #[embassy_executor::task]
 async fn status_task() -> ! {
     let mut ticker = Ticker::every(Duration::from_millis(100));
@@ -107,12 +111,12 @@ async fn status_task() -> ! {
             board::hold_hub(hold);
             info!("PC hub {}", if hold { "held in reset: no 5 V from the PC" } else { "released" });
         }
-        let usb_state = UsbState::from_u8(usb::USB_STATE.load(Ordering::Relaxed)).unwrap_or(UsbState::Detached);
+        let hs = usb::dev(Dev::Hs);
         // No VBUS from the PC means unpowered, whatever the core last saw.
-        let usb_state = if port.no_vbus() { UsbState::Unpowered } else { usb_state };
+        let usb_state = if port.no_vbus() { UsbState::Unpowered } else { usb::usb_state(Dev::Hs) };
         let speed = match usb_state {
             UsbState::Default | UsbState::Addressed | UsbState::Configured | UsbState::Suspended => {
-                if usb::is_high_speed() {
+                if otg::Port::Hs.is_high_speed() {
                     UsbSpeed::High
                 } else {
                     UsbSpeed::Full
@@ -128,15 +132,34 @@ async fn status_task() -> ! {
             vbus_mv,
             cc1_mv: port.cc1_mv,
             cc2_mv: port.cc2_mv,
-            frame: if usb::running() { usb::frame_number() } else { 0 },
-            resets: usb::RESETS.load(Ordering::Relaxed),
-            desc_crc: usb::ACTIVE_CRC.load(Ordering::Relaxed),
-            wake_enabled: usb::WAKE_ENABLED.load(Ordering::Relaxed),
+            frame: if usb::running() { otg::Port::Hs.frame_number() } else { 0 },
+            resets: otg::RESETS[otg::Port::Hs as usize].load(Ordering::Relaxed),
+            desc_crc: hs.active_crc.load(Ordering::Relaxed),
+            wake_enabled: hs.wake_enabled.load(Ordering::Relaxed),
             vdda_mv,
             temp_dc,
             vbus_min_mv: VBUS_MIN.swap(u16::MAX, Ordering::Relaxed).min(vbus_mv),
         };
         let _ = link::try_send(&LinkMsg::Status(s));
+        let _ = link::try_send(&LinkMsg::PortStatus(port_status()));
+    }
+}
+
+/// The middle port, for the RP2354B.
+fn port_status() -> PortStatus {
+    let (mode, role, attached) = port::status();
+    let fs = usb::dev(Dev::Fs);
+    let device = role == PortRole::Device;
+    PortStatus {
+        mode,
+        role,
+        sink_held: board::sink_held(),
+        usb_state: if device { usb::usb_state(Dev::Fs) } else { UsbState::Unpowered },
+        resets: otg::RESETS[otg::Port::Fs as usize].load(Ordering::Relaxed),
+        frame: if device { otg::Port::Fs.frame_number() } else { 0 },
+        desc_crc: fs.active_crc.load(Ordering::Relaxed),
+        wake_enabled: device && fs.wake_enabled.load(Ordering::Relaxed),
+        attached,
     }
 }
 
@@ -162,20 +185,25 @@ async fn main(spawner: Spawner) {
     }
     usb::set_running();
 
-    static EP_OUT_BUF: StaticCell<[u8; 64 * 8]> = StaticCell::new();
-    static CORE: StaticCell<Core> = StaticCell::new();
-    let driver = usb::At32Driver::new(EP_OUT_BUF.init([0; 64 * 8]));
-    let (core, eps) = unwrap!(UsbCore::new(driver).ok());
-    let core = CORE.init(core);
+    static EP_OUT_BUF: StaticCell<[[u8; 64 * 8]; 2]> = StaticCell::new();
+    static CORES: StaticCell<[Core; 2]> = StaticCell::new();
+    let [hs_buf, fs_buf] = EP_OUT_BUF.init([[0; 64 * 8]; 2]);
+    let (hs, hs_eps) = unwrap!(UsbCore::new(otg::Driver::new(otg::Port::Hs, hs_buf)).ok());
+    let (fs, fs_eps) = unwrap!(UsbCore::new(otg::Driver::new(otg::Port::Fs, fs_buf)).ok());
+    let [hs, fs] = CORES.init([hs, fs]);
 
-    for (i, ep) in eps.ins.into_iter().enumerate() {
-        spawner.spawn(unwrap!(ep_in(ep, i)));
-    }
-    for (i, ep) in eps.outs.into_iter().enumerate() {
-        spawner.spawn(unwrap!(ep_out(ep, i)));
+    for (dev, eps) in [(Dev::Hs, hs_eps), (Dev::Fs, fs_eps)] {
+        for (i, ep) in eps.ins.into_iter().enumerate() {
+            spawner.spawn(unwrap!(ep_in(ep, dev, i)));
+        }
+        for (i, ep) in eps.outs.into_iter().enumerate() {
+            spawner.spawn(unwrap!(ep_out(ep, dev, i)));
+        }
     }
     spawner.spawn(unwrap!(service::run(role)));
     spawner.spawn(unwrap!(status_task()));
     spawner.spawn(unwrap!(vbus_sampler()));
-    spawner.spawn(unwrap!(usb_task(core)));
+    spawner.spawn(unwrap!(usb_task(hs, Dev::Hs)));
+    spawner.spawn(unwrap!(usb_task(fs, Dev::Fs)));
+    spawner.spawn(unwrap!(port::run()));
 }

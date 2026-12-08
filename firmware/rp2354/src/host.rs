@@ -379,8 +379,9 @@ async fn run_device(index: usize, handle: &Handle, info: &EnumerationInfo) {
         }
         probed.config.clone()
     };
-    if kvm::with(|e| e.port_info(port).state) != PortState::Hosted {
-        // Passthrough (the router moves it away) or unsupported: nothing to run here.
+    if !matches!(kvm::with(|e| e.port_info(port).state), PortState::Hosted | PortState::LinkBox) {
+        // Passthrough (the router moves it away) or unsupported: nothing to run here. A LINK box's reports go to the
+        // engine's master of its chain, as a device's do.
         DETACH[index].wait().await;
         return;
     }

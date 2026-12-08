@@ -284,6 +284,8 @@ fn code_legend(kc: u16, layout: Layout, style: Style) -> String {
                 HotkeyAction::PrevHost => "←H".into(),
                 HotkeyAction::SelectHost(Host::Pc1) => "PC1".into(),
                 HotkeyAction::SelectHost(Host::Pc2) => "PC2".into(),
+                HotkeyAction::SelectHost(Host::Pc3) => "PC3".into(),
+                HotkeyAction::SelectHost(Host::Pc4) => "PC4".into(),
                 HotkeyAction::SelectHost(h) => format!("H{}", h.bt_slot().unwrap_or(0)),
                 HotkeyAction::NextProfile => "P→".into(),
                 HotkeyAction::PrevProfile => "←P".into(),

@@ -5,7 +5,7 @@ members = ["crates/*", "software/odkvmctl", "xtask"]
 exclude = ["firmware/rp2354", "firmware/at32f405", "firmware/at32-box", "firmware/esp32c3", "firmware/esp32"]
 
 [workspace.package]
-version = "0.1.67"
+version = "0.1.68"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"
@@ -15,6 +15,7 @@ kvm-proto = { path = "crates/kvm-proto" }
 kvm-hid = { path = "crates/kvm-hid" }
 kvm-core = { path = "crates/kvm-core" }
 kvm-usbdev = { path = "crates/kvm-usbdev" }
+kvm-usbhost = { path = "crates/kvm-usbhost" }
 kvm-map = { path = "crates/kvm-map" }
 kvm-classic = { path = "crates/kvm-classic" }
 heapless = "0.9"

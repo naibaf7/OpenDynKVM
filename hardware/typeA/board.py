@@ -2,8 +2,9 @@
 Type A switch board -- schematic netlist and PCB specs (hardware/typeA/board.py).
 
 The 3:1 Type A extension box: the Type B box (hardware/typeB/board.py) with the video path changed for the Type A
-interface (extensions_plan.md §9).  Same 70 x 64 mm outline, the same USB-C ports, power path, LINK interconnect,
-AT32F405 (the same pin map: one firmware for both boxes, PC14 high = Type A), button and LED; the generic generators
+interface (extensions_plan.md §9).  Same 70 x 64 mm outline, the same USB-C ports (Port A on the AT32's OTGHS1, Port B
+on its OTGFS1, scratch/4USB.md §4), power path, AT32F405 with its 12 MHz crystal (the same pin map: one firmware for
+both boxes, PC14 high = Type A), button and LED; the generic generators
 in hardware/tools/ import it (uv run tools/gen_schematic.py --board typeA / uv run tools/gen_pcb.py --board typeA).
 The blocks the two boxes share are copies of Type B's: a fix there belongs here too.
 
@@ -84,7 +85,7 @@ LED_S_Y = EB.LED_S_Y
 BTN_S_Y = EB.BTN_S_Y
 BTN_X = EB.BTN_X
 PORT_X = EB.PORT_X
-PORT_PLACE = EB.port_place()     # both ports: the macro at each connector, each port's data-line ESD
+PORT_PLACE = EB.port_place()     # both ports: the macro at each connector (its USBLC6 among them)
 HW_VERSION = EB.HW_VERSION
 VERSION_AT = EB.VERSION_AT
 STACKUP_NAME = EB.STACKUP_NAME
@@ -122,9 +123,7 @@ SYS_BULK, PMUX_REF, PMUX_CIN, BUCK_REF, BUCK_CIN, BUCK_COUT = (PP.SYS_BULK, PP.P
 # the port, ID goes low -> the port's switch turns on and SYS_5V flows out.  The pull-ups (100k to SYS_5V) are in the
 # port macro (block 1/8).
 
-# ══ 3. USB-C interconnect (TS3USB221 + THVD1406) ═════════════════════════════
-lib.block(3)
-IC = lib.interconnect()          # shared (extension_base.BoardLib.interconnect)
+# (block 3, the USB interconnect - TS3USB221 + THVD1406 - left on 2026-12-08: each port goes straight to the AT32)
 # ══ 9. Power input (2026-12-02): a power-only USB-C and the TPS2121 that prefers it to the chain (shared) ══
 lib.block(9)
 PW = lib.power_input()
@@ -257,37 +256,17 @@ RD_STRAP_PADS = [lib.part('R', 'Device:R', 'DNP', R0402, {'1': net, '2': rail}, 
                  for net in ('RD_EQLS', 'RD_EQHS', 'RD_FG') for rail in ('+3V3', 'GND')]
 RD_BULK = lib.C('4.7uF', '+3V3')
 
-# ══ 6. AT32F405 (crystal-less 48 MHz HICK) ═══════════════════════════════════
+# ══ 6. AT32F405 (12 MHz crystal; Port A on OTGHS1, Port B on OTGFS1) ═══════════════════
 lib.block(6)
-# The Type B box's pin map (typeB/board.py block 6), with the Type A roles on the pins Type B leaves to it:
+# The shared AT32 (extension_base.AT32_PINS / BoardLib.at32: its pin map, crystal, 12k, BOOT0, SWD and decoupling, the
+# same on both boxes), with the Type A roles on the pins Type B leaves to it:
 #   PB6/PB7 I2C1 SCL/SDA = PC A's DDC, PB10/PB3 I2C2 = PC B's, PA8/PB4 I2C3 = PC C's (the EDID slaves, table 5's I2C
 #   pins), PB8/PB9 = the monitor's DDC (bit-banged EDID read), PA4/PA5/PA6 = the PCs' HPD, PA15 = RD_HPD,
-#   PA0 = MON_HPD.  All of them 5 V tolerant (FT/FTf; PA0/PA4-PA6 FTa as digital pins).  PC14 high: Type A.
-at = {str(p): None for p in range(1, 49)}
-at.update({'1': '+3V3', '28': '+3V3', '48': '+3V3', '9': '+3V3', '8': 'GND', '23': 'GND', '47': 'GND',
-           '7': 'NRST', '44': 'BOOT0', '2': 'BUTTON', '3': 'BOARD_ID',
-           '10': 'MON_HPD', '11': 'MUX_EN', '12': 'LINK_TX', '13': 'LINK_RX',
-           '14': 'PORT_A_HPD_DRV', '15': 'PORT_B_HPD_DRV', '16': 'PORT_C_HPD_DRV', '17': 'LED_DATA',
-           '18': 'MUX1_AB_SEL', '19': 'MUX1_SB_SEL', '20': 'MUX2_AB_SEL', '35': 'MUX2_SB_SEL',
-           '41': 'BUS_SEL', '22': 'FAULT_A', '24': 'FAULT_B', '30': 'DBG_TX',
-           '42': 'PORT_A_SCL', '43': 'PORT_A_SDA', '21': 'PORT_B_SCL', '39': 'PORT_B_SDA',
-           '29': 'PORT_C_SCL', '40': 'PORT_C_SDA', '45': 'MON_SCL', '46': 'MON_SDA', '38': 'RD_HPD',
-           '32': 'AT32_USB_DM', '33': 'AT32_USB_DP', '34': 'SWDIO', '37': 'SWCLK'})
-lib.part('U', 'KVM:AT32F405CCT7', 'AT32F405CCT7', 'Package_QFP:LQFP-48_7x7mm_P0.5mm', at,
-     lcsc='C47115471', mpn='AT32F405CCT7')
-BOOT0_PULL = lib.R('3.3k', 'BOOT0', 'GND')      # 3.3k: the datasheet's "3.3 kOhm or below" (pin table note 7); 10k until 2026-12-02
-lib.part('TP', 'Connector:TestPoint', 'BOOT0', 'TestPoint:TestPoint_Pad_D1.0mm', {'1': 'BOOT0'}, in_bom=False)
-# PC14 = the board strap: 10k to +3V3 here, to GND on Type B.
-BOARD_STRAP = lib.R('10k', 'BOARD_ID', '+3V3')       # PC14 high: Type A
-lib.part('J', 'Connector:Conn_ARM_SWD_TagConnect_TC2030-NL', 'SWD AT32',
-     'Connector:Tag-Connect_TC2030-IDC-NL_2x03_P1.27mm_Vertical',
-     {'1': '+3V3', '2': 'SWDIO', '3': 'NRST', '4': 'SWCLK', '5': 'GND', '6': 'DBG_TX'}, in_bom=False)
-# VDDA dedicated decoupling (pin 9, analog rail) -- placed beside the AT32, same net as other +3V3
-lib.C('100nF', '+3V3')                     # VDDA's 100 nF: on B.Cu under pin 9 (PIN_CAP_CHIPS)
-VDDA_BULK = lib.C('1uF', '+3V3')
-AT_DECOUPLE = [lib.C(v, '+3V3') for v in ('100nF', '100nF', '100nF', '100nF', '1uF')]   # the 100 nF: B.Cu, per pin
-# NRST: the 100 nF only (the pin has a permanent 65-130k pull-up); the button on PC13's own pull-up (as on Type B)
-NRST_CAP = lib.C('100nF', 'NRST')
+#   PA0 = MON_HPD.  All of them 5 V tolerant (FT/FTf; PA0/PA4-PA6 FTa as digital pins).
+AC = lib.at32({'10': 'MON_HPD', '14': 'PORT_A_HPD_DRV', '15': 'PORT_B_HPD_DRV', '16': 'PORT_C_HPD_DRV',
+               '42': 'PORT_A_SCL', '43': 'PORT_A_SDA', '21': 'PORT_B_SCL', '39': 'PORT_B_SDA',
+               '29': 'PORT_C_SCL', '40': 'PORT_C_SDA', '45': 'MON_SCL', '46': 'MON_SDA', '38': 'RD_HPD'},
+              strap_rail='+3V3')                 # PC14 high: Type A
 
 # ══ 7. Side-mounted button + status LED, mounting holes ═════════════════════════
 lib.block(7)
@@ -311,18 +290,17 @@ lib.part('D', 'KVM:SK6812SIDE-A', 'Status LED', 'CustomFootprints:LED_SK6812SIDE
 MOUNT_HOLES = lib.mounting_holes()
 
 BLOCK_TITLES = {
-    1: '1. USB-C Port A (USB / LINK): connector, TVS, TUSB320LAI, TPS2552',
+    1: '1. USB-C Port A (USB / LINK, AT32 OTGHS1): connector, TVS, USBLC6, TUSB320LAI, TPS2552',
     2: '2. Power path (TPS2121, 3.3 V buck)',
-    3: '3. USB-C interconnect (TS3USB221 + THVD1406)',
     4: '4. Video connectors (3 x north PC ports, 1 x south common)',
     5: '5. Video mux (2 x TMUXHS4612) + PI3HDX12311 redriver',
-    6: '6. AT32F405 (crystal-less 48 MHz HICK)',
+    6: '6. AT32F405 (12 MHz crystal, OTGHS1 + OTGFS1)',
     7: '7. Side-mounted button + status LED, mounting holes',
-    8: '8. USB-C Port B (LINK): connector, TVS, TUSB320LAI, TPS2552',
+    8: '8. USB-C Port B (LINK, AT32 OTGFS1 host): connector, TVS, USBLC6, TUSB320LAI, TPS2552',
     9: '9. Power input (power-only USB-C, TPS2121 local-first)',
 }
 
-LAYOUT = {1: (20, 30), 8: (20, 140), 2: (20, 250), 3: (20, 400), 4: (350, 30), 5: (350, 440),
+LAYOUT = {1: (20, 30), 8: (20, 140), 2: (20, 250), 4: (350, 30), 5: (350, 440),
           6: (690, 30), 7: (690, 220), 9: (690, 330)}
 COLUMN_W = 280.0
 
@@ -341,8 +319,8 @@ def build():
 
 # ══ PCB spec (build_pcb) ════════════════════════════════════════════════════════
 # Layout (2026-12-02): Type B's.  Every part the two boxes share sits where extension_base puts it - the receptacle
-# pitch, both muxes, the mounting holes and the whole east half (east_placement: the USB-C port macros, the power court,
-# the USB interconnect, the AT32 court) - and is never moved for this board; this board places its own parts round
+# pitch, both muxes, the mounting holes and the whole east half (east_placement: the USB-C port macros, the power court;
+# at32_placement: the AT32 court) - and is never moved for this board; this board places its own parts round
 # them: the redriver and its caps, the HDMI sideband passives (one macro, the same at every receptacle), the DDC
 # listener.  70 x 64 mm, origin (100, 100).
 
@@ -397,7 +375,7 @@ PIN_CAP_AT = {f'{RD_REF}.{pin}': (RD_X + dx, round(RD_Y - RD_VIA_DY + 1.1, 3))
 # courtyard (5.0 mm from its origin).  Until 2026-12-02 PC B's set sat 10 mm away beside MUX 2.
 SB_ROW = 7.8             # 2026-12-03: behind the video ESD row (0.15 mm off the sideband ESD's courtyard); 7.1 since
 #                          2026-12-02 (1 mm further than 6.1, for the receptacle pins' escapes)
-SB_DX = (2.5, 3.65, 4.8, 5.95)
+SB_DX = (2.4, 4.0, 5.6, 7.2)   # 1.6 mm pitch (was 1.15): room for the escapes round each resistor
 
 
 def sb_macro(x0, y0, sgn, parts):
@@ -448,10 +426,10 @@ PLACEMENT = {
     # the HDMI sideband passives (SB_PLACE) and the monitor's 5 V PTC north-west of its set
     **SB_PLACE,
     MON_PTC: (MON_X - SB_DX[3], TA_S_Y - SB_ROW - 2.8, 90),
-    # PC B's HPD FET east of its sideband row (2026-12-02), between it and PC C's lane rows into MUX 2 (y >= 117): left
-    # to the placer it landed at (142.8, 122.35), in those lanes' entry into MUX 2's east side (the rows run past
-    # MUX2_XY y - 1.4, the lane area's edge); on B.Cu under the row its vias crowded PC B's DDC escapes
-    HPD_FETS['PORT_B']: (143.5, 114.3, 90),
+    # PC A and PC B's HPD FETs on B.Cu under their sideband rows, the same spot and orientation as PC C's (x0 + 4.5,
+    # 116.6, 0) - 2026-12-08, like Q403, east of each sideband row's gate pad
+    HPD_FETS['PORT_A']: (PC_X[0] + 4.5, 116.6, 0, 'B'),
+    HPD_FETS['PORT_B']: (PC_X[1] + 4.5, 116.6, 0, 'B'),
     # PC C's (2026-12-02) between its sideband row (y <= 114.0) and the SWD Tag-Connect (y >= 118.4), by hand since the
     # Tag-Connect moved north into the spot the placer had used
     # 2026-12-03: on B.Cu right under its sideband row, which moved 0.7 mm south behind the video ESD and left it no room
@@ -459,29 +437,19 @@ PLACEMENT = {
     HPD_FETS['PORT_C']: (164.5, 116.6, 0, 'B'),
     # the LED's 5 V data buffer beside the LED
     'U701': EB.U701_POS,
-    # the east half: two USB-C port macros on the south edge, the USB interconnect between them, the power court north
-    # of them (extension_base.east_placement: Type B's spots, shared)
-    **EB.east_placement(PP, IC, PW),
-    # the AT32 court: the AT32, the SWD Tag-Connect east of it (its three alignment holes go through the board, so
-    # nothing sits under it on B.Cu), the BOOT0 pad below it on B.Cu
-    'U601': EB.U601_POS,
-    'J601': EB.J601_POS, 'TP601': EB.TP601_POS,
-    # its passives beside the pins they serve, as on Type B: a row north of the north pins - the MUX_EN pull-up over
-    # pin 11, VDDA's 1 uF over pin 9, the NRST cap over pin 7, the board strap over pin 3, the spare 100 nF over
-    # pin 1, BOOT0's pull-down at the north-east corner; the three select pull-downs west of pins 18-20; MUX2_SB_SEL's
-    # pull-down under pin 35 and the second 1 uF under pin 28, south
-    MUX_PULLS[0]: EB.AT32_NORTH_ROW[0], VDDA_BULK: EB.AT32_NORTH_ROW[1], NRST_CAP: EB.AT32_NORTH_ROW[2],
-    BOARD_STRAP: EB.AT32_NORTH_ROW[3], AT_DECOUPLE[3]: EB.AT32_NORTH_ROW[4], BOOT0_PULL: EB.AT32_NORTH_ROW[5],
-    MUX_PULLS[1]: EB.AT32_SELECTS_POS[0], MUX_PULLS[2]: EB.AT32_SELECTS_POS[1], MUX_PULLS[3]: EB.AT32_SELECTS_POS[2],
-    MUX_PULLS[4]: EB.MUX_PULLS4_POS, AT_DECOUPLE[4]: EB.AT_DECOUPLE4_POS,
+    # the east half: two USB-C port macros on the south edge, the power court north of them (extension_base
+    # east_placement: Type B's spots, shared)
+    **EB.east_placement(PP, PW),
+    # the AT32 court with its crystal and its passives (extension_base.at32_placement, shared)
+    **EB.at32_placement(AC, MUX_PULLS),
 }
 
 # Auto-placed passives: caps by their IC pins (PIN_CAP pass for the dense ICs), resistors radially - outside KEEP_FREE.
 # Decoupling on B.Cu under or right beside the supply pin it serves (2026-12-01, as on Type B): the redriver's four VDD
 # pins, the AT32 under its body, the muxes, the USB-C port macro parts and the LED buffer outward beside their pins.
-PIN_CAP_CHIPS = (RD_REF, 'U601', MUX_REFS[0], MUX_REFS[1], 'U301', 'U302', 'U101', 'U801', 'U701')
+PIN_CAP_CHIPS = (RD_REF, 'U601', MUX_REFS[0], MUX_REFS[1], 'U101', 'U801', 'U701')
 POWER_NETS = {'GND', '+3V3', 'SYS_5V', 'CC_VDD_A', 'CC_VDD_B'}     # the supplies a cap decouples (tools/gen_pcb.py)
-PIN_CAP_OUTWARD = {RD_REF, MUX_REFS[0], MUX_REFS[1], 'U301', 'U302', 'U101', 'U801', 'U701'}
+PIN_CAP_OUTWARD = {RD_REF, MUX_REFS[0], MUX_REFS[1], 'U101', 'U801', 'U701'}
 PIN_CAP_UNDER = (1.5, 1.7, 1.9, 2.1, 2.3, 2.5, 2.7)
 PIN_CAP_OUT = (1.05, 1.25, 1.45, 1.7, 2.0, 2.4, 2.9)
 PIN_CAP_OUT_OK = True
@@ -893,7 +861,7 @@ TIE_VIAS = {
     **{f'{RD_REF}.{pin}': (RD_X + dx, RD_Y - RD_VIA_DY, RD_X + px, RD_Y - 1.9)
        for pin, dx, px in (('9', -1.5, -1.2), ('6', 0.0, 0.0), ('3', 1.5, 1.2))},
     f'{RD_REF}.22': (RD_X, RD_Y + RD_VIA_DY_OUT, RD_X, RD_Y + 1.9),
-    **EB.shared_tie_vias(MUX_REFS),     # each mux's VCC pin 36, the TS3USB221's VCC
+    **EB.shared_tie_vias(MUX_REFS),     # each mux's VCC pin 36
 }
 
 
@@ -936,10 +904,9 @@ def route_spec():
         planned_lanes=_com_reversal() + _mon_fanin() + [it for it in _esd_stubs() if it[0] in MON_LANE_NETS],
         net_layer_cost=EB.NET_LAYER_COST,
         planned_copper=_mux_escapes() + EB.court_taps() + _rd_hpd(),
-        # the port connector fan-out, laid before the lanes so the USB pairs (the port A -> switch -> AT32 path, the
-        # path that matters) can run from it as pairs
+        # the port connector fan-out, laid before the lanes so the USB pairs can run from it as pairs
         usb_fanout=EB.port_fanout(),
-        # the USB pairs routed as pairs, on B.Cu (the port A -> TS3USB221 -> AT32 path; shared with the other box:
+        # the USB pairs routed as pairs, on B.Cu (Port A -> OTGHS1, Port B -> OTGFS1; shared with the other box:
         # extension_base.usb_links)
         usb_links=EB.usb_links(),
         # the AT32's video-side lines never go into the power section: they only crossed it on their way round the

@@ -13,8 +13,7 @@ keeps out of the repository's environment (../../pyproject.toml), which follows 
 
 - **Tray:** floor and walls. Under each of the board's four M3 holes sits a corner post with a hole for an M3 heat-set
   insert (or a self-tapping screw, FASTENER). The front wall has a notch per USB-A port (open at the top, the lid
-  closes it) and a window per side LED; the rear wall has a window per USB-C receptacle (since board 0.20.0 also the
-  LINK connector, J1801, which was a JST SH before). The windows take a cable's plug body, not just the receptacle. Since board 0.19.0 the side LEDs are on
+  closes it) and a window per side LED; the rear wall has a window per USB-C receptacle (board 0.21.0 removed the LINK connector, which 0.20.0 had at the rear). The windows take a cable's plug body, not just the receptacle. Since board 0.19.0 the side LEDs are on
   the board's underside: their windows are below the board (under a USB-A notch they run into it), and the two front
   posts keep only their outboard arm towards the front wall, so the PC1 / PC2 LEDs beside them shine past.
 - **Lid:** a flat plate on the walls: a countersunk M3 hole over each post, a cutout for the keycap, a pinhole over

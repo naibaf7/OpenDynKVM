@@ -13,7 +13,7 @@ pub const PAYLOAD_LEN: usize = REPORT_LEN - 2;
 /// The protocol's version. A host and the firmware talk only when theirs are the same: otherwise the host offers the
 /// firmware it came with, and nothing else (`GetInfo` and the `Fw*` requests are all it uses then). Raised with every
 /// change of a message, a config key or a value.
-pub const PROTOCOL_VERSION: u8 = 16;
+pub const PROTOCOL_VERSION: u8 = 17;
 
 /// Vendor usage page and usage of the control interface; hosts discover it by these, not by VID/PID.
 pub const USAGE_PAGE: u16 = 0xFF4B;
@@ -28,29 +28,95 @@ pub const FW_CHUNK: usize = 56;
 pub const STRING_MAX: usize = 58;
 
 wire_enum! {
-    pub enum Pc { Pc1 = 1, Pc2 = 2 }
+    /// A PC on one of the KVM's rear USB-C ports. PC1 and PC2 are the full ports (a hub, so pass-through too); PC3 and
+    /// PC4, the middle ports, are on boards from 0.21.0 only ([`caps::PCS4`]) and serve the KVM's own devices.
+    pub enum Pc { Pc1 = 1, Pc2 = 2, Pc3 = 3, Pc4 = 4 }
 }
 
+/// PCs the protocol knows ([`Pc`]); a board before 0.21.0 has the first two.
+pub const PCS: usize = 4;
+
 impl Pc {
-    pub const fn other(self) -> Pc {
-        match self {
-            Pc::Pc1 => Pc::Pc2,
-            Pc::Pc2 => Pc::Pc1,
-        }
-    }
+    /// The rear panel's order, left to right: odd numbers on the left, even ones on the right (scratch/4USB.md D1).
+    pub const PANEL: [Pc; PCS] = [Pc::Pc1, Pc::Pc3, Pc::Pc4, Pc::Pc2];
 
     pub const fn index(self) -> usize {
         self as usize - 1
     }
 
-    pub const fn from_index(i: usize) -> Pc {
-        if i == 0 { Pc::Pc1 } else { Pc::Pc2 }
+    pub const fn from_index(i: usize) -> Option<Pc> {
+        match i {
+            0 => Some(Pc::Pc1),
+            1 => Some(Pc::Pc2),
+            2 => Some(Pc::Pc3),
+            3 => Some(Pc::Pc4),
+            _ => None,
+        }
     }
 
     pub const fn name(self) -> &'static str {
         match self {
             Pc::Pc1 => "pc1",
             Pc::Pc2 => "pc2",
+            Pc::Pc3 => "pc3",
+            Pc::Pc4 => "pc4",
+        }
+    }
+
+    /// Its port has a hub, so a front device can be passed through to it (the front routers reach Hub-1 and Hub-2
+    /// only): PC1 and PC2.
+    pub const fn has_hub(self) -> bool {
+        matches!(self, Pc::Pc1 | Pc::Pc2)
+    }
+
+    /// One of the middle ports (boards from 0.21.0): its CC controller decides between a PC, a charger and a box.
+    pub const fn is_middle(self) -> bool {
+        !self.has_hub()
+    }
+
+    /// The AT32F405 that serves it (0: #1, the left one; 1: #2) and whether through its full-speed controller
+    /// (OTGFS1, the middle port) rather than the high-speed one behind the hub.
+    pub const fn link(self) -> (usize, bool) {
+        match self {
+            Pc::Pc1 => (0, false),
+            Pc::Pc2 => (1, false),
+            Pc::Pc3 => (0, true),
+            Pc::Pc4 => (1, true),
+        }
+    }
+
+    /// The PC an AT32F405's controller serves ([`Pc::link`] turned round).
+    pub const fn of_link(at32: usize, fs: bool) -> Pc {
+        match (at32, fs) {
+            (0, false) => Pc::Pc1,
+            (0, true) => Pc::Pc3,
+            (_, false) => Pc::Pc2,
+            (_, true) => Pc::Pc4,
+        }
+    }
+
+    /// The PC LED that shows it: 0 the left one (PC1, PC3), 1 the right one (PC2, PC4).
+    pub const fn led(self) -> usize {
+        self.link().0
+    }
+
+    /// The other PC on the same LED and the same AT32F405.
+    pub const fn sibling(self) -> Pc {
+        match self {
+            Pc::Pc1 => Pc::Pc3,
+            Pc::Pc3 => Pc::Pc1,
+            Pc::Pc2 => Pc::Pc4,
+            Pc::Pc4 => Pc::Pc2,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Pc> {
+        match s {
+            "pc1" | "1" => Some(Pc::Pc1),
+            "pc2" | "2" => Some(Pc::Pc2),
+            "pc3" | "3" => Some(Pc::Pc3),
+            "pc4" | "4" => Some(Pc::Pc4),
+            _ => None,
         }
     }
 }
@@ -265,6 +331,8 @@ impl Routing {
         Routing::Follow,
         Routing::Pin(Host::Pc1),
         Routing::Pin(Host::Pc2),
+        Routing::Pin(Host::Pc3),
+        Routing::Pin(Host::Pc4),
         Routing::Pin(Host::Bt1),
         Routing::Pin(Host::Bt2),
         Routing::Pin(Host::Bt3),
@@ -324,6 +392,9 @@ wire_enum! {
         /// The KVM's Bluetooth module: an ESP32-C3 board with the module's firmware on this port, for a KVM without the
         /// module on board (software.md §4.13). `Status.bt_module` says how it is doing.
         Module = 7,
+        /// A LINK box (link-protocol.md), plugged in with an A-to-C cable: the KVM is the master of its chain
+        /// (`Request::GetBox`).
+        LinkBox = 8,
     }
 }
 
@@ -367,7 +438,54 @@ wire_enum! {
 }
 
 wire_enum! {
-    pub enum PowerSource { PwrPort = 0, PcBus = 1 }
+    /// What the KVM runs from. Boards before 0.21.0: the PWR/SERVICE port, or the PCs' bus power through their
+    /// mux. Boards from 0.21.0: one of the four rear ports (inferred from the muxes' preference, the sink gates and which
+    /// ports have VBUS), or not known yet.
+    pub enum PowerSource { PwrPort = 0, PcBus = 1, Pc1 = 0x11, Pc2 = 0x12, Pc3 = 0x13, Pc4 = 0x14, Unknown = 0xFF }
+}
+
+impl PowerSource {
+    pub const fn pc(pc: Pc) -> PowerSource {
+        match pc {
+            Pc::Pc1 => PowerSource::Pc1,
+            Pc::Pc2 => PowerSource::Pc2,
+            Pc::Pc3 => PowerSource::Pc3,
+            Pc::Pc4 => PowerSource::Pc4,
+        }
+    }
+
+    /// The PC whose port feeds the KVM (boards from 0.21.0).
+    pub const fn as_pc(self) -> Option<Pc> {
+        match self {
+            PowerSource::Pc1 => Some(Pc::Pc1),
+            PowerSource::Pc2 => Some(Pc::Pc2),
+            PowerSource::Pc3 => Some(Pc::Pc3),
+            PowerSource::Pc4 => Some(Pc::Pc4),
+            _ => None,
+        }
+    }
+}
+
+wire_enum! {
+    /// What is on a middle rear port (PC3 / PC4, boards from 0.21.0), as its CC controller and USB found it.
+    pub enum MiddleState {
+        /// Not a middle port, or the board has none.
+        None = 0,
+        Empty = 1,
+        /// A source that hasn't shown what it is yet: the KVM is a USB device and waits for a bus reset, then probes.
+        Discovering = 2,
+        /// A PC: the port is its KVM device.
+        Pc = 3,
+        /// A source that is no PC and no box (a charger, a PC that doesn't talk): the port may power the KVM.
+        Charger = 4,
+        /// A LINK box (or the first of a chain): the KVM is its USB host and powers it.
+        LinkBox = 5,
+        /// A USB device that isn't a LINK device: the port doesn't talk to it. One the KVM sources keeps its 5 V
+        /// while attached (the CC controller switches VBUS, not the firmware).
+        Foreign = 6,
+        /// The board's CC controller for this port didn't answer at boot: the port is off.
+        Unavailable = 7,
+    }
 }
 
 wire_enum! {
@@ -406,6 +524,8 @@ wire_enum! {
         Power = 4,
         /// Screen hop: the pointer was pushed across a screen edge onto the other PC's screen.
         Edge = 5,
+        /// A switch box's button (link-protocol.md §12).
+        Box = 6,
     }
 }
 
@@ -417,10 +537,14 @@ wire_enum! {
     pub enum Target {
         Pc1 = 1,
         Pc2 = 2,
-        /// The other PC; from a Bluetooth host, back to the PC that was active before it.
-        Toggle = 3,
-        /// The next target in the order PC1, PC2, Bluetooth hosts 1–4, skipping hosts that aren't ready.
-        Next = 4,
+        Pc3 = 3,
+        Pc4 = 4,
+        /// The host that was active before this one (on a board with two PCs and no Bluetooth host: the other PC).
+        Toggle = 5,
+        /// The next / previous target in the rear panel's order (PC1, PC3, PC4, PC2), then Bluetooth hosts 1–4,
+        /// skipping hosts that the board lacks or that aren't ready.
+        Next = 6,
+        Prev = 7,
         /// Bluetooth host slot 1–4 (boards with the Bluetooth module).
         Bt1 = 0x11,
         Bt2 = 0x12,
@@ -449,17 +573,27 @@ impl Target {
         }
     }
 
+    /// The host this target names, if it names one (not Toggle, Next or Prev).
+    pub const fn host(self) -> Option<Host> {
+        match self {
+            Target::Pc1 => Some(Host::Pc1),
+            Target::Pc2 => Some(Host::Pc2),
+            Target::Pc3 => Some(Host::Pc3),
+            Target::Pc4 => Some(Host::Pc4),
+            Target::Bt1 => Some(Host::Bt1),
+            Target::Bt2 => Some(Host::Bt2),
+            Target::Bt3 => Some(Host::Bt3),
+            Target::Bt4 => Some(Host::Bt4),
+            Target::Toggle | Target::Next | Target::Prev => None,
+        }
+    }
+
     pub fn from_name(s: &str) -> Option<Target> {
         match s {
-            "pc1" | "1" => Some(Target::Pc1),
-            "pc2" | "2" => Some(Target::Pc2),
             "toggle" | "other" => Some(Target::Toggle),
             "next" => Some(Target::Next),
-            "bt1" => Some(Target::Bt1),
-            "bt2" => Some(Target::Bt2),
-            "bt3" => Some(Target::Bt3),
-            "bt4" => Some(Target::Bt4),
-            _ => None,
+            "prev" | "previous" => Some(Target::Prev),
+            _ => Pc::from_name(s).map(|pc| Host::pc(pc).target()).or_else(|| Host::from_name(s).map(Host::target)),
         }
     }
 }
@@ -470,17 +604,19 @@ pub const BT_HOSTS: usize = 4;
 wire_enum! {
     /// A computer the KVM serves: a PC on its USB port, or a Bluetooth host slot. Its values are
     /// [`Target`]'s.
-    pub enum Host { Pc1 = 1, Pc2 = 2, Bt1 = 0x11, Bt2 = 0x12, Bt3 = 0x13, Bt4 = 0x14 }
+    pub enum Host { Pc1 = 1, Pc2 = 2, Pc3 = 3, Pc4 = 4, Bt1 = 0x11, Bt2 = 0x12, Bt3 = 0x13, Bt4 = 0x14 }
 }
 
-/// The hosts there are ([`Host::index`]): PC1, PC2 and the Bluetooth host slots.
-pub const HOSTS: usize = 2 + BT_HOSTS;
+/// The hosts there are ([`Host::index`]): PC1–PC4 and the Bluetooth host slots.
+pub const HOSTS: usize = PCS + BT_HOSTS;
 
 impl Host {
     pub const fn pc(pc: Pc) -> Host {
         match pc {
             Pc::Pc1 => Host::Pc1,
             Pc::Pc2 => Host::Pc2,
+            Pc::Pc3 => Host::Pc3,
+            Pc::Pc4 => Host::Pc4,
         }
     }
 
@@ -500,39 +636,47 @@ impl Host {
         match self {
             Host::Pc1 => Some(Pc::Pc1),
             Host::Pc2 => Some(Pc::Pc2),
+            Host::Pc3 => Some(Pc::Pc3),
+            Host::Pc4 => Some(Pc::Pc4),
             _ => None,
         }
     }
 
     /// The Bluetooth host slot (1–4), if it is one.
     pub const fn bt_slot(self) -> Option<u8> {
-        match self {
-            Host::Pc1 | Host::Pc2 => None,
-            _ => Some(self as u8 - 0x10),
+        match self.as_pc() {
+            Some(_) => None,
+            None => Some(self as u8 - 0x10),
         }
     }
 
-    /// 0–5: PC1, PC2, Bluetooth host slots 1–4.
+    /// 0–7: PC1–PC4 ([`Pc::index`]), Bluetooth host slots 1–4.
     pub const fn index(self) -> usize {
         match self.bt_slot() {
             None => self as usize - 1,
-            Some(n) => 1 + n as usize,
+            Some(n) => PCS + n as usize - 1,
         }
     }
 
     pub const fn from_index(i: usize) -> Option<Host> {
-        match i {
-            0 => Some(Host::Pc1),
-            1 => Some(Host::Pc2),
-            _ if i < HOSTS => Host::bt(i as u8 - 1),
-            _ => None,
+        match Pc::from_index(i) {
+            Some(pc) => Some(Host::pc(pc)),
+            None if i < HOSTS => Host::bt((i - PCS) as u8 + 1),
+            None => None,
         }
     }
+
+    /// Every host in the order the rear panel and the host lists show them: the PCs left to right ([`Pc::PANEL`]),
+    /// then the Bluetooth host slots.
+    pub const PANEL: [Host; HOSTS] =
+        [Host::Pc1, Host::Pc3, Host::Pc4, Host::Pc2, Host::Bt1, Host::Bt2, Host::Bt3, Host::Bt4];
 
     pub const fn target(self) -> Target {
         match self {
             Host::Pc1 => Target::Pc1,
             Host::Pc2 => Target::Pc2,
+            Host::Pc3 => Target::Pc3,
+            Host::Pc4 => Target::Pc4,
             Host::Bt1 => Target::Bt1,
             Host::Bt2 => Target::Bt2,
             Host::Bt3 => Target::Bt3,
@@ -544,6 +688,8 @@ impl Host {
         match self {
             Host::Pc1 => "pc1",
             Host::Pc2 => "pc2",
+            Host::Pc3 => "pc3",
+            Host::Pc4 => "pc4",
             Host::Bt1 => "bt1",
             Host::Bt2 => "bt2",
             Host::Bt3 => "bt3",
@@ -1157,15 +1303,21 @@ pub mod selftest {
     /// Bluetooth fields of `Status`.
     pub const BT_FW: u32 = 1 << 16;
     pub const BT: u32 = BT_FW;
+    /// Boards from 0.21.0: the CC controller of PC3 / PC4 didn't answer at boot (that port is off).
+    pub const MIDDLE3: u32 = 1 << 18;
+    pub const MIDDLE4: u32 = 1 << 19;
+    /// The board is a 0.21.0 by its straps, but none of its CC controllers answered: PC3 and PC4 are off.
+    pub const BOARD: u32 = 1 << 20;
     /// By [`super::Port`] index.
     pub const PORTS: [u32; super::PORTS] = [PORT_KB, PORT_MS, PORT_A1, PORT_A2];
-    /// Everything that concerns PC `k`'s side (its link, hub and AT32F405 firmware).
+    /// Everything that concerns AT32F405 `k`'s side (its link, PC1's / PC2's hub, its firmware): PC1 and PC3 for
+    /// `k` = 0, PC2 and PC4 for 1.
     pub const PCS: [u32; 2] =
         [LINK1 | HUB1 | AT32_FW1 | AT32_GAVE_UP1 | AT32_XTAL1, LINK2 | HUB2 | AT32_FW2 | AT32_GAVE_UP2 | AT32_XTAL2];
     /// Faults that blink the key red: a part of the KVM doesn't work, and unplugging a device won't fix it. A front
     /// port's power switch fault isn't among them: that port's LED shows it, and it clears with the device. Nor is a
     /// module that is still being programmed.
-    pub const ON_KEY: u32 = HUB0 | POWER | PCS[0] | PCS[1] | BT;
+    pub const ON_KEY: u32 = HUB0 | POWER | PCS[0] | PCS[1] | BT | MIDDLE3 | MIDDLE4 | BOARD;
 }
 
 /// Diagnostics (`Request::GetDiag`, software.md §8.4): the KVM's measurements, each graded by the firmware.
@@ -1285,6 +1437,8 @@ pub mod diag {
         pub const DROPPED: u8 = 0x05;
         /// Whether the RP2354B takes firmware updates over USB, and from which partition it runs ([`FwUpdates`]).
         pub const FW_UPDATES: u8 = 0x06;
+        /// Which board the firmware found ([`Board`]).
+        pub const BOARD: u8 = 0x07;
 
         pub const XOSC: u8 = 0x10;
         pub const PLL_SYS: u8 = 0x11;
@@ -1343,6 +1497,9 @@ pub mod diag {
         /// whose ranges are full.
         pub const A1_SPEED: u8 = 0x70;
         pub const A1_FAULTS: u8 = 0x80;
+        /// What is on the middle rear ports (boards from 0.21.0; `ctrl::MiddleState`).
+        pub const PC3_PORT: u8 = 0x81;
+        pub const PC4_PORT: u8 = 0x82;
 
         pub const AT1_TEMP: u8 = 0x40;
         pub const AT2_TEMP: u8 = 0x41;
@@ -1461,6 +1618,22 @@ pub mod diag {
         FwUpdates,
         /// A code, in hexadecimal (for a bug report).
         Hex,
+        /// [`Board`].
+        Board,
+        /// `ctrl::MiddleState`.
+        Middle,
+    }
+
+    wire_enum! {
+        /// The board the firmware found at boot (its straps and CC controllers; scratch/4USB_firmware_plan.md §2).
+        pub enum Board {
+            /// Two rear PCs (0.12.0; also 0.19.0's Aux 1 when that port is there).
+            TwoPcs = 0,
+            /// Four rear PCs (0.21.0).
+            FourPcs = 1,
+            /// A 0.21.0 board whose middle ports' CC controllers didn't answer: run as two PCs (errata, `selftest::BOARD`).
+            Unidentified = 2,
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1483,6 +1656,9 @@ pub mod diag {
             id::SELFTEST => m("Self-test", SelfTest),
             id::DROPPED => m("Engine outputs dropped", Count),
             id::FW_UPDATES => m("Firmware updates over USB", FwUpdates),
+            id::BOARD => m("Board", Board),
+            id::PC3_PORT => m("PC3 port", Middle),
+            id::PC4_PORT => m("PC4 port", Middle),
             id::XOSC => m("Crystal (XOSC)", Hz),
             id::PLL_SYS => m("System PLL", Hz),
             id::PLL_USB => m("USB PLL", Hz),
@@ -1565,6 +1741,9 @@ pub mod caps {
     /// The board has the Aux 1 port (0.19.0 on, found at boot): Hub-0's fourth port, without a router, so no
     /// Passthrough there. Without it the board has three front ports, each with every mode.
     pub const AUX1: u16 = 1 << 7;
+    /// The board has four rear PC ports (0.21.0 on, found at boot): PC3 and PC4 on the middle ports, without
+    /// pass-through. Without it the board has PC1 and PC2 and the PWR/SERVICE port.
+    pub const PCS4: u16 = 1 << 8;
     pub const SIMULATED: u16 = 1 << 15;
 }
 
@@ -1627,9 +1806,10 @@ pub const MAX_HOTKEYS: usize = 16;
 pub enum HotkeyAction {
     /// An unused entry.
     None,
-    /// The other PC; from a Bluetooth host, back to the PC that was active before it.
+    /// The host that was active before this one (on a board with two PCs: the other PC).
     TogglePc,
-    /// The next host: PC1, PC2, then each Bluetooth host that is ready, then PC1 again.
+    /// The next host in the rear panel's order (PC1, PC3, PC4, PC2, as the board has them), then each Bluetooth host
+    /// that is ready, then PC1 again.
     NextHost,
     /// The same order backwards.
     PrevHost,
@@ -1645,7 +1825,7 @@ pub enum HotkeyAction {
 
 impl HotkeyAction {
     /// Every action, in the order hosts list them.
-    pub const ALL: [HotkeyAction; 21] = [
+    pub const ALL: [HotkeyAction; 23] = [
         HotkeyAction::TogglePc,
         HotkeyAction::NextHost,
         HotkeyAction::PrevHost,
@@ -1666,6 +1846,10 @@ impl HotkeyAction {
         HotkeyAction::SelectProfile(6),
         HotkeyAction::SelectProfile(7),
         HotkeyAction::Aux2PortMode,
+        // After the first 20, which are the keymaps' KVM keycodes (`kvm_map::keycode::KVM_ACTION`, the keyboard range
+        // is full): PC3 and PC4 (boards from 0.21.0) are hotkey-list actions only.
+        HotkeyAction::SelectHost(Host::Pc3),
+        HotkeyAction::SelectHost(Host::Pc4),
         HotkeyAction::None,
     ];
 
@@ -1678,6 +1862,8 @@ impl HotkeyAction {
             HotkeyAction::PrevHost => "prev-host",
             HotkeyAction::SelectHost(Host::Pc1) => "select-pc1",
             HotkeyAction::SelectHost(Host::Pc2) => "select-pc2",
+            HotkeyAction::SelectHost(Host::Pc3) => "select-pc3",
+            HotkeyAction::SelectHost(Host::Pc4) => "select-pc4",
             HotkeyAction::SelectHost(Host::Bt1) => "select-host1",
             HotkeyAction::SelectHost(Host::Bt2) => "select-host2",
             HotkeyAction::SelectHost(Host::Bt3) => "select-host3",
@@ -1777,18 +1963,21 @@ pub struct Status {
     /// The host this response is sent to: a PC, or a Bluetooth host over the module's control service (None in the
     /// simulator or over the service port).
     pub asking: Option<Host>,
-    pub links: [LinkState; 2],
+    /// PC1–PC4 ([`Pc::index`]); a PC the board lacks is `Unpowered`.
+    pub links: [LinkState; PCS],
     pub power: PowerSource,
+    /// What the source advertises on CC.
     pub adv_pwr: Advertised,
-    pub adv_pc: [Advertised; 2],
-    /// VBUS of PWR, PC1, PC2 in mV.
-    pub vbus_mv: [u16; 3],
+    /// The firmware's own reading of the supply, in mV: the PWR port's VBUS on boards before 0.21.0, the +5V rail
+    /// from 0.21.0 (`Request::GetPc` has each PC's).
+    pub rail_mv: u16,
+    /// Bit n: PC n+1's port has VBUS (a PC or a charger there could power the KVM).
+    pub pcs_vbus: u8,
     /// What the source advertises less the KVM's own draw: an estimate, for information (the warning
     /// comes from [`Status::supply`]).
     pub budget_ma: u16,
     pub flags: u8,
     pub uptime_s: u32,
-    pub link_errors: [u16; 2],
     /// [`selftest`] bits.
     pub selftest: u32,
     /// Bluetooth: the host slot that gets input (0 = a PC is active, `active`).
@@ -1892,6 +2081,201 @@ impl PortInfo {
     }
 }
 
+/// One PC's port (`Request::GetPc`): its link, its power, and on a middle port what the KVM found there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PcInfo {
+    pub pc: Pc,
+    pub link: LinkState,
+    /// The speed the PC runs the KVM's device at: High behind PC1's / PC2's hub, Full on a middle port.
+    pub speed: Speed,
+    /// What the port's partner advertises on CC (PC1 / PC2: the AT32F405's ADC; PC3 / PC4: the CC controller).
+    pub adv: Advertised,
+    /// Its VBUS: measured on PC1 / PC2 (mV); on PC3 / PC4, 5000 while the partner sources it, else 0.
+    pub vbus_mv: u16,
+    /// SPI link errors of the AT32F405 that serves it (shared by PC1 and PC3, PC2 and PC4).
+    pub link_errors: u16,
+    /// Firmware of that AT32F405 (0: link down).
+    pub at_fw: u32,
+    pub middle: MiddleState,
+    /// The KVM refuses this port as a power input for now (a middle port's sink gate).
+    pub sink_held: bool,
+    /// The KVM runs from this port now (as far as it can tell).
+    pub feeds: bool,
+    /// The PC allowed remote wakeup.
+    pub wake_enabled: bool,
+}
+
+impl PcInfo {
+    pub const fn empty(pc: Pc) -> Self {
+        Self {
+            pc,
+            link: LinkState::Unpowered,
+            speed: Speed::Unknown,
+            adv: Advertised::None,
+            vbus_mv: 0,
+            link_errors: 0,
+            at_fw: 0,
+            middle: MiddleState::None,
+            sink_held: false,
+            feeds: false,
+            wake_enabled: false,
+        }
+    }
+}
+
+wire_enum! {
+    /// Where the KVM is the master of a LINK chain (link-protocol.md §1): a middle rear port (0.21.0 on, through its
+    /// AT32F405), or a front port with an A-to-C cable (any board, through the RP2354B's own USB host).
+    pub enum ChainPort { Keyboard = 0, Mouse = 1, Aux1 = 2, Aux2 = 3, Pc3 = 0x13, Pc4 = 0x14 }
+}
+
+impl ChainPort {
+    pub const fn of_port(p: Port) -> ChainPort {
+        match p {
+            Port::Keyboard => ChainPort::Keyboard,
+            Port::Mouse => ChainPort::Mouse,
+            Port::Aux1 => ChainPort::Aux1,
+            Port::Aux2 => ChainPort::Aux2,
+        }
+    }
+
+    /// The middle port's PC, `None` for a front port.
+    pub const fn of_pc(pc: Pc) -> Option<ChainPort> {
+        match pc {
+            Pc::Pc3 => Some(ChainPort::Pc3),
+            Pc::Pc4 => Some(ChainPort::Pc4),
+            _ => None,
+        }
+    }
+
+    pub const fn port(self) -> Option<Port> {
+        match self {
+            ChainPort::Keyboard => Some(Port::Keyboard),
+            ChainPort::Mouse => Some(Port::Mouse),
+            ChainPort::Aux1 => Some(Port::Aux1),
+            ChainPort::Aux2 => Some(Port::Aux2),
+            _ => None,
+        }
+    }
+
+    pub const fn pc(self) -> Option<Pc> {
+        match self {
+            ChainPort::Pc3 => Some(Pc::Pc3),
+            ChainPort::Pc4 => Some(Pc::Pc4),
+            _ => None,
+        }
+    }
+
+    /// 0–5: the front ports ([`Port::index`]), then PC3, PC4.
+    pub const fn index(self) -> usize {
+        match self {
+            ChainPort::Pc3 => PORTS,
+            ChainPort::Pc4 => PORTS + 1,
+            _ => self as usize,
+        }
+    }
+
+    pub const fn from_index(i: usize) -> Option<ChainPort> {
+        match i {
+            4 => Some(ChainPort::Pc3),
+            5 => Some(ChainPort::Pc4),
+            _ => match Port::from_index(i) {
+                Some(p) => Some(ChainPort::of_port(p)),
+                None => None,
+            },
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            ChainPort::Pc3 => "pc3",
+            ChainPort::Pc4 => "pc4",
+            ChainPort::Keyboard => "keyboard",
+            ChainPort::Mouse => "mouse",
+            ChainPort::Aux1 => "aux1",
+            ChainPort::Aux2 => "aux2",
+        }
+    }
+}
+
+/// Places a LINK chain can hang off the KVM ([`ChainPort::index`]).
+pub const CHAIN_PORTS: usize = PORTS + 2;
+/// Boxes the KVM keeps track of, over all its chains, and settings it keeps (`ConfigValue::Box`).
+pub const MAX_BOXES: usize = 8;
+/// Video inputs of a box that settings can name (the switch boxes are 3:1).
+pub const BOX_INPUTS: usize = 3;
+
+/// The video switch of a box (`BoxInfo::video`): what it is, and what it shows now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct BoxVideo {
+    pub inputs: u8,
+    /// `ext::msg::Interface`: 1 Type A, 2 Type B.
+    pub interface: u8,
+    /// `ext::msg::video_caps` bits.
+    pub caps: u8,
+    /// The input selected (`ext::msg::NO_INPUT`: none).
+    pub input: u8,
+    /// The monitor's HPD is high.
+    pub monitor: bool,
+    /// The box holds the monitor's EDID.
+    pub edid: bool,
+    /// Bit n: input n sees HPD (a PC drives that input).
+    pub inputs_hpd: u8,
+}
+
+/// A device on one of the KVM's LINK chains (`Request::GetBox`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct BoxInfo {
+    /// Its number in the KVM's list (for `BoxSelect`, `BoxIdentify`).
+    pub index: u8,
+    pub at: ChainPort,
+    pub hop: u8,
+    pub uid: crate::ext::Uid,
+    /// `ext::kind` (`vendor << 16 | product`).
+    pub kind: u32,
+    pub fw: u32,
+    pub hw_rev: u8,
+    /// It speaks this KVM's LINK protocol version; otherwise only its `INFO` is known.
+    pub compatible: bool,
+    pub video: Option<BoxVideo>,
+}
+
+/// What the KVM does with a box, by its UID (`ConfigValue::Box`): which host each video input is, and whether a switch
+/// retrains the link. A box without settings gets [`BoxSetting::DEFAULT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct BoxSetting {
+    /// All zero: a free slot.
+    pub uid: crate::ext::Uid,
+    pub inputs: [Option<Host>; BOX_INPUTS],
+    pub retrain: bool,
+}
+
+impl BoxSetting {
+    /// Input A = PC1, B = PC2, C = PC3 (link-protocol.md §12; PC3 only counts on a board that has it), retrain on.
+    pub const DEFAULT: BoxSetting = BoxSetting {
+        uid: [0; crate::ext::UID_LEN],
+        inputs: [Some(Host::Pc1), Some(Host::Pc2), Some(Host::Pc3)],
+        retrain: true,
+    };
+
+    pub const fn free() -> BoxSetting {
+        BoxSetting { uid: [0; crate::ext::UID_LEN], ..BoxSetting::DEFAULT }
+    }
+
+    pub fn is_free(&self) -> bool {
+        self.uid == [0; crate::ext::UID_LEN]
+    }
+
+    /// The input that is `host`, if one is.
+    pub fn input_of(&self, host: Host) -> Option<u8> {
+        self.inputs.iter().position(|h| *h == Some(host)).map(|i| i as u8)
+    }
+}
+
 /// Config keys (software.md §8.3).
 pub mod key {
     pub const DOUBLE_TAP_MS: u16 = 0x0004;
@@ -1903,8 +2287,16 @@ pub mod key {
     pub const LED_BRIGHTNESS: u16 = 0x0010;
     pub const COLOR_PC1: u16 = 0x0011;
     pub const COLOR_PC2: u16 = 0x0012;
+    /// PC3's and PC4's colours (boards from 0.21.0): on the left and the right PC LED, which they share with PC1 / PC2.
+    pub const COLOR_PC3: u16 = 0x0013;
+    pub const COLOR_PC4: u16 = 0x0014;
     pub const PC_POLLING: u16 = 0x0020;
     pub const POWER_CYCLE_ON_SWITCH: u16 = 0x0021;
+    /// The rear port the KVM prefers to run from (boards from 0.21.0; 0 automatic, n: PC n). Another source still
+    /// takes over when that one has no power.
+    pub const POWER_PREFER: u16 = 0x0022;
+    /// Box settings slot 0–7 ([`BoxSetting`](super::BoxSetting), by the box's UID).
+    pub const BOX_BASE: u16 = 0x0120;
     /// The active profile's mode and routing of each device ([`Device`](super::Device) order).
     pub const MODE_BASE: u16 = 0x0030;
     pub const ROUTE_BASE: u16 = 0x0038;
@@ -1936,14 +2328,14 @@ pub mod key {
     /// it goes off by itself when the slot's bond goes.
     pub const BT_CONTROL_BASE: u16 = 0x009C;
     /// Screen hop: the absolute pointer on the KVM's mouse, the acceleration, speed, edge resistance and
-    /// corner, PC1's and PC2's mapping.
+    /// corner, PC1–PC4's mapping.
     pub const ABS_POINTER: u16 = 0x00A0;
     pub const HOP_ACCEL: u16 = 0x00A1;
     pub const HOP_SPEED: u16 = 0x00A2;
     pub const HOP_RESISTANCE: u16 = 0x00A3;
     pub const HOP_CORNER: u16 = 0x00A4;
     pub const HOP_MAPPING_BASE: u16 = 0x00A6;
-    /// PC1's and PC2's [`Units`](super::Units) for screen hop.
+    /// PC1–PC4's [`Units`](super::Units) for screen hop.
     pub const HOP_UNITS_BASE: u16 = 0x00AC;
     /// Screen slot s of arrangement a at `SCREEN_BASE + a × MAX_SCREENS + s`.
     pub const SCREEN_BASE: u16 = 0x00B0;
@@ -1973,7 +2365,7 @@ pub mod key {
         LAYOUT_BASE + h.index() as u16
     }
 
-    use super::{DEVICES, Host, MAX_ARRANGEMENTS, MAX_HOTKEYS, MAX_PROFILES, MAX_SCREENS};
+    use super::{DEVICES, Host, MAX_ARRANGEMENTS, MAX_BOXES, MAX_HOTKEYS, MAX_PROFILES, MAX_SCREENS, PCS};
 
     /// Whether `k` is one of the `n` keys from `base`.
     pub const fn in_range(k: u16, base: u16, n: usize) -> Option<u8> {
@@ -2034,6 +2426,11 @@ pub mod key {
         }
     }
 
+    /// The box slot a key is (`BOX_BASE` + n).
+    pub const fn box_of(k: u16) -> Option<u8> {
+        if k >= BOX_BASE && k < BOX_BASE + MAX_BOXES as u16 { Some((k - BOX_BASE) as u8) } else { None }
+    }
+
     const BASE: &[u16] = &[
         DOUBLE_TAP_MS,
         KEY_TAP,
@@ -2042,8 +2439,11 @@ pub mod key {
         LED_BRIGHTNESS,
         COLOR_PC1,
         COLOR_PC2,
+        COLOR_PC3,
+        COLOR_PC4,
         PC_POLLING,
         POWER_CYCLE_ON_SWITCH,
+        POWER_PREFER,
         SW_SWITCH_ALLOWED,
         SW_CONFIG_ALLOWED,
         VIAL,
@@ -2074,12 +2474,16 @@ pub mod key {
         HOP_CORNER,
         HOP_MAPPING_BASE,
         HOP_MAPPING_BASE + 1,
+        HOP_MAPPING_BASE + 2,
+        HOP_MAPPING_BASE + 3,
         HOP_MAPPING_BT_BASE,
         HOP_MAPPING_BT_BASE + 1,
         HOP_MAPPING_BT_BASE + 2,
         HOP_MAPPING_BT_BASE + 3,
         HOP_UNITS_BASE,
         HOP_UNITS_BASE + 1,
+        HOP_UNITS_BASE + 2,
+        HOP_UNITS_BASE + 3,
         HOP_UNITS_BT_BASE,
         HOP_UNITS_BT_BASE + 1,
         HOP_UNITS_BT_BASE + 2,
@@ -2094,7 +2498,18 @@ pub mod key {
         LAYOUT_BASE + 3,
         LAYOUT_BASE + 4,
         LAYOUT_BASE + 5,
+        LAYOUT_BASE + 6,
+        LAYOUT_BASE + 7,
+        BOX_BASE,
+        BOX_BASE + 1,
+        BOX_BASE + 2,
+        BOX_BASE + 3,
+        BOX_BASE + 4,
+        BOX_BASE + 5,
+        BOX_BASE + 6,
+        BOX_BASE + 7,
     ];
+    const _: () = assert!(PCS <= 4 && MAX_BOXES == 8, "the lists above name every PC's and box slot's key");
     /// Each profile's keys, after the profile count and the active profile.
     const PROFILE_BASES: [u16; 6] = [
         PROFILE_NAME_BASE,
@@ -2165,7 +2580,13 @@ pub enum ConfigValue {
     LedBrightness(u8),
     ColorPc1(Rgb),
     ColorPc2(Rgb),
+    ColorPc3(Rgb),
+    ColorPc4(Rgb),
     PcPolling(Polling),
+    /// The rear port the KVM prefers to run from (None: automatic).
+    PowerPrefer(Option<Pc>),
+    /// Box settings slot 0–7.
+    Box(u8, BoxSetting),
     PowerCycleOnSwitch(bool),
     /// The active profile's mode and routing of a device.
     Mode(Device, PortMode),
@@ -2235,7 +2656,11 @@ impl ConfigValue {
             ConfigValue::LedBrightness(_) => key::LED_BRIGHTNESS,
             ConfigValue::ColorPc1(_) => key::COLOR_PC1,
             ConfigValue::ColorPc2(_) => key::COLOR_PC2,
+            ConfigValue::ColorPc3(_) => key::COLOR_PC3,
+            ConfigValue::ColorPc4(_) => key::COLOR_PC4,
             ConfigValue::PcPolling(_) => key::PC_POLLING,
+            ConfigValue::PowerPrefer(_) => key::POWER_PREFER,
+            ConfigValue::Box(i, _) => key::BOX_BASE + *i as u16,
             ConfigValue::PowerCycleOnSwitch(_) => key::POWER_CYCLE_ON_SWITCH,
             ConfigValue::Mode(d, _) => key::MODE_BASE + *d as u16,
             ConfigValue::Route(d, _) => key::ROUTE_BASE + *d as u16,
@@ -2288,7 +2713,18 @@ impl ConfigValue {
             }
             ConfigValue::DoubleTapMs(v) | ConfigValue::LongPressMs(v) => w.u16(v),
             ConfigValue::LedBrightness(v) => w.u8(v),
-            ConfigValue::ColorPc1(c) | ConfigValue::ColorPc2(c) => w.bytes(&[c.r, c.g, c.b]),
+            ConfigValue::ColorPc1(c)
+            | ConfigValue::ColorPc2(c)
+            | ConfigValue::ColorPc3(c)
+            | ConfigValue::ColorPc4(c) => w.bytes(&[c.r, c.g, c.b]),
+            ConfigValue::PowerPrefer(pc) => w.u8(pc.map_or(0, |pc| pc as u8)),
+            ConfigValue::Box(_, b) => {
+                w.bytes(&b.uid)?;
+                for h in b.inputs {
+                    w.u8(h.map_or(0, |h| h as u8))?;
+                }
+                w.bool(b.retrain)
+            }
             ConfigValue::PcPolling(p) => w.u8(p as u8),
             ConfigValue::Mode(_, m) => w.u8(m as u8),
             ConfigValue::Route(_, r) => w.u8(r.to_u8()),
@@ -2354,6 +2790,23 @@ impl ConfigValue {
             key::LED_BRIGHTNESS => ConfigValue::LedBrightness(r.u8()?),
             key::COLOR_PC1 => ConfigValue::ColorPc1(rgb(r)?),
             key::COLOR_PC2 => ConfigValue::ColorPc2(rgb(r)?),
+            key::COLOR_PC3 => ConfigValue::ColorPc3(rgb(r)?),
+            key::COLOR_PC4 => ConfigValue::ColorPc4(rgb(r)?),
+            key::POWER_PREFER => ConfigValue::PowerPrefer(match r.u8()? {
+                0 => None,
+                v => Some(v.try_into()?),
+            }),
+            k if let Some(i) = key::box_of(k) => {
+                let uid = r.array()?;
+                let mut inputs = [None; BOX_INPUTS];
+                for h in &mut inputs {
+                    *h = match r.u8()? {
+                        0 => None,
+                        v => Some(v.try_into()?),
+                    };
+                }
+                ConfigValue::Box(i, BoxSetting { uid, inputs, retrain: r.bool()? })
+            }
             key::PC_POLLING => ConfigValue::PcPolling(r.u8()?.try_into()?),
             key::POWER_CYCLE_ON_SWITCH => ConfigValue::PowerCycleOnSwitch(r.bool()?),
             k if let Some(d) = key::mode_of(k) => {
@@ -2419,7 +2872,7 @@ impl ConfigValue {
             key::HOP_SPEED => ConfigValue::HopSpeed(r.u8()? as i8),
             key::HOP_RESISTANCE => ConfigValue::HopResistance(r.u16()?),
             key::HOP_CORNER => ConfigValue::HopCorner(r.u16()?),
-            k if (key::HOP_MAPPING_BASE..key::HOP_MAPPING_BASE + 2).contains(&k) => ConfigValue::HopMapping(
+            k if (key::HOP_MAPPING_BASE..key::HOP_MAPPING_BASE + PCS as u16).contains(&k) => ConfigValue::HopMapping(
                 Host::from_index((k - key::HOP_MAPPING_BASE) as usize).ok_or(WireError::Invalid)?,
                 r.u8()?.try_into()?,
             ),
@@ -2447,7 +2900,7 @@ impl ConfigValue {
                 }
                 ConfigValue::HostLayout(h, l)
             }
-            k if (key::HOP_UNITS_BASE..key::HOP_UNITS_BASE + 2).contains(&k) => ConfigValue::HopUnits(
+            k if (key::HOP_UNITS_BASE..key::HOP_UNITS_BASE + PCS as u16).contains(&k) => ConfigValue::HopUnits(
                 Host::from_index((k - key::HOP_UNITS_BASE) as usize).ok_or(WireError::Invalid)?,
                 r.u8()?.try_into()?,
             ),
@@ -2486,6 +2939,21 @@ pub enum Request {
     GetInfo,
     GetStatus,
     GetPort(Port),
+    /// One PC's port ([`PcInfo`]); a PC the board lacks answers `NoDevice`.
+    GetPc(Pc),
+    /// Entry n of the KVM's LINK devices ([`BoxInfo`]), `None` past the last.
+    GetBox(u8),
+    /// Put entry n's video switch (its unit 0) on an input (`ext::msg::NO_INPUT`: none), as its settings say about
+    /// retraining. Taken where switching from software is.
+    BoxSelect {
+        index: u8,
+        input: u8,
+    },
+    /// Blink entry n's indicator for this many seconds (0 stops).
+    BoxIdentify {
+        index: u8,
+        seconds: u8,
+    },
     GetPortString(Port, StringKind),
     SetActive(Target),
     GetConfig(u16),
@@ -2769,6 +3237,10 @@ pub mod req {
     pub const GET_OUTPUTS: u8 = 0x33;
     pub const ASK_CONTROL: u8 = 0x34;
     pub const ADOPT_MODULE: u8 = 0x35;
+    pub const GET_PC: u8 = 0x36;
+    pub const GET_BOX: u8 = 0x37;
+    pub const BOX_SELECT: u8 = 0x38;
+    pub const BOX_IDENTIFY: u8 = 0x39;
     pub const ERROR: u8 = 0xFF;
 }
 
@@ -2785,6 +3257,8 @@ pub mod ev {
     pub const CONTROL: u8 = 0xC9;
     pub const AXIS: u8 = 0xCA;
     pub const REPORT: u8 = 0xCB;
+    pub const BOXES_CHANGED: u8 = 0xCC;
+    pub const PC_CHANGED: u8 = 0xCD;
 }
 
 impl Request {
@@ -2793,6 +3267,10 @@ impl Request {
             Request::GetInfo => req::GET_INFO,
             Request::GetStatus => req::GET_STATUS,
             Request::GetPort(_) => req::GET_PORT,
+            Request::GetPc(_) => req::GET_PC,
+            Request::GetBox(_) => req::GET_BOX,
+            Request::BoxSelect { .. } => req::BOX_SELECT,
+            Request::BoxIdentify { .. } => req::BOX_IDENTIFY,
             Request::GetPortString(..) => req::GET_PORT_STRING,
             Request::SetActive(_) => req::SET_ACTIVE,
             Request::GetConfig(_) => req::GET_CONFIG,
@@ -2892,6 +3370,16 @@ impl Request {
             | Request::BtEraseAll
             | Request::AskControl => {}
             Request::GetPort(p) | Request::Redetect(p) | Request::AdoptModule(p) => w.u8(*p as u8)?,
+            Request::GetPc(pc) => w.u8(*pc as u8)?,
+            Request::GetBox(i) => w.u8(*i)?,
+            Request::BoxSelect { index, input } => {
+                w.u8(*index)?;
+                w.u8(*input)?;
+            }
+            Request::BoxIdentify { index, seconds } => {
+                w.u8(*index)?;
+                w.u8(*seconds)?;
+            }
             Request::GetPortString(p, k) => {
                 w.u8(*p as u8)?;
                 w.u8(*k as u8)?;
@@ -3013,6 +3501,10 @@ impl Request {
             req::GET_INFO => Request::GetInfo,
             req::GET_STATUS => Request::GetStatus,
             req::GET_PORT => Request::GetPort(r.u8()?.try_into()?),
+            req::GET_PC => Request::GetPc(r.u8()?.try_into()?),
+            req::GET_BOX => Request::GetBox(r.u8()?),
+            req::BOX_SELECT => Request::BoxSelect { index: r.u8()?, input: r.u8()? },
+            req::BOX_IDENTIFY => Request::BoxIdentify { index: r.u8()?, seconds: r.u8()? },
             req::GET_PORT_STRING => Request::GetPortString(r.u8()?.try_into()?, r.u8()?.try_into()?),
             req::SET_ACTIVE => Request::SetActive(r.u8()?.try_into()?),
             req::GET_CONFIG => Request::GetConfig(r.u16()?),
@@ -3092,6 +3584,8 @@ pub enum Response {
     Info(Info),
     Status(Status),
     Port(PortInfo),
+    Pc(PcInfo),
+    Box(Option<BoxInfo>),
     PortString(Port, StringKind, String<STRING_MAX>),
     Config(ConfigValue),
     Fw {
@@ -3170,6 +3664,10 @@ pub enum Response {
 pub enum Event {
     Switched(Pc, SwitchSource),
     PortChanged(Port),
+    /// A PC's port changed ([`PcInfo`]: its link, power, or what is on a middle port).
+    PcChanged(Pc),
+    /// A LINK device came, went, or changed its state (`Request::GetBox`).
+    BoxesChanged,
     Fault(FaultKind, Option<Port>),
     ConfigChanged(u16),
     /// The hotkey learned (`Hotkey::NONE` unless `Learned`), to the PC that asked for it.
@@ -3290,20 +3788,16 @@ impl Response {
             Response::Status(s) => {
                 w.u8(s.active as u8)?;
                 w.u8(s.asking.map_or(0, |h| h as u8))?;
-                w.u8(s.links[0] as u8)?;
-                w.u8(s.links[1] as u8)?;
+                for l in s.links {
+                    w.u8(l as u8)?;
+                }
                 w.u8(s.power as u8)?;
                 w.u8(s.adv_pwr as u8)?;
-                w.u8(s.adv_pc[0] as u8)?;
-                w.u8(s.adv_pc[1] as u8)?;
-                for v in s.vbus_mv {
-                    w.u16(v)?;
-                }
+                w.u16(s.rail_mv)?;
+                w.u8(s.pcs_vbus)?;
                 w.u16(s.budget_ma)?;
                 w.u8(s.flags)?;
                 w.u32(s.uptime_s)?;
-                w.u16(s.link_errors[0])?;
-                w.u16(s.link_errors[1])?;
                 w.u16(s.selftest as u16)?;
                 w.u8(s.bt_active)?;
                 w.u8(s.bt_ready)?;
@@ -3450,6 +3944,42 @@ impl Response {
                 w.bool(c.hat)?;
                 w.u32(c.identity)?;
             }
+            Response::Pc(p) => {
+                w.u8(p.pc as u8)?;
+                w.u8(p.link as u8)?;
+                w.u8(p.speed as u8)?;
+                w.u8(p.adv as u8)?;
+                w.u16(p.vbus_mv)?;
+                w.u16(p.link_errors)?;
+                w.u32(p.at_fw)?;
+                w.u8(p.middle as u8)?;
+                w.u8(p.sink_held as u8 | (p.feeds as u8) << 1 | (p.wake_enabled as u8) << 2)?;
+            }
+            Response::Box(b) => {
+                w.bool(b.is_some())?;
+                if let Some(b) = b {
+                    w.u8(b.index)?;
+                    w.u8(b.at as u8)?;
+                    w.u8(b.hop)?;
+                    w.bytes(&b.uid)?;
+                    w.u32(b.kind)?;
+                    w.u32(b.fw)?;
+                    w.u8(b.hw_rev)?;
+                    w.bool(b.compatible)?;
+                    w.bool(b.video.is_some())?;
+                    if let Some(v) = b.video {
+                        w.bytes(&[
+                            v.inputs,
+                            v.interface,
+                            v.caps,
+                            v.input,
+                            v.monitor as u8,
+                            v.edid as u8,
+                            v.inputs_hpd,
+                        ])?;
+                    }
+                }
+            }
             Response::Calibration(d, a, c) => {
                 w.u8(*d as u8)?;
                 w.u8(*a)?;
@@ -3489,6 +4019,15 @@ impl Event {
                 w.u8(ev::PORT_CHANGED)?;
                 w.u8(0)?;
                 w.u8(p as u8)?;
+            }
+            Event::PcChanged(pc) => {
+                w.u8(ev::PC_CHANGED)?;
+                w.u8(0)?;
+                w.u8(pc as u8)?;
+            }
+            Event::BoxesChanged => {
+                w.u8(ev::BOXES_CHANGED)?;
+                w.u8(0)?;
             }
             Event::Fault(kind, port) => {
                 w.u8(ev::FAULT)?;
@@ -3559,6 +4098,8 @@ impl DeviceMsg {
         match t {
             ev::SWITCHED => return Ok(DeviceMsg::Event(Event::Switched(r.u8()?.try_into()?, r.u8()?.try_into()?))),
             ev::PORT_CHANGED => return Ok(DeviceMsg::Event(Event::PortChanged(r.u8()?.try_into()?))),
+            ev::PC_CHANGED => return Ok(DeviceMsg::Event(Event::PcChanged(r.u8()?.try_into()?))),
+            ev::BOXES_CHANGED => return Ok(DeviceMsg::Event(Event::BoxesChanged)),
             ev::FAULT => {
                 let kind = r.u8()?.try_into()?;
                 let port = match r.u8()? {
@@ -3617,15 +4158,14 @@ impl DeviceMsg {
                         0 => None,
                         h => Some(h.try_into()?),
                     },
-                    links: [r.u8()?.try_into()?, r.u8()?.try_into()?],
+                    links: [r.u8()?.try_into()?, r.u8()?.try_into()?, r.u8()?.try_into()?, r.u8()?.try_into()?],
                     power: r.u8()?.try_into()?,
                     adv_pwr: advertised(&mut r)?,
-                    adv_pc: [advertised(&mut r)?, advertised(&mut r)?],
-                    vbus_mv: [r.u16()?, r.u16()?, r.u16()?],
+                    rail_mv: r.u16()?,
+                    pcs_vbus: r.u8()?,
                     budget_ma: r.u16()?,
                     flags: r.u8()?,
                     uptime_s: r.u32()?,
-                    link_errors: [r.u16()?, r.u16()?],
                     selftest: r.u16()? as u32,
                     bt_active: r.u8()?,
                     bt_ready: r.u8()?,
@@ -3690,6 +4230,46 @@ impl DeviceMsg {
                 report_rate_hz: r.u16()?,
                 max_power_ma: r.u16()?,
                 faults: r.u16()?,
+            }),
+            req::GET_PC => {
+                let (pc, link, speed, adv) =
+                    (r.u8()?.try_into()?, r.u8()?.try_into()?, r.u8()?.try_into()?, advertised(&mut r)?);
+                let (vbus_mv, link_errors, at_fw, middle) = (r.u16()?, r.u16()?, r.u32()?, r.u8()?.try_into()?);
+                let f = r.u8()?;
+                Response::Pc(PcInfo {
+                    pc,
+                    link,
+                    speed,
+                    adv,
+                    vbus_mv,
+                    link_errors,
+                    at_fw,
+                    middle,
+                    sink_held: f & 1 != 0,
+                    feeds: f & 2 != 0,
+                    wake_enabled: f & 4 != 0,
+                })
+            }
+            req::GET_BOX => Response::Box(if r.bool()? {
+                let (index, at, hop, uid) = (r.u8()?, r.u8()?.try_into()?, r.u8()?, r.array()?);
+                let (kind, fw, hw_rev, compatible) = (r.u32()?, r.u32()?, r.u8()?, r.bool()?);
+                let video = if r.bool()? {
+                    let v: [u8; 7] = r.array()?;
+                    Some(BoxVideo {
+                        inputs: v[0],
+                        interface: v[1],
+                        caps: v[2],
+                        input: v[3],
+                        monitor: v[4] != 0,
+                        edid: v[5] != 0,
+                        inputs_hpd: v[6],
+                    })
+                } else {
+                    None
+                };
+                Some(BoxInfo { index, at, hop, uid, kind, fw, hw_rev, compatible, video })
+            } else {
+                None
             }),
             req::GET_PORT_STRING => {
                 let port = r.u8()?.try_into()?;
@@ -3878,7 +4458,7 @@ mod tests {
         assert_eq!(HotkeyAction::from_name("pc2"), None);
         // A profile past the last, or a host that isn't one, does not decode.
         assert_eq!(HotkeyAction::decode(&mut Reader::new(&[7, 8])), Err(WireError::Invalid));
-        assert!(HotkeyAction::decode(&mut Reader::new(&[4, 3])).is_err());
+        assert!(HotkeyAction::decode(&mut Reader::new(&[4, 5])).is_err());
         // The list's keys, first in `ALL`.
         assert_eq!(key::ALL[..MAX_HOTKEYS], core::array::from_fn::<u16, MAX_HOTKEYS, _>(|i| 0x00F0 + i as u16));
         assert_eq!((key::hotkey_of(0x00FF), key::hotkey_of(0x0100), key::hotkey_of(0x0001)), (Some(15), None, None));
@@ -4050,15 +4630,14 @@ mod tests {
         let status = Status {
             active: Pc::Pc2,
             asking: Some(Host::Bt2),
-            links: [LinkState::Connected, LinkState::Suspended],
-            power: PowerSource::PcBus,
-            adv_pwr: Advertised::None,
-            adv_pc: [Advertised::A3_0, Advertised::Default],
-            vbus_mv: [0, 5100, 4950],
+            links: [LinkState::Connected, LinkState::Suspended, LinkState::Connected, LinkState::Unpowered],
+            power: PowerSource::Pc3,
+            adv_pwr: Advertised::A1_5,
+            rail_mv: 5040,
+            pcs_vbus: 0b0111,
             budget_ma: 2700,
             flags: status_flags::SW_SWITCH_ALLOWED,
             uptime_s: 99,
-            link_errors: [0, 2],
             selftest: selftest::PORT_MS | selftest::RUNNING | selftest::BT_FW,
             bt_active: 2,
             bt_ready: 0b0011,
@@ -4116,6 +4695,45 @@ mod tests {
             ),
             (req::GET_STATUS, Response::Status(status)),
             (req::GET_PORT, Response::Port(port)),
+            (
+                req::GET_PC,
+                Response::Pc(PcInfo {
+                    pc: Pc::Pc4,
+                    link: LinkState::Connected,
+                    speed: Speed::Full,
+                    adv: Advertised::A1_5,
+                    vbus_mv: 5000,
+                    link_errors: 3,
+                    at_fw: 0x000144,
+                    middle: MiddleState::Pc,
+                    sink_held: true,
+                    feeds: false,
+                    wake_enabled: true,
+                }),
+            ),
+            (req::GET_BOX, Response::Box(None)),
+            (
+                req::GET_BOX,
+                Response::Box(Some(BoxInfo {
+                    index: 2,
+                    at: ChainPort::Aux2,
+                    hop: 1,
+                    uid: [7; 12],
+                    kind: crate::ext::kind::TYPE_B_BOX,
+                    fw: 0x000144,
+                    hw_rev: 3,
+                    compatible: true,
+                    video: Some(BoxVideo {
+                        inputs: 3,
+                        interface: 2,
+                        caps: 2,
+                        input: 1,
+                        monitor: true,
+                        edid: false,
+                        inputs_hpd: 0b101,
+                    }),
+                })),
+            ),
             (
                 req::GET_PORT_STRING,
                 Response::PortString(Port::Mouse, StringKind::Product, short_string("Gaming mouse")),
@@ -4299,7 +4917,13 @@ mod tests {
         for r in Routing::ALL {
             assert_eq!((Routing::from_u8(r.to_u8()), Routing::from_name(r.name())), (Some(r), Some(r)));
         }
-        assert_eq!(Routing::from_u8(7), None);
+        assert_eq!(Routing::from_u8(1 + HOSTS as u8), None);
+        assert_eq!(Host::PANEL.map(Host::index).iter().sum::<usize>(), (0..HOSTS).sum());
+        for pc in Pc::ALL {
+            let (k, fs) = pc.link();
+            assert_eq!((Pc::of_link(k, fs), pc.sibling().led(), pc.has_hub()), (*pc, pc.led(), !fs));
+            assert_eq!(Target::from_name(pc.name()), Some(Host::pc(*pc).target()));
+        }
         // Each profile's keys, the active profile's modes and routings: every key once, none an arrangement's.
         for p in 0..MAX_PROFILES as u8 {
             for base in [key::PROFILE_MODES_BASE, key::PROFILE_ROUTES_BASE, key::PROFILE_ARRANGEMENT_BASE] {

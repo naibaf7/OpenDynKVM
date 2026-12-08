@@ -2,8 +2,11 @@
 //! (PC1, Keyboard, Mouse, Aux 1, Aux 2, PC2), then the hand-fitted LED under the key, last so that a missing or damaged
 //! key LED leaves the status LEDs working. A board before 0.19.0 has no Aux 1 port and no LED for it: six LEDs, the
 //! same order without that one.
+//!
+//! On a board with four PCs (0.21.0) PC3 shares the left PC LED with PC1, PC4 the right one with PC2 ([`Pc::led`]): the
+//! LED shows the one of the two that is active, or else the one whose link is further up.
 
-use kvm_proto::ctrl::{LinkState, PORTS, Pc, PortMode, PortState, Rgb, selftest};
+use kvm_proto::ctrl::{LinkState, PCS, PORTS, Pc, PortMode, PortState, Rgb, selftest};
 
 /// LEDs on the longest chain (boards from 0.19.0). [`render`] always gives this many; on a shorter chain the last
 /// colour goes nowhere.
@@ -38,13 +41,13 @@ fn to_chain(c: [Rgb; COUNT], layout: &[usize]) -> [Rgb; COUNT] {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct LedInputs {
     pub active: Pc,
-    pub links: [LinkState; 2],
+    /// Each PC's link (`Pc::index`); a PC the board doesn't have is `Unpowered`.
+    pub links: [LinkState; PCS],
     /// The board has the Aux 1 port, and the LED for it (`caps::AUX1`, boards from 0.19.0).
     pub aux1: bool,
     /// Each port's state, effective mode, and the PC it is pinned to.
     pub ports: [(PortState, PortMode, Option<Pc>); PORTS],
-    pub color_pc1: Rgb,
-    pub color_pc2: Rgb,
+    pub pc_colors: [Rgb; PCS],
     pub brightness: u8,
     pub identify: bool,
     pub awaiting_key: bool,
@@ -96,7 +99,7 @@ fn blink(now_ms: u32, period_ms: u32) -> bool {
 
 /// The self-test code (design.md §10, step 1.5). While it runs, one white LED walks along the chain. Then each LED
 /// shows its part of the result: green passed, blinking red failed.
-/// - PC1 / PC2: that PC's link, hub and AT32F405 firmware;
+/// - PC1 / PC2: that side's AT32F405 (its links, hub and firmware) and, on a board with four PCs, PC3's / PC4's port;
 /// - Keyboard / Mouse / Aux 1 / Aux 2: the port's power switch;
 /// - key: Hub-0, the PWR-port readings and the Bluetooth module's firmware.
 fn selftest_code(bits: u32, now_ms: u32, layout: &[usize]) -> [Rgb; COUNT] {
@@ -107,15 +110,34 @@ fn selftest_code(bits: u32, now_ms: u32, layout: &[usize]) -> [Rgb; COUNT] {
     let red = if blink(now_ms, 400) { RED } else { OFF };
     let show = |failed: u32| if bits & failed != 0 { red } else { GREEN };
     let mut out = [OFF; COUNT];
-    for k in 0..2 {
-        out[chain::PCS[k]] = show(selftest::PCS[k]);
-    }
+    out[chain::PC1] = show(selftest::PCS[0] | selftest::MIDDLE3);
+    out[chain::PC2] = show(selftest::PCS[1] | selftest::MIDDLE4);
     for k in 0..PORTS {
         out[chain::PORTS[k]] = show(selftest::PORTS[k]);
     }
     // Not the Bluetooth module's firmware: after an update it waits for the host software to send it, as intended.
-    out[chain::KEY] = show(selftest::HUB0 | selftest::POWER);
+    out[chain::KEY] = show(selftest::HUB0 | selftest::POWER | selftest::BOARD);
     out
+}
+
+/// The PC the LED of `base` (PC1's or PC2's) shows: the active one of `base` and its sibling, else the one whose link is
+/// further up (`base` if they are level).
+fn shown(i: &LedInputs, base: Pc) -> Pc {
+    let other = base.sibling();
+    if other == i.active && !i.bt_active {
+        return other;
+    }
+    if base == i.active && !i.bt_active {
+        return base;
+    }
+    let rank = |l: LinkState| match l {
+        LinkState::Unpowered => 0,
+        LinkState::LinkDown => 1,
+        LinkState::Detached | LinkState::Enumerating => 2,
+        LinkState::Suspended => 3,
+        LinkState::Connected => 4,
+    };
+    if rank(i.links[other.index()]) > rank(i.links[base.index()]) { other } else { base }
 }
 
 /// Colours in the order of the board's chain ([`chain`] on a board with Aux 1, without its LED on one without),
@@ -125,7 +147,7 @@ pub fn render(i: &LedInputs, now_ms: u32) -> [Rgb; COUNT] {
     if let Some(bits) = i.selftest {
         return to_chain(selftest_code(bits, now_ms, layout), layout).map(|c| scale(c, i.brightness as u16));
     }
-    let pc_color = |pc: Pc| if pc == Pc::Pc1 { i.color_pc1 } else { i.color_pc2 };
+    let pc_color = |pc: Pc| i.pc_colors[pc.index()];
     let mut out = [OFF; COUNT];
     let fault_on = i.fault && blink(now_ms, 1000);
     if i.standby && !i.identify && !i.awaiting_key {
@@ -154,10 +176,11 @@ pub fn render(i: &LedInputs, now_ms: u32) -> [Rgb; COUNT] {
         pc_color(i.active)
     };
 
-    for (k, pc) in [Pc::Pc1, Pc::Pc2].into_iter().enumerate() {
+    for base in [Pc::Pc1, Pc::Pc2] {
+        let pc = shown(i, base);
         let c = pc_color(pc);
         let active = pc == i.active && !i.bt_active;
-        out[chain::PCS[k]] = match i.links[k] {
+        out[chain::PCS[base.led()]] = match i.links[pc.index()] {
             LinkState::Unpowered => OFF,
             LinkState::LinkDown => {
                 if blink(now_ms, 500) {
@@ -188,13 +211,14 @@ pub fn render(i: &LedInputs, now_ms: u32) -> [Rgb; COUNT] {
             PortState::Unsupported => scale(AMBER, 80),
             // The Bluetooth module on this port (a dongle): the Bluetooth hosts' colour.
             PortState::Module => scale(BT_VIOLET, 160),
+            // A switch box chain (link-protocol.md): the KVM drives it, in the active host's colour.
+            PortState::LinkBox => scale(if i.bt_active { BT_VIOLET } else { pc_color(i.active) }, 120),
             PortState::Hosted | PortState::Passthrough => match (mode, pinned) {
                 (PortMode::Normalized | PortMode::Auto, _) => GREEN,
                 (PortMode::Mirrored, _) => CYAN,
                 (PortMode::MirroredIdentity, _) => MAGENTA,
                 // Passthrough pinned to a PC in that PC's colour, following the active PC in white.
-                (PortMode::Passthrough, Some(Pc::Pc1)) => i.color_pc1,
-                (PortMode::Passthrough, Some(Pc::Pc2)) => i.color_pc2,
+                (PortMode::Passthrough, Some(pc)) => pc_color(*pc),
                 (PortMode::Passthrough, None) => WHITE,
                 (PortMode::Off, _) => OFF,
             },
@@ -229,7 +253,7 @@ mod tests {
     fn inputs() -> LedInputs {
         LedInputs {
             active: Pc::Pc2,
-            links: [LinkState::Connected, LinkState::Connected],
+            links: [LinkState::Connected, LinkState::Connected, LinkState::Unpowered, LinkState::Unpowered],
             aux1: true,
             ports: [
                 (PortState::Hosted, PortMode::Normalized, None),
@@ -237,8 +261,7 @@ mod tests {
                 (PortState::Hosted, PortMode::Mirrored, None),
                 (PortState::Empty, PortMode::Auto, None),
             ],
-            color_pc1: Rgb::new(0, 0, 255),
-            color_pc2: Rgb::new(255, 0, 0),
+            pc_colors: [Rgb::new(0, 0, 255), Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), Rgb::new(255, 255, 0)],
             brightness: 255,
             identify: false,
             awaiting_key: false,
@@ -330,7 +353,7 @@ mod tests {
         i.fault = true;
         assert_eq!(render(&i, 0)[chain::KEY], RED);
         assert_eq!(render(&i, 600)[chain::KEY], Rgb::new(255, 0, 0), "PC2's colour (red in these inputs)");
-        i.color_pc2 = Rgb::new(0, 255, 0);
+        i.pc_colors[1] = Rgb::new(0, 255, 0);
         assert_eq!(render(&i, 600)[chain::KEY], Rgb::new(0, 255, 0));
         i.standby = true;
         i.standby_glow = true;
@@ -366,6 +389,34 @@ mod tests {
         assert_eq!(render(&i, 0)[chain::AUX2], WHITE);
         i.ports[0] = (PortState::Hosted, PortMode::Off, None);
         assert_eq!(render(&i, 0)[chain::KEYBOARD], OFF);
+    }
+
+    #[test]
+    fn pc3_and_pc4_share_the_pc1_and_pc2_leds() {
+        let mut i = inputs();
+        i.links = [LinkState::Connected; PCS];
+        // PC2 active: the right LED is PC2's; the left one PC1's (both connected, PC1 is the base).
+        let c = render(&i, 0);
+        assert_eq!((c[chain::PC1], c[chain::PC2]), (Rgb::new(0, 0, 40), Rgb::new(255, 0, 0)));
+        // PC3 active: the left LED is PC3's, bright.
+        i.active = Pc::Pc3;
+        let c = render(&i, 0);
+        assert_eq!((c[chain::PC1], c[chain::KEY]), (Rgb::new(0, 255, 0), Rgb::new(0, 255, 0)));
+        assert_eq!(c[chain::PC2], Rgb::new(40, 0, 0));
+        // PC1 off, PC3 connected but inactive: the LED shows PC3's link.
+        i.active = Pc::Pc4;
+        i.links[0] = LinkState::Unpowered;
+        let c = render(&i, 0);
+        assert_eq!((c[chain::PC1], c[chain::PC2]), (Rgb::new(0, 40, 0), Rgb::new(255, 255, 0)));
+        // Passthrough pinned to PC4 in its colour; a box chain in the active PC's.
+        i.ports[3] = (PortState::Passthrough, PortMode::Passthrough, Some(Pc::Pc4));
+        i.ports[2] = (PortState::LinkBox, PortMode::Auto, None);
+        let c = render(&i, 0);
+        assert_eq!((c[chain::AUX2], c[chain::AUX1]), (Rgb::new(255, 255, 0), Rgb::new(120, 120, 0)));
+        // PC3's middle port failed its self-test: the left LED.
+        i.selftest = Some(selftest::MIDDLE3);
+        let c = render(&i, 0);
+        assert_eq!((c[chain::PC1], c[chain::PC2]), (RED, GREEN));
     }
 
     #[test]

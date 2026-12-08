@@ -13,7 +13,11 @@ SUBSYSTEM=="hidraw", ATTRS{interface}=="OpenDynKVM Control", TAG+="uaccess"
 # keyboard interfaces as Vial's own rule (any hidraw of a device whose serial has "vial:f64c2b3c") would.
 SUBSYSTEM=="hidraw", ATTRS{interface}=="OpenDynKVM Vial", TAG+="uaccess"
 
-# The RP2350's boot ROM (the KVM in its bootloader, on the PWR/SERVICE port): its PICOBOOT interface, which tells the
+# The switch boxes (link-protocol.md): the app and `odkvmctl box` drive a box on this computer's own USB through its
+# LINK interface. The box's own VID:PID, which nothing else presents.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0002", TAG+="uaccess"
+
+# The RP2350's boot ROM (the KVM in its bootloader, on the PWR/SERVICE port, PC4's from 0.21.0): its PICOBOOT interface, which tells the
 # window and `odkvmctl update` whether the board is a KVM or a new one, and how far a UF2 copied onto its drive got.
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2e8a", ATTR{idProduct}=="000f", TAG+="uaccess"
 

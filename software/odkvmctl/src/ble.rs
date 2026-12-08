@@ -181,10 +181,8 @@ mod sys {
         let conn = Connection::system().map_err(err)?;
         let objs = managed(&conn)?;
         let svc = f.path.to_string_lossy().to_string();
-        let (_, dev_path, _) = services(&objs)
-            .into_iter()
-            .find(|(p, _, _)| *p == svc)
-            .ok_or_else(|| crate::fl!("ble-gone"))?;
+        let (_, dev_path, _) =
+            services(&objs).into_iter().find(|(p, _, _)| *p == svc).ok_or_else(|| crate::fl!("ble-gone"))?;
         let characteristic = |uuid: &str| {
             objs.iter()
                 .find(|(_, ifaces)| {

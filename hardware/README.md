@@ -19,8 +19,9 @@ edit the generator scripts in `tools/`, not the schematic or board in eeschema /
 `typeB.kicad_pcb`) and the 3:1 Type A box (`typeA/board.py` → `typeA.*`). Each board module's docstring holds its
 design notes, and both share one AT32F405 pin map and one firmware (`../firmware/at32-box`, the LINK bus in
 [../link-protocol.md](../link-protocol.md)). Everything the two share lives in `extension_base.py` - the outline, the
-receptacle pitch, both muxes, the mounting holes, the whole east half (USB-C port macros, power court, USB interconnect,
-AT32 court: `east_placement`) and the router's plan for those parts - so a shared part sits in one place on both boards.
+receptacle pitch, both muxes, the mounting holes, the whole east half (USB-C port macros with their USBLC6, power court:
+`east_placement`; the AT32 court with its crystal: `at32_placement`; Port A on the AT32's OTGHS1, Port B on its OTGFS1,
+no switch) and the router's plan for those parts - so a shared part sits in one place on both boards.
 `tools/route.py --board NAME --live` routes them (box mode: the board's `route_spec()` - planned lane waypoints, planned
 copper, planned tie vias, and on Type A the lane reversal laid whole as `planned_lanes`). Both are double-sided
 assemblies: the decoupling caps of the dense ICs (the redriver, the AT32, both muxes, the USB-C port macro parts and the
@@ -194,6 +195,18 @@ uv run python -u tools/route.py --live --seed=/tmp/seed.kicad_pcb
   distance fields can check), and +5V for drop too (`RAIL_DROP`).  Crystal lines (`XTAL_NETS`) stay off In2.Cu; every
   other net keeps out of crystal courtyards and `XTAL_GUARD` off crystal lines, except within `XTAL_PIN_ZONE` of the
   crystal's chip.  `tools/dc_drop.py` and `tools/xtal_report.py` measure the result.
+- **Key holes (0.21.0):** every USB line (`HS_NETS`, the `_DP` / `_DM` nets) keeps `HS_HOLE_KEEP` = 1.0 mm (4 ×
+  `HOLE_CLR`, edge to edge, tracks and vias) off the key switch's five holes and the LED's window (`HS_HOLE_PARTS`:
+  SW1601, D1601), whether it follows its lane or falls back to a free search; other nets keep the plain 0.25 mm hole /
+  0.5 mm edge clearance.  The pairs that pass the key do so north of it (Hub-2's Mouse lane) or south of the LED
+  (Hub-0's Keyboard and Mouse lanes), none between its holes.
+- **5 V band (0.21.0):** +5V is a C-shaped plane on In2.Cu (`PERIMETER_5V` in `tools/route.py`): 1.5 mm strips along
+  the top, left and bottom edges plus a finger from the top strip down to the 220 µF bulk (x 159-161, to y 117.8),
+  cut out of the 3V3 plane.  It runs round the mounting holes and the rear USB-C shield legs (cut-out + a ring of its
+  own width, `band_geometry()`), and no foreign via or In2.Cu track comes within `BAND_CLR` = 0.2 mm of it.  Each +5V
+  pad gets a stub to a via in its preferred piece (`attach`: the front switches down to the bottom strip between the
+  USB-A bodies, U_M's output and PC3's macro to the finger, PC4's macro and the buck to the top strip); pads left over
+  are joined by the ordinary rail routing.  Parts that need vias stay off the band (U_L / U_R at y 108.4).
 - **Stack-up:** JLC04161H-3313, with L1 signals, L2 GND, L3 3V3 and L4 signals. USB HS pairs are 0.15 / 0.15 mm
   (≈ 88 Ω differential over L2; confirm with JLC's impedance calculator before ordering).  The board carries it
   (Board Setup → Physical Stackup, ENIG, impedance controlled; the name in the title block) from `gen_pcb.py`

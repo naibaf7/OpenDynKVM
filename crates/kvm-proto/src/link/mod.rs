@@ -13,5 +13,6 @@ pub use bt::BtMsg;
 pub use frame::{FRAME_LEN, Frame, FrameError, MAX_MSG};
 pub use msg::LinkMsg;
 
-/// Link protocol version carried in `Hello`.
-pub const PROTOCOL_VERSION: u8 = 1;
+/// Link protocol version carried in `Hello`. 2: the AT32F405's second USB device (OTGFS1, the middle rear port),
+/// its modes and the LINK box pipe.
+pub const PROTOCOL_VERSION: u8 = 2;

@@ -468,13 +468,14 @@ dependencies = [
  "heapless",
  "kvm-proto",
  "kvm-usbdev",
+ "kvm-usbhost",
  "panic-probe",
  "static_cell",
 ]
 
 [[package]]
 name = "kvm-proto"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "defmt",
  "heapless",
@@ -482,12 +483,21 @@ dependencies = [
 
 [[package]]
 name = "kvm-usbdev"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "defmt",
  "embassy-futures",
  "embassy-usb-driver",
  "heapless",
+ "kvm-proto",
+]
+
+[[package]]
+name = "kvm-usbhost"
+version = "0.1.68"
+dependencies = [
+ "defmt",
+ "embassy-usb-driver",
  "kvm-proto",
 ]
 

@@ -1,6 +1,6 @@
-//! Settings of this computer, not of the KVM: the window's appearance and language, and the monitors whose inputs
-//! follow the KVM (software.md §9 "Local settings"). Everything the KVM itself does is in its own flash, shared by
-//! both PCs; this is what differs per computer and user.
+//! Settings of this computer, not of the KVM: the window's appearance and language, the monitors whose inputs follow
+//! the KVM, and the switch boxes on this computer's own USB (software.md §9 "Local settings"). Everything the KVM
+//! itself does is in its own flash, shared by its PCs; this is what differs per computer and user.
 //!
 //! - **Where:** one JSON file in the user's configuration directory: `$XDG_CONFIG_HOME/opendyn-kvm/settings.json`
 //!   (`~/.config/...` when unset, or not an absolute path as the XDG spec requires) on Linux,
@@ -8,8 +8,9 @@
 //!   and a monitor binding only applies to the monitor with that id, so it is harmless on another computer),
 //!   `~/Library/Application Support/OpenDynKVM/settings.json` on macOS. Start at login is kept where each system
 //!   looks for it instead ([`crate::autostart`]).
-//! - **Who writes:** only the window (`opendyn-kvm`), one copy per user, as each setting changes; the command line
-//!   only reads the language. A change is a click, so the whole file is written each time.
+//! - **Who writes:** the window (`opendyn-kvm`), one copy per user, as each setting changes; the command line reads
+//!   the language, and writes the settings of a box on this computer's USB (`odkvmctl box set usbN …`). A change is a
+//!   click or a command, so the whole file is written each time.
 //! - **How:** to a temporary file, flushed to disk, then renamed over the old one: a crash or power cut leaves either
 //!   file whole, never half of one or an empty one. On Windows the rename is tried again for a moment when it fails, as
 //!   it does while a virus scanner or the search indexer holds the file.
@@ -24,7 +25,7 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
-use kvm_proto::ctrl::MAX_PROFILES;
+use kvm_proto::ctrl::{BOX_INPUTS, BoxSetting, Host, MAX_PROFILES, PCS, Pc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,9 +46,11 @@ pub enum Theme {
 pub enum DisplayMode {
     /// Shows the active PC, or the Bluetooth host that has the input if it has an input of its own here.
     Follow,
-    /// Stays on PC1's / PC2's input, whichever PC is active.
+    /// Stays on PC1's (PC2's, PC3's, PC4's) input, whichever PC is active.
     Pc1,
     Pc2,
+    Pc3,
+    Pc4,
     /// Left alone; also what a mode this version doesn't know reads as (last, as serde wants the catch-all).
     #[default]
     #[serde(other)]
@@ -55,7 +58,20 @@ pub enum DisplayMode {
 }
 
 impl DisplayMode {
-    pub const ALL: [DisplayMode; 4] = [DisplayMode::Follow, DisplayMode::Pc1, DisplayMode::Pc2, DisplayMode::Off];
+    /// In the order the page offers them: the PCs as the rear panel has them ([`Pc::PANEL`]).
+    pub const ALL: [DisplayMode; 6] =
+        [DisplayMode::Follow, DisplayMode::Pc1, DisplayMode::Pc3, DisplayMode::Pc4, DisplayMode::Pc2, DisplayMode::Off];
+
+    /// The PC it stays on, if it is one of those.
+    pub const fn pc(self) -> Option<Pc> {
+        match self {
+            DisplayMode::Pc1 => Some(Pc::Pc1),
+            DisplayMode::Pc2 => Some(Pc::Pc2),
+            DisplayMode::Pc3 => Some(Pc::Pc3),
+            DisplayMode::Pc4 => Some(Pc::Pc4),
+            _ => None,
+        }
+    }
 }
 
 /// A monitor whose input follows the KVM.
@@ -64,8 +80,9 @@ pub struct DisplayBinding {
     /// `ddc::Display::id`.
     pub id: String,
     pub name: String,
-    /// The input (MCCS VCP 0x60 value) that shows PC1 and PC2: how the monitor is wired.
-    pub inputs: [Option<u16>; 2],
+    /// The input (MCCS VCP 0x60 value) that shows PC1, PC2, PC3, PC4 ([`Pc::index`]; a shorter list: none for the
+    /// rest): how the monitor is wired.
+    pub inputs: Vec<Option<u16>>,
     /// What it does in each of the KVM's profiles, from profile 0 (a profile past the list leaves it alone).
     pub profiles: Vec<DisplayMode>,
     /// Optional: the input that shows a Bluetooth host (a laptop or tablet wired to the monitor too), by the host's
@@ -74,25 +91,90 @@ pub struct DisplayBinding {
     pub bt_inputs: BTreeMap<String, u16>,
 }
 
-/// What the KVM is doing, as far as the monitors care: the active PC (0 or 1), the Bluetooth host that has the input
-/// (its address; None: the PC has it), the active profile.
+/// What the KVM is doing, as far as the monitors care: the active PC ([`Pc::index`]), the Bluetooth host that has the
+/// input (its address; None: the PC has it), the active profile; and for the switch boxes on this computer's USB
+/// ([`crate::direct`]) what they show.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KvmState {
     pub pc: usize,
     pub bt: Option<String>,
     pub profile: usize,
+    pub boxes: BoxFollow,
+}
+
+/// What the switch boxes on this computer's USB follow: the host with the input (None: not known yet), its colour on
+/// the KVM's LEDs at their brightness, and the hosts the KVM can select now (a box's button goes to the next of them).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoxFollow {
+    pub host: Option<Host>,
+    pub led: [u8; 3],
+    pub selectable: Vec<Host>,
 }
 
 impl DisplayBinding {
+    /// The input that shows PC `pc` (an index), if it is set.
+    pub fn input(&self, pc: usize) -> Option<u16> {
+        self.inputs.get(pc).copied().flatten()
+    }
+
+    /// Sets the input that shows PC `pc`.
+    pub fn input_mut(&mut self, pc: usize) -> &mut Option<u16> {
+        if self.inputs.len() <= pc {
+            self.inputs.resize(pc + 1, None);
+        }
+        &mut self.inputs[pc]
+    }
+
     /// The input the monitor should show in state `s`; None: leave it.
     pub fn target(&self, s: &KvmState) -> Option<u16> {
         let host = s.bt.as_ref().and_then(|a| self.bt_inputs.get(a)).copied();
         match self.profiles.get(s.profile).copied().unwrap_or_default() {
             DisplayMode::Off => None,
-            DisplayMode::Follow => host.or(self.inputs[s.pc.min(1)]),
-            DisplayMode::Pc1 => self.inputs[0],
-            DisplayMode::Pc2 => self.inputs[1],
+            DisplayMode::Follow => host.or(self.input(s.pc)),
+            m => m.pc().and_then(|pc| self.input(pc.index())),
         }
+    }
+}
+
+/// A switch box on this computer's own USB (direct mode, [`crate::direct`]): which host each of its video inputs is,
+/// and whether a switch retrains the link. A box the KVM masters keeps these in the KVM instead (`ConfigValue::Box`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalBox {
+    /// Its UID, hexadecimal.
+    pub uid: String,
+    /// Inputs A, B, C: a host as the command line writes it (`pc1`, `host2`), or none.
+    pub inputs: Vec<Option<String>>,
+    #[serde(default = "yes")]
+    pub retrain: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl LocalBox {
+    pub fn new(s: &BoxSetting) -> Self {
+        LocalBox {
+            uid: s.uid.iter().map(|b| format!("{b:02x}")).collect(),
+            inputs: s.inputs.iter().map(|h| h.map(crate::names::host_name)).collect(),
+            retrain: s.retrain,
+        }
+    }
+
+    /// As the box logic takes it (`kvm_core::boxes`); None for a UID that doesn't parse.
+    pub fn setting(&self) -> Option<BoxSetting> {
+        let mut uid = [0u8; kvm_proto::ext::UID_LEN];
+        if self.uid.len() != 2 * uid.len() || !self.uid.is_ascii() {
+            return None;
+        }
+        for (i, b) in uid.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&self.uid[2 * i..2 * i + 2], 16).ok()?;
+        }
+        let mut s = BoxSetting { uid, inputs: [None; BOX_INPUTS], retrain: self.retrain };
+        for (slot, name) in s.inputs.iter_mut().zip(&self.inputs) {
+            *slot = name.as_deref().and_then(crate::names::parse_host);
+        }
+        Some(s)
     }
 }
 
@@ -119,6 +201,9 @@ pub struct Local {
     /// this computer's keyboard layout comes with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<String>,
+    /// The switch boxes on this computer's USB that have settings of their own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<LocalBox>,
 }
 
 impl Default for Local {
@@ -131,11 +216,26 @@ impl Default for Local {
             control_names: BTreeMap::new(),
             pad_styles: BTreeMap::new(),
             keyboard: None,
+            boxes: Vec::new(),
         }
     }
 }
 
 impl Local {
+    /// The settings of the boxes on this computer's USB, as the box logic takes them.
+    pub fn box_settings(&self) -> Vec<BoxSetting> {
+        self.boxes.iter().filter_map(LocalBox::setting).collect()
+    }
+
+    /// Stores box `s`'s settings (by its UID).
+    pub fn set_box(&mut self, s: &BoxSetting) {
+        let entry = LocalBox::new(s);
+        match self.boxes.iter_mut().find(|b| b.uid == entry.uid) {
+            Some(b) => *b = entry,
+            None => self.boxes.push(entry),
+        }
+    }
+
     pub fn binding_mut(&mut self, id: &str, name: &str) -> &mut DisplayBinding {
         match self.displays.iter().position(|b| b.id == id) {
             Some(i) => &mut self.displays[i],
@@ -143,7 +243,7 @@ impl Local {
                 let b = DisplayBinding {
                     id: id.into(),
                     name: name.into(),
-                    inputs: [None, None],
+                    inputs: vec![None; PCS],
                     profiles: vec![DisplayMode::Off; MAX_PROFILES],
                     bt_inputs: BTreeMap::new(),
                 };
@@ -308,12 +408,29 @@ mod tests {
     }
 
     #[test]
+    fn a_box_on_this_computers_usb_keeps_its_hosts_by_name() {
+        use kvm_proto::ctrl::{BoxSetting, Host};
+        let uid = [0x42, 0x58, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7];
+        let mut l = Local::default();
+        let b = BoxSetting { uid, inputs: [Some(Host::Pc3), None, Some(Host::Bt2)], retrain: false };
+        l.set_box(&b);
+        let text = serde_json::to_string(&l).unwrap();
+        assert!(text.contains(r#""uid":"425800010000000000000007","inputs":["pc3",null,"host2"]"#), "{text}");
+        let back: Local = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.box_settings(), [b]);
+        // Set again: the same entry.
+        l.set_box(&BoxSetting { retrain: true, ..b });
+        assert_eq!(l.boxes.len(), 1);
+        assert!(l.box_settings()[0].retrain);
+    }
+
+    #[test]
     fn saved_settings_load_back_and_leave_no_temporary_file() {
         let d = TempDir::new("save");
         let p = d.0.join("opendyn-kvm").join("settings.json");
         assert_eq!(load_from(&p), Local::default(), "no file yet: the defaults");
         let mut l = Local { theme: Theme::Dark, language: Some("nb".into()), ..Default::default() };
-        l.binding_mut("m", "M").inputs = [Some(0x0F), None];
+        l.binding_mut("m", "M").inputs = vec![Some(0x0F), None];
         save_to(&p, &l).unwrap();
         l.theme = Theme::Light;
         save_to(&p, &l).unwrap();
@@ -344,14 +461,15 @@ mod tests {
         assert_eq!(l.theme, Theme::System);
         assert_eq!(l.displays[0].profiles, [DisplayMode::Follow, DisplayMode::Off, DisplayMode::Pc2, DisplayMode::Off]);
         // Profiles past the list (there are eight) leave the monitor alone.
-        assert_eq!(l.displays[0].target(&KvmState { pc: 0, bt: None, profile: 6 }), None);
+        assert_eq!(l.displays[0].target(&KvmState { pc: 0, bt: None, profile: 6, ..Default::default() }), None);
         assert_eq!(l.displays[0].inputs, [Some(15), Some(17)], "the binding itself is kept");
+        assert_eq!(l.displays[0].input(3), None, "a PC past the list has no input");
     }
 
     #[test]
     fn json_round_trip_and_defaults() {
         let mut l = Local { theme: Theme::Light, ..Default::default() };
-        l.binding_mut("XYZ-1A2B-1", "Monitor 27").inputs = [Some(0x0F), Some(0x11)];
+        l.binding_mut("XYZ-1A2B-1", "Monitor 27").inputs = vec![Some(0x0F), Some(0x11), None, Some(0x12)];
         l.binding_mut("XYZ-1A2B-1", "Monitor 27").profiles[1] = DisplayMode::Pc2;
         assert_eq!(l.displays.len(), 1);
         let text = serde_json::to_string(&l).unwrap();
@@ -365,10 +483,10 @@ mod tests {
     fn a_following_monitor_shows_a_bluetooth_host_only_where_it_has_an_input() {
         let mut l = Local::default();
         let b = l.binding_mut("m", "M");
-        b.inputs = [Some(0x0F), Some(0x11)];
+        b.inputs = vec![Some(0x0F), Some(0x11)];
         b.profiles = vec![DisplayMode::Follow, DisplayMode::Pc2, DisplayMode::Off, DisplayMode::Follow];
         b.bt_inputs.insert("C4:21:3B:6E:5A:01".into(), 0x12);
-        let host = |addr: &str, profile| KvmState { pc: 0, bt: Some(addr.into()), profile };
+        let host = |addr: &str, profile| KvmState { pc: 0, bt: Some(addr.into()), profile, ..Default::default() };
         assert_eq!(b.target(&host("C4:21:3B:6E:5A:01", 0)), Some(0x12));
         assert_eq!(b.target(&host("C4:21:3B:6E:5A:02", 0)), Some(0x0F), "no input of its own: stays on the PC");
         assert_eq!(b.target(&host("C4:21:3B:6E:5A:01", 1)), Some(0x11), "pinned to PC2");

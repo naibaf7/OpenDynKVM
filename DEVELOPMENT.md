@@ -84,7 +84,11 @@ cargo build -p odkvmctl --release                      # odkvmctl and opendyn-kv
 cargo build -p odkvmctl --release --target x86_64-pc-windows-gnu
 cargo xtask package --macos                            # on a Mac: the macOS app in a disk image → dist/
 OPENDYN_SHOTS=/tmp/shots cargo test -p odkvmctl --bin opendyn-kvm -- --ignored screenshots   # every GUI page as an image
-OPENDYN_SIM_BOARD=0.12 cargo run -p odkvmctl --bin opendyn-kvm -- --sim   # a board before 0.19.0: three front ports
+OPENDYN_SIM_BOARD=0.12 cargo run -p odkvmctl --bin opendyn-kvm -- --sim   # the 0.12.0 board: two PCs, three front ports
+OPENDYN_SIM_REAR=degraded cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # a 0.21.0 board whose PC3/PC4 CC controllers don't answer
+OPENDYN_SIM_PC4=box cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # switch boxes on PC4's port (charger, foreign, none; default a PC)
+OPENDYN_SIM_BOX=aux2 OPENDYN_SIM_BOARD=0.12 cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # boxes on Aux 2, through an A-to-C cable
+OPENDYN_SIM_BOXES=3 OPENDYN_SIM_PC4=box cargo run -p odkvmctl --bin odkvmctl -- --sim box list  # 1–3 boxes in the chain (default 2)
 OPENDYN_SIM_BT=1 cargo run -p odkvmctl --bin opendyn-kvm -- --sim   # the same with the Bluetooth module
 OPENDYN_SIM_BT=dongle cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # the module as an ESP32-C3 board on Aux 2
 OPENDYN_SIM_BT=needs-update cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # a module waiting for its firmware
@@ -136,9 +140,10 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 
 | What | Now | Where it is set |
 |---|---|---|
-| Hardware | **0.19.0** in design, not ordered yet (0.13.0 to 0.18.0 were designed and never ordered). **0.12.0** is the board ordered as revision 12 | `HW_VERSION` in `hardware/tools/gen_pcb.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: the newest board that was ordered, still 0.12.0), or `kvm_proto::HARDWARE_VERSION_AUX1` (0.19.0) on a board where the firmware finds the Aux 1 port |
-| Firmware, RP2354B and both AT32F405s alike | **0.1.67** | `kvm_proto::FIRMWARE_VERSION` |
-| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.67** | `version` in the root `Cargo.toml` |
+| Hardware | **0.21.0** in design, not ordered yet (0.13.0 to 0.20.0 were designed and never ordered). **0.12.0** is the board ordered as revision 12 | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: the newest board that was ordered, still 0.12.0), or `kvm_proto::HARDWARE_VERSION_AUX1` (0.19.0) on a board where the firmware finds the Aux 1 port |
+| Extension boxes (Type A and Type B) | **0.2.0** in design, not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
+| Firmware, RP2354B and both AT32F405s alike | **0.1.68** | `kvm_proto::FIRMWARE_VERSION` |
+| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.68** | `version` in the root `Cargo.toml` |
 
 - **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, 2.0.0 a new design.
   Minor versions are revisions of the same board. When a board is ordered:

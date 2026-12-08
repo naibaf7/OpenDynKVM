@@ -99,7 +99,7 @@ def kicad_pads(fp):
     """The part's pads in its *own* top view - the frame its EasyEDA footprint is drawn in - relative to the KiCad
     footprint's origin.  A part on the bottom is seen mirrored from the top, so its pads are mirrored back (x -> -x):
       - a footprint flipped to B.Cu: KiCad flips left/right and reports 180 degrees for a library footprint at 0
-        (measured on D1501: its pads at 180 are the library's with x negated), so the copy is set to 180, not 0;
+        (measured on D1601: its pads at 180 are the library's with x negated), so the copy is set to 180, not 0;
       - a top footprint whose soldered pads are all on B.Cu (the MX key's hot-swap socket): the socket is the part,
         mounted on the bottom under the switch.
     make_fab.py applies the result with the matching bottom-side transform (bottom_angle there)."""

@@ -1,0 +1,17 @@
+[package]
+name = "kvm-usbhost"
+description = "Minimal USB host enumeration for the OpenDynKVM's LINK devices, generic over embassy-usb-driver's host traits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kvm-proto.workspace = true
+embassy-usb-driver = "0.2.2"
+defmt = { workspace = true, optional = true }
+
+[features]
+defmt = ["dep:defmt", "kvm-proto/defmt", "embassy-usb-driver/defmt"]
+
+[dev-dependencies]
+embassy-futures = "0.1.2"

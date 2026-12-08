@@ -16,9 +16,9 @@ What is written:
 - the board outline (bounding box) and thickness, and HW_VERSION from the board's generator (kvm/board.py,
   extension_base.py);
 - per board, the parts the case has openings or posts for, by role, with position and courtyard: for the KVM the
-  mounting holes (H*), the rear USB-C receptacles (J101, J301, J201 and the LINK connector J1801), the front USB-A
-  ports (J1201, J1301, J1701, J1401), the side LEDs (D1502 to D1507, with their side), the key (SW1501) and the
-  bootloader button (SW501); for a box the holes (H701, H702), the USB-C receptacles (J101 port A, J801 port B, J901
+  mounting holes (H*), the rear USB-C receptacles (J101, J301, J401, J201), the front USB-A
+  ports (J1301, J1401, J1501, J1801), the side LEDs (D1602 to D1607, with their side), the key (SW1601) and the
+  bootloader button (SW601); for a box the holes (H701, H702), the USB-C receptacles (J101 port A, J801 port B, J901
   power), the four video receptacles (J401 to J403 PC A / B / C, J404 the monitor), the status LED (D701) and the
   side button (SW701);
 - every footprint's courtyard, side and footprint name, and the boxes of its through-hole pads, for the generators'
@@ -37,10 +37,10 @@ HW = HERE.parent
 
 BOARDS = {
     'kvm': dict(pcb=HW / 'kvm.kicad_pcb', version=HW / 'kvm' / 'board.py', out=HERE / 'board.json', holes=4, roles={
-        'usb_c': ['J101', 'J301', 'J201', 'J1801'],
-        'usb_a': ['J1201', 'J1301', 'J1701', 'J1401'],
-        'leds': ['D1502', 'D1503', 'D1504', 'D1505', 'D1506', 'D1507'],
-        'key': 'SW1501', 'button': 'SW501'}),
+        'usb_c': ['J101', 'J301', 'J401', 'J201'],
+        'usb_a': ['J1301', 'J1401', 'J1801', 'J1501'],
+        'leds': ['D1602', 'D1603', 'D1604', 'D1605', 'D1606', 'D1607'],
+        'key': 'SW1601', 'button': 'SW601'}),
     'typeA': dict(pcb=HW / 'typeA.kicad_pcb', version=HW / 'extension_base.py', out=HERE / 'box' / 'typeA.json',
                   holes=2, roles={'usb_c': ['J101', 'J801', 'J901'], 'video': ['J401', 'J402', 'J403', 'J404'],
                                   'leds': ['D701'], 'button': 'SW701'}),

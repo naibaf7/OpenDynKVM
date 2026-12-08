@@ -6,11 +6,11 @@ use std::fmt;
 
 use kvm_proto::crc::crc32;
 use kvm_proto::ctrl::{
-    Accel, AxisCal, BT_DEVICES, BT_HOSTS, BtDeviceInfo, BtFound, BtHostInfo, BtPointer, BtPolicy, ConfigValue,
-    Controls, DEVICES, Device, DeviceMsg, ErrorCode, Event, FW_CHUNK, FieldOverride, FwState, FwTarget, HOSTS, Host,
-    Hotkey, Info, KEYCODES_PER, LearnEnd, MACRO_PIECE, MAX_ARRANGEMENTS, MAX_PROFILES, MAX_SCREENS, Mapping, PORTS,
-    PROTOCOL_VERSION, Pc, Port, PortInfo, PortMode, PortState, RebootTarget, Request, Response, Routing, Screen,
-    Status, StringKind, Target, Units, caps, diag, key, status_flags,
+    Accel, AxisCal, BT_DEVICES, BT_HOSTS, BoxInfo, BoxSetting, BtDeviceInfo, BtFound, BtHostInfo, BtPointer, BtPolicy,
+    ConfigValue, Controls, DEVICES, Device, DeviceMsg, ErrorCode, Event, FW_CHUNK, FieldOverride, FwState, FwTarget,
+    HOSTS, Host, Hotkey, Info, KEYCODES_PER, LearnEnd, MACRO_PIECE, MAX_ARRANGEMENTS, MAX_PROFILES, MAX_SCREENS,
+    Mapping, PORTS, PROTOCOL_VERSION, Pc, PcInfo, Port, PortInfo, PortMode, PortState, RebootTarget, Request, Response,
+    Routing, Screen, Status, StringKind, Target, Units, caps, diag, key, status_flags,
 };
 use kvm_proto::link::bt::{device_flags, host_flags};
 
@@ -116,6 +116,11 @@ pub struct Snapshot {
     pub devices: Vec<BtDeviceInfo>,
     /// The devices found while the KVM looks for devices to pair (`Status.bt_found` of them).
     pub found: Vec<BtFound>,
+    /// The board's PCs in the rear panel's order ([`Pc::PANEL`]): PC1 and PC2, and PC3 and PC4 on a board that has them
+    /// (`caps::PCS4`).
+    pub pcs: Vec<PcInfo>,
+    /// The switch boxes on the KVM's LINK chains (middle rear ports, front ports).
+    pub boxes: Vec<BoxInfo>,
 }
 
 /// What a Bluetooth device slot holds, from its flags.
@@ -260,6 +265,46 @@ impl HopView {
 }
 
 impl Snapshot {
+    /// The board has `pc`: PC1 and PC2 always, PC3 and PC4 from 0.21.0.
+    pub fn has_pc(&self, pc: Pc) -> bool {
+        self.pcs.iter().any(|p| p.pc == pc)
+    }
+
+    /// PC `pc`'s port, if the board has it.
+    pub fn pc(&self, pc: Pc) -> Option<&PcInfo> {
+        self.pcs.iter().find(|p| p.pc == pc)
+    }
+
+    /// The board's PCs, in the rear panel's order.
+    pub fn panel_pcs(&self) -> impl Iterator<Item = Pc> + '_ {
+        self.pcs.iter().map(|p| p.pc)
+    }
+
+    /// The board is a 0.21.0 one whose firmware couldn't tell it for sure: PC3 and PC4 are off (`selftest::BOARD`).
+    pub fn degraded_board(&self) -> bool {
+        self.status.selftest & kvm_proto::ctrl::selftest::BOARD != 0
+    }
+
+    /// What the KVM does with the box `uid`: its stored settings, or the defaults.
+    pub fn box_setting(&self, uid: &kvm_proto::ext::Uid) -> (Option<u8>, BoxSetting) {
+        let slot = self.config.iter().find_map(|v| match v {
+            ConfigValue::Box(i, b) if b.uid == *uid => Some((*i, *b)),
+            _ => None,
+        });
+        match slot {
+            Some((i, b)) => (Some(i), b),
+            None => (None, BoxSetting { uid: *uid, ..BoxSetting::DEFAULT }),
+        }
+    }
+
+    /// The box-settings slot a new box would take: a free one (`None` when all eight are taken).
+    pub fn free_box_slot(&self) -> Option<u8> {
+        self.config.iter().find_map(|v| match v {
+            ConfigValue::Box(i, b) if b.is_free() => Some(*i),
+            _ => None,
+        })
+    }
+
     /// The KVM has the Bluetooth module, so Bluetooth hosts are targets.
     pub fn has_bluetooth(&self) -> bool {
         self.info.caps & caps::BLUETOOTH != 0
@@ -575,10 +620,12 @@ impl Client {
         let mut items: Vec<diag::Item> = Vec::new();
         let mut page = 0u8;
         loop {
-            let (pages, got) = self.expect(Request::GetDiag(page), |r| match r {
-                Response::Diag { pages, items, .. } => Some((pages, items)),
-                _ => None,
-            }).await?;
+            let (pages, got) = self
+                .expect(Request::GetDiag(page), |r| match r {
+                    Response::Diag { pages, items, .. } => Some((pages, items)),
+                    _ => None,
+                })
+                .await?;
             for i in got {
                 match items.iter_mut().find(|o| o.id == i.id) {
                     Some(old) => *old = i,
@@ -608,6 +655,41 @@ impl Client {
 
     pub async fn switch(&mut self, t: Target) -> Result<()> {
         self.ok(Request::SetActive(t)).await
+    }
+
+    /// One PC's port; `NoDevice` for a PC the board lacks.
+    pub async fn pc(&mut self, pc: Pc) -> Result<PcInfo> {
+        self.expect(Request::GetPc(pc), |r| if let Response::Pc(i) = r { Some(i) } else { None }).await
+    }
+
+    /// The board's PCs, in the rear panel's order.
+    pub async fn pcs(&mut self, info: &Info) -> Result<Vec<PcInfo>> {
+        let pcs: Vec<Pc> = Pc::PANEL.iter().copied().filter(|pc| pc.has_hub() || info.caps & caps::PCS4 != 0).collect();
+        let reqs: Vec<Request> = pcs.iter().map(|pc| Request::GetPc(*pc)).collect();
+        let answers = self.request_all(&reqs).await?;
+        answers.into_iter().map(|r| if let Response::Pc(i) = r { Ok(i) } else { Err(unexpected(r)) }).collect()
+    }
+
+    /// Every box on the KVM's LINK chains.
+    pub async fn boxes(&mut self) -> Result<Vec<BoxInfo>> {
+        let mut out = Vec::new();
+        for i in 0..=u8::MAX {
+            match self.expect(Request::GetBox(i), |r| if let Response::Box(b) = r { Some(b) } else { None }).await? {
+                Some(b) => out.push(b),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Puts box `index`'s video switch on `input` (0 = A).
+    pub async fn box_select(&mut self, index: u8, input: u8) -> Result<()> {
+        self.ok(Request::BoxSelect { index, input }).await
+    }
+
+    /// Blinks box `index`'s LED for `seconds` (0 stops).
+    pub async fn box_identify(&mut self, index: u8, seconds: u8) -> Result<()> {
+        self.ok(Request::BoxIdentify { index, seconds }).await
     }
 
     /// The active profile's mode of `d`.
@@ -694,7 +776,8 @@ impl Client {
     /// From a PC: lets wireless host slot 1–4 control the KVM over the module (`allow`), confirmed by a tap on the
     /// KVM's key (`waiting` is called once it waits for it), or not any more (at once).
     pub async fn allow_host(&mut self, slot: u8, allow: bool, waiting: impl FnOnce()) -> Result<()> {
-        let i = slot.checked_sub(1).filter(|i| (*i as usize) < BT_HOSTS).ok_or(Error::Device(ErrorCode::InvalidValue))?;
+        let i =
+            slot.checked_sub(1).filter(|i| (*i as usize) < BT_HOSTS).ok_or(Error::Device(ErrorCode::InvalidValue))?;
         match self.set_config(ConfigValue::BtControl(i, allow)).await {
             Err(Error::Device(ErrorCode::NeedsKeyPress)) => waiting(),
             r => return r.map(|_| ()),
@@ -809,7 +892,9 @@ impl Client {
                 },
             },
         };
-        Ok(Snapshot { info, status, ports, products, config, bt, devices, found })
+        let pcs = self.pcs(&info).await?;
+        let boxes = self.boxes().await?;
+        Ok(Snapshot { info, status, ports, products, config, bt, devices, found, pcs, boxes })
     }
 
     /// Every Bluetooth device slot.
@@ -826,9 +911,15 @@ impl Client {
         let mut at = 0u32;
         let mut until = None;
         loop {
-            let (first, end, from, data) = self.expect(Request::GetModuleLog(at), |r| {
-                if let Response::ModuleLog { first, end, at, data } = r { Some((first, end, at, data)) } else { None }
-            }).await?;
+            let (first, end, from, data) = self
+                .expect(Request::GetModuleLog(at), |r| {
+                    if let Response::ModuleLog { first, end, at, data } = r {
+                        Some((first, end, at, data))
+                    } else {
+                        None
+                    }
+                })
+                .await?;
             if from != at && !out.is_empty() {
                 // Lines made room while it was read: start over from the first kept.
                 out.clear();
@@ -852,10 +943,14 @@ impl Client {
         let mut map = Vec::new();
         loop {
             let req = Request::GetDeviceMap { device: d, index, offset: map.len() as u16 };
-            let (iface, interfaces, total, data) = self.expect(req, |r| match r {
-                Response::DeviceMap { iface, interfaces, total, data, .. } => Some((iface, interfaces, total, data)),
-                _ => None,
-            }).await?;
+            let (iface, interfaces, total, data) = self
+                .expect(req, |r| match r {
+                    Response::DeviceMap { iface, interfaces, total, data, .. } => {
+                        Some((iface, interfaces, total, data))
+                    }
+                    _ => None,
+                })
+                .await?;
             if data.is_empty() || map.len() + data.len() > total as usize {
                 // Done, or the map changed under the reading (another device): read what is there now.
                 if map.len() == total as usize {
@@ -1111,7 +1206,8 @@ impl Client {
         self.expect(Request::GetMapEntry { kind: kind as u8, index }, |r| match r {
             Response::MapEntry { data, .. } => Some(data.to_vec()),
             _ => None,
-        }).await
+        })
+        .await
     }
 
     pub async fn set_map_entry(&mut self, kind: kvm_map::keymap::Dynamic, index: u8, data: &[u8]) -> Result<()> {
@@ -1123,10 +1219,12 @@ impl Client {
     pub async fn macros(&mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         loop {
-            let (total, data) = self.expect(Request::GetMacros(out.len() as u16), |r| match r {
-                Response::Macros { total, data, .. } => Some((total, data)),
-                _ => None,
-            }).await?;
+            let (total, data) = self
+                .expect(Request::GetMacros(out.len() as u16), |r| match r {
+                    Response::Macros { total, data, .. } => Some((total, data)),
+                    _ => None,
+                })
+                .await?;
             out.extend_from_slice(&data);
             if data.is_empty() || out.len() >= total as usize {
                 return Ok(out);
@@ -1152,7 +1250,8 @@ impl Client {
         self.expect(Request::GetMapSetting(qsid), |r| match r {
             Response::MapSetting(_, v) => Some(v),
             _ => None,
-        }).await
+        })
+        .await
     }
 
     pub async fn set_map_setting(&mut self, qsid: u16, value: u32) -> Result<()> {
@@ -1168,7 +1267,8 @@ impl Client {
         self.expect(Request::GetOverride(d, n), |r| match r {
             Response::Override(_, _, o) => Some(o),
             _ => None,
-        }).await
+        })
+        .await
     }
 
     pub async fn set_field_override(&mut self, d: Device, n: u8, o: Option<FieldOverride>) -> Result<()> {
@@ -1180,12 +1280,17 @@ impl Client {
         self.expect(Request::GetOutputs(h), |r| match r {
             Response::Outputs { offered, taken, .. } => Some((offered, taken)),
             _ => None,
-        }).await
+        })
+        .await
     }
 
     /// Uploads an RP2354B image; `progress(state, done, total)` is called as it goes, and once more while the KVM waits
     /// for its key to be pressed. Returns when the image is installed (the KVM then reboots).
-    pub async fn update_firmware(&mut self, image: &[u8], mut progress: impl FnMut(FwState, usize, usize)) -> Result<()> {
+    pub async fn update_firmware(
+        &mut self,
+        image: &[u8],
+        mut progress: impl FnMut(FwState, usize, usize),
+    ) -> Result<()> {
         let state = self.send_image(FwTarget::Rp2354, image, &mut progress).await?;
         self.wait_update(state, image.len(), Duration::from_secs(120), &mut progress).await
     }

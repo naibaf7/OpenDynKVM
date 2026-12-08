@@ -1,12 +1,13 @@
 [package]
 name = "kvm-at32-box"
-description = "OpenDynKVM firmware for the Type A and Type B extension boxes' AT32F405: a device on the LINK bus, or with a PC on its port A a USB device and the bus master (link-protocol.md)"
+description = "OpenDynKVM firmware for the Type A and Type B extension boxes' AT32F405: a device on the LINK chain, a USB device on Port A and a USB host for the next box on Port B (link-protocol.md)"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
 kvm-proto = { path = "../../crates/kvm-proto", features = ["defmt"] }
+kvm-usbhost = { path = "../../crates/kvm-usbhost", features = ["defmt"] }
 at32f4xx-pac = { version = "0.4", features = ["at32f405", "rt", "critical-section"] }
 cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-single-core"] }
 cortex-m-rt = "0.7.5"
@@ -19,7 +20,7 @@ embassy-futures = "0.1.2"
 critical-section = "1.2"
 embassy-usb = { version = "0.6", default-features = false, features = ["defmt"] }
 embassy-usb-driver = "0.2.2"
-embassy-usb-synopsys-otg = { version = "0.4", features = ["defmt"] }
+embassy-usb-synopsys-otg = { version = "0.4", features = ["defmt", "host"] }
 static_cell = "2.1"
 heapless = "0.9"
 defmt = "1"

@@ -12,7 +12,7 @@ use kvm_core::hotkey::format_spec;
 use kvm_proto::ctrl::diag::BtModule;
 use kvm_proto::ctrl::{
     BT_DEVICES, BtDeviceInfo, BtFound, ConfigValue, Device, DevicePairing, ErrorCode, Event, FwState, Host, Hotkey,
-    HotkeyAction, HotkeyBinding, LearnEnd, MAX_ARRANGEMENTS, MAX_HOTKEYS, MAX_PROFILES, Mapping, Pc, Port, PortMode,
+    HotkeyAction, HotkeyBinding, LearnEnd, MAX_ARRANGEMENTS, MAX_HOTKEYS, MAX_PROFILES, Mapping, Port, PortMode,
     RebootTarget, Routing, Target, diag, key, selftest, status_flags,
 };
 use odkvmctl::bootsel::{self, Board};
@@ -141,6 +141,18 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<DisplayAction>,
     },
+    /// The switch boxes: those the KVM masters, and those on this computer's own USB.
+    #[command(about = fl!("cli-box"))]
+    Box {
+        #[command(subcommand)]
+        action: Option<BoxAction>,
+    },
+    /// Where the KVM takes its power from, and which rear port it prefers (boards from 0.21.0).
+    #[command(about = fl!("cli-power-cmd"))]
+    Power {
+        #[command(subcommand)]
+        action: Option<PowerAction>,
+    },
     #[command(about = fl!("cli-screens"))]
     Screens {
         /// The arrangement, by number (0–3) or name; the default is the active profile's.
@@ -170,6 +182,46 @@ enum ScreensAction {
     List,
     #[command(about = fl!("cli-screens-detect"))]
     Detect,
+}
+
+#[derive(Subcommand)]
+enum BoxAction {
+    #[command(about = fl!("cli-box-list"))]
+    List,
+    #[command(about = fl!("cli-box-select"))]
+    Select {
+        #[arg(help = fl!("cli-box-which"))]
+        which: String,
+        #[arg(help = fl!("cli-box-input"))]
+        input: String,
+    },
+    #[command(about = fl!("cli-box-identify"))]
+    Identify {
+        #[arg(help = fl!("cli-box-which"))]
+        which: String,
+        #[arg(default_value_t = 5)]
+        seconds: u8,
+    },
+    #[command(about = fl!("cli-box-set"))]
+    Set {
+        #[arg(help = fl!("cli-box-which"))]
+        which: String,
+        #[arg(help = fl!("cli-box-inputs"))]
+        inputs: String,
+        #[arg(long, help = fl!("cli-box-no-retrain"))]
+        no_retrain: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PowerAction {
+    #[command(about = fl!("cli-power-show"))]
+    Show,
+    #[command(about = fl!("cli-power-prefer"))]
+    Prefer {
+        #[arg(help = fl!("cli-power-prefer-which"))]
+        which: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -391,9 +443,14 @@ enum ConfigAction {
 enum TargetArg {
     Pc1,
     Pc2,
+    Pc3,
+    Pc4,
+    #[value(help = fl!("cli-target-toggle"))]
     Toggle,
     #[value(help = fl!("cli-target-next"))]
     Next,
+    #[value(help = fl!("cli-target-prev"))]
+    Prev,
     // The wireless hosts' slots.
     Host1,
     Host2,
@@ -532,8 +589,9 @@ fn print_status(c: &Client, s: &Snapshot) {
         diag::BtModule::Up => println!("{}", fl!("cli-module-firmware", version = names::version(s.info.bt_fw))),
         m => println!("{}", fl!("cli-module-state", state = names::bt_module(m))),
     }
-    let this =
-        st.asking_pc().map_or(String::new(), |p| format!("   ({})", fl!("cli-this-computer", pc = p.name().to_uppercase())));
+    let this = st
+        .asking_pc()
+        .map_or(String::new(), |p| format!("   ({})", fl!("cli-this-computer", pc = p.name().to_uppercase())));
     match s.bt.iter().find(|h| h.slot == st.bt_active).filter(|_| st.bt_active != 0) {
         Some(h) => println!(
             "{}{this}",
@@ -544,18 +602,11 @@ fn print_status(c: &Client, s: &Snapshot) {
     if let Some((active, _, list)) = s.profiles() {
         println!("{}", fl!("cli-profile-line", n = active, name = list[active as usize].name.as_str()));
     }
-    for pc in [Pc::Pc1, Pc::Pc2] {
-        let k = pc.index();
-        println!(
-            "  {}  {:<14} {}",
-            pc.name().to_uppercase(),
-            names::link(st.links[k]),
-            fl!(
-                "pc-vbus",
-                volts = odkvmctl::i18n::decimal(st.vbus_mv[k + 1] as f64 / 1000.0, 2),
-                offers = names::advertised(st.adv_pc[k])
-            ),
-        );
+    for p in &s.pcs {
+        println!("  {}  {:<14} {}", p.pc.name().to_uppercase(), names::link(p.link), names::pc_line(p));
+    }
+    if s.degraded_board() {
+        println!("  {}", fl!("cli-board-degraded"));
     }
     // Wireless hosts only where there are any: a KVM without the module shows the two PCs alone.
     for h in s.bt_bonded() {
@@ -727,7 +778,11 @@ fn print_hosts(s: &Snapshot) {
             (true, false) => format!(", {}", fl!("host-may-control")),
             (false, _) => String::new(),
         };
-        let this = if s.status.asking_bt() == Some(h.slot) { format!("   ({})", fl!("cli-this-computer-host")) } else { String::new() };
+        let this = if s.status.asking_bt() == Some(h.slot) {
+            format!("   ({})", fl!("cli-this-computer-host"))
+        } else {
+            String::new()
+        };
         println!(
             "{mark} {}  {:<12}  {:<22} {}  {}{}{control}{this}",
             h.slot,
@@ -1108,6 +1163,8 @@ fn print_event(e: &Event) {
         }
         // The monitor's pieces, which `odkvmctl monitor` puts together.
         Event::Report { .. } => {}
+        Event::PcChanged(pc) => println!("{}", fl!("ev-pc-changed", pc = pc.name().to_uppercase())),
+        Event::BoxesChanged => println!("{}", fl!("ev-boxes-changed")),
     }
 }
 
@@ -1810,6 +1867,249 @@ fn display(action: Option<DisplayAction>) -> Result<()> {
     Ok(())
 }
 
+fn clone_box_action(a: &Option<BoxAction>) -> Option<BoxAction> {
+    a.as_ref().map(|a| match a {
+        BoxAction::List => BoxAction::List,
+        BoxAction::Select { which, input } => BoxAction::Select { which: which.clone(), input: input.clone() },
+        BoxAction::Identify { which, seconds } => BoxAction::Identify { which: which.clone(), seconds: *seconds },
+        BoxAction::Set { which, inputs, no_retrain } => {
+            BoxAction::Set { which: which.clone(), inputs: inputs.clone(), no_retrain: *no_retrain }
+        }
+    })
+}
+
+/// A box input as the command line takes it: A, B, C (or 1–3), or none.
+fn parse_box_input(s: &str) -> Result<u8> {
+    Ok(match s.trim().to_ascii_lowercase().as_str() {
+        "a" | "1" => 0,
+        "b" | "2" => 1,
+        "c" | "3" => 2,
+        "none" | "off" => kvm_proto::ext::msg::NO_INPUT,
+        other => bail!(fl!("parse-one-of", value = other, choices = "a, b, c, none")),
+    })
+}
+
+/// A box input's letter (`-` for none).
+fn box_input_name(i: u8) -> String {
+    match i {
+        0..=25 => char::from(b'A' + i).to_string(),
+        _ => "-".into(),
+    }
+}
+
+/// A box's video in a line: the input it shows, its monitor, the inputs a PC drives; and what each input is.
+/// `has`: the host is one the KVM has (an input set to a PC the board lacks shows as none).
+fn box_video_line(
+    v: Option<&kvm_proto::ctrl::BoxVideo>,
+    setting: &kvm_proto::ctrl::BoxSetting,
+    has: impl Fn(Host) -> bool,
+) -> String {
+    let Some(v) = v else { return fl!("box-no-video") };
+    let inputs: Vec<String> = (0..v.inputs.min(kvm_proto::ctrl::BOX_INPUTS as u8))
+        .map(|i| {
+            let host = setting.inputs[i as usize]
+                .filter(|h| has(*h))
+                .map_or_else(|| "-".to_string(), |h| names::host_name(h).to_uppercase());
+            let driven = if v.inputs_hpd & (1 << i) != 0 { "*" } else { "" };
+            format!("{}={host}{driven}", box_input_name(i))
+        })
+        .collect();
+    let monitor = if v.monitor { fl!("box-monitor-on") } else { fl!("box-monitor-off") };
+    fl!("box-video", input = box_input_name(v.input), monitor = monitor, inputs = inputs.join("  "))
+}
+
+/// Where a KVM box is: a middle rear port or a front port, and its hop.
+fn box_place(b: &kvm_proto::ctrl::BoxInfo) -> String {
+    use kvm_proto::ctrl::ChainPort;
+    let at = match b.at {
+        ChainPort::Pc3 => fl!("box-at-rear", pc = "PC3"),
+        ChainPort::Pc4 => fl!("box-at-rear", pc = "PC4"),
+        c => c.port().map_or_else(String::new, |p| fl!("box-at-front", port = names::port_title(p))),
+    };
+    fl!("box-place", at = at, hop = u32::from(b.hop))
+}
+
+fn uid_hex(uid: &kvm_proto::ext::Uid) -> String {
+    uid.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `odkvmctl box …` with a KVM: its boxes (numbered from 1) and those on this computer's USB (`usb1`, …).
+fn boxes(c: &mut Client, action: Option<BoxAction>) -> Result<()> {
+    let s = c.snapshot()?;
+    let local = local::load();
+    let settings = local.box_settings();
+    let mut direct = odkvmctl::direct::Direct::new();
+    let action = action.unwrap_or(BoxAction::List);
+    let wants_direct = match &action {
+        BoxAction::List => true,
+        BoxAction::Select { which, .. } | BoxAction::Identify { which, .. } | BoxAction::Set { which, .. } => {
+            which.starts_with("usb")
+        }
+    };
+    if wants_direct {
+        direct.settle(Duration::from_millis(1500), &settings);
+    }
+    let kvm_box = |which: &str| -> Result<&kvm_proto::ctrl::BoxInfo> {
+        which
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| s.boxes.get(i))
+            .ok_or_else(|| anyhow::anyhow!(fl!("cli-no-box", which = which)))
+    };
+    match action {
+        BoxAction::List => {
+            if s.boxes.is_empty() && direct.list().is_empty() {
+                println!("{}", fl!("cli-no-boxes"));
+            }
+            for (n, b) in s.boxes.iter().enumerate() {
+                let (_, setting) = s.box_setting(&b.uid);
+                println!("{:<5} {}  {}  {}", n + 1, uid_hex(&b.uid), box_place(b), names::version(b.fw));
+                println!("      {}", box_video_line(b.video.as_ref(), &setting, |h| has_host(&s, h)));
+            }
+            print_direct(&direct, &settings);
+        }
+        BoxAction::Select { which, input } => {
+            let input = parse_box_input(&input)?;
+            if let Some(d) = direct_box(&direct, &which) {
+                let retrain = kvm_core::boxes::setting_of(&settings, &d.uid).retrain;
+                if !direct.select(d.chain, d.hop, input, retrain) {
+                    bail!(fl!("cli-box-no-input"));
+                }
+                direct.run_for(Duration::from_millis(400), &settings);
+            } else {
+                let b = kvm_box(&which)?;
+                c.box_select(b.index, input)?;
+            }
+        }
+        BoxAction::Identify { which, seconds } => {
+            if let Some(d) = direct_box(&direct, &which) {
+                direct.identify(d.chain, d.hop, seconds);
+                direct.run_for(Duration::from_millis(400), &settings);
+            } else {
+                let b = kvm_box(&which)?;
+                c.box_identify(b.index, seconds)?;
+            }
+        }
+        BoxAction::Set { which, inputs, no_retrain } => {
+            let parsed = |uid: &kvm_proto::ext::Uid| -> Result<kvm_proto::ctrl::BoxSetting> {
+                let mut b = names::parse_box(&format!("{} {inputs}", uid_hex(uid))).map_err(anyhow::Error::msg)?;
+                b.retrain = !no_retrain;
+                Ok(b)
+            };
+            if let Some(d) = direct_box(&direct, &which) {
+                let b = parsed(&d.uid)?;
+                let mut l = local::load();
+                l.set_box(&b);
+                local::save(&l).context(fl!("cli-box-not-saved"))?;
+            } else {
+                let info = kvm_box(&which)?;
+                let b = parsed(&info.uid)?;
+                let (slot, _) = s.box_setting(&info.uid);
+                let Some(slot) = slot.or_else(|| s.free_box_slot()) else { bail!(fl!("cli-box-slots-full")) };
+                c.set_config(ConfigValue::Box(slot, b))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The KVM has host `h`: a PC on its board, or a wireless host slot (with the module).
+fn has_host(s: &Snapshot, h: Host) -> bool {
+    match h.as_pc() {
+        Some(pc) => s.has_pc(pc),
+        None => s.has_bluetooth(),
+    }
+}
+
+/// `usbN`: the Nth box on this computer's USB.
+fn direct_box(direct: &odkvmctl::direct::Direct, which: &str) -> Option<odkvmctl::direct::DirectBox> {
+    let n: usize = which.strip_prefix("usb")?.parse().ok()?;
+    direct.list().into_iter().nth(n.checked_sub(1)?)
+}
+
+fn print_direct(direct: &odkvmctl::direct::Direct, settings: &[kvm_proto::ctrl::BoxSetting]) {
+    for (n, d) in direct.list().iter().enumerate() {
+        let setting = kvm_core::boxes::setting_of(settings, &d.uid);
+        println!(
+            "{:<5} {}  {}  {}",
+            format!("usb{}", n + 1),
+            uid_hex(&d.uid),
+            fl!("box-at-usb", hop = u32::from(d.hop)),
+            names::version(d.fw)
+        );
+        println!("      {}", box_video_line(d.video.as_ref(), &setting, |_| true));
+    }
+}
+
+/// `odkvmctl box …` without a KVM: the boxes on this computer's USB alone.
+fn direct_boxes(action: Option<BoxAction>) -> Result<()> {
+    let settings = local::load().box_settings();
+    let mut direct = odkvmctl::direct::Direct::new();
+    direct.settle(Duration::from_millis(1500), &settings);
+    match action.unwrap_or(BoxAction::List) {
+        BoxAction::List => {
+            if direct.list().is_empty() {
+                println!("{}", fl!("cli-no-boxes"));
+            }
+            print_direct(&direct, &settings);
+        }
+        BoxAction::Select { which, input } => {
+            let input = parse_box_input(&input)?;
+            let Some(d) = direct_box(&direct, &which) else { bail!(fl!("cli-no-box", which = which)) };
+            let retrain = kvm_core::boxes::setting_of(&settings, &d.uid).retrain;
+            if !direct.select(d.chain, d.hop, input, retrain) {
+                bail!(fl!("cli-box-no-input"));
+            }
+            direct.run_for(Duration::from_millis(400), &settings);
+        }
+        BoxAction::Identify { which, seconds } => {
+            let Some(d) = direct_box(&direct, &which) else { bail!(fl!("cli-no-box", which = which)) };
+            direct.identify(d.chain, d.hop, seconds);
+            direct.run_for(Duration::from_millis(400), &settings);
+        }
+        BoxAction::Set { which, inputs, no_retrain } => {
+            let Some(d) = direct_box(&direct, &which) else { bail!(fl!("cli-no-box", which = which)) };
+            let mut b = names::parse_box(&format!("{} {inputs}", uid_hex(&d.uid))).map_err(anyhow::Error::msg)?;
+            b.retrain = !no_retrain;
+            let mut l = local::load();
+            l.set_box(&b);
+            local::save(&l).context(fl!("cli-box-not-saved"))?;
+        }
+    }
+    Ok(())
+}
+
+/// `odkvmctl power [show | prefer WHICH]`.
+fn power(c: &mut Client, action: Option<PowerAction>) -> Result<()> {
+    if let Some(PowerAction::Prefer { which }) = &action {
+        if c.info()?.caps & kvm_proto::ctrl::caps::PCS4 == 0 {
+            bail!(fl!("cli-power-prefer-no"));
+        }
+        let v = names::parse_value(key::POWER_PREFER, which).map_err(anyhow::Error::msg)?;
+        c.set_config(v)?;
+    }
+    let s = c.snapshot()?;
+    let st = &s.status;
+    let mut power = names::power_line(st);
+    if let Some((short, _)) = names::power_warning(st, true) {
+        power += &format!("  ({short})");
+    }
+    println!("{}", fl!("cli-power", power = power));
+    for p in &s.pcs {
+        println!("  {}  {}", p.pc.name().to_uppercase(), names::pc_line(p));
+    }
+    if s.info.caps & kvm_proto::ctrl::caps::PCS4 != 0 {
+        let prefer = s.config.iter().find_map(|v| match v {
+            ConfigValue::PowerPrefer(p) => Some(*p),
+            _ => None,
+        });
+        let prefer = prefer.flatten().map_or_else(|| fl!("power-prefer-auto"), |pc| pc.name().to_uppercase());
+        println!("{}", fl!("cli-power-prefers", which = prefer));
+    }
+    Ok(())
+}
+
 /// What a board in the boot ROM's bootloader is, in words.
 fn board_text(b: &Result<Board, String>) -> String {
     match b {
@@ -1992,6 +2292,15 @@ fn main() -> Result<()> {
     if let Some(Cmd::Display { action }) = cli.cmd {
         return display(action);
     }
+    // The boxes on this computer's USB need no KVM.
+    if let Some(Cmd::Box { action }) = &cli.cmd
+        && let Ok(mut c) = Client::connect(cli.sim)
+        && c.info_checked().is_ok()
+    {
+        return boxes(&mut c, clone_box_action(action));
+    } else if let Some(Cmd::Box { action }) = cli.cmd {
+        return direct_boxes(action);
+    }
     if let Some(Cmd::List) = cli.cmd {
         let found = odkvmctl::transport::find().map_err(anyhow::Error::msg)?;
         let boot = bootsel::Scanner::default().scan();
@@ -2031,6 +2340,8 @@ fn main() -> Result<()> {
         Cmd::List | Cmd::Display { .. } | Cmd::Update { .. } | Cmd::Backup { .. } | Cmd::Restore { .. } => {
             unreachable!()
         }
+        Cmd::Box { action } => boxes(&mut c, action)?,
+        Cmd::Power { action } => power(&mut c, action)?,
         Cmd::Screens { arrangement, action } => {
             let s = c.snapshot()?;
             let hop = s.hop();
@@ -2084,8 +2395,11 @@ fn main() -> Result<()> {
             let t = match target {
                 TargetArg::Pc1 => Target::Pc1,
                 TargetArg::Pc2 => Target::Pc2,
+                TargetArg::Pc3 => Target::Pc3,
+                TargetArg::Pc4 => Target::Pc4,
                 TargetArg::Toggle => Target::Toggle,
                 TargetArg::Next => Target::Next,
+                TargetArg::Prev => Target::Prev,
                 TargetArg::Host1 => Target::Bt1,
                 TargetArg::Host2 => Target::Bt2,
                 TargetArg::Host3 => Target::Bt3,

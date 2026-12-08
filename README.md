@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="hardware/render/kvm-front-readme.png" alt="The OpenDynKVM board, hardware 0.19.0: the front with its four USB-A ports, the mechanical key and the Bluetooth module" width="720">
+  <img src="hardware/render/kvm-front-readme.png" alt="The OpenDynKVM board, hardware 0.21.0: the front with its four USB-A ports, the mechanical key and the ESP32 wireless module" width="720">
 </p>
 
 <h2 align="center">Product page: <a href="https://smartapes.no/opendynkvm/">https://smartapes.no/opendynkvm/</a></h2>
@@ -35,8 +35,8 @@ ports: three PC inputs, one monitor output, chained to the KVM over USB-C ([link
 used standalone from a PC over USB. Their boards are designed and routed, not ordered yet.
 
 <p align="center">
-  <img src="hardware/render/typeA-front-readme.png" alt="The Type A switch box board, hardware 0.1.0: three PC inputs at the back, the monitor output, the USB-C ports and the side button at the front" width="400">
-  <img src="hardware/render/typeB-front-readme.png" alt="The Type B switch box board, hardware 0.1.0: three PC inputs at the back, the monitor output, the USB-C ports and the side button at the front" width="400">
+  <img src="hardware/render/typeA-front-readme.png" alt="The Type A switch box board, hardware 0.2.0: three PC inputs at the back, the monitor output, the USB-C ports and the side button at the front" width="400">
+  <img src="hardware/render/typeB-front-readme.png" alt="The Type B switch box board, hardware 0.2.0: three PC inputs at the back, the monitor output, the USB-C ports and the side button at the front" width="400">
 </p>
 
 ## Documentation

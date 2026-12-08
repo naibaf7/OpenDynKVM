@@ -6,7 +6,7 @@
 //! other PC becomes active when the active one is switched off. Nothing here is saved: after a power loss the KVM
 //! finds the running PC again from the PCs' states.
 
-use kvm_proto::ctrl::{LinkState, PORTS, Pc};
+use kvm_proto::ctrl::{LinkState, PCS, PORTS, Pc};
 use kvm_proto::link::msg::{Status as AtStatus, UsbState};
 
 /// No PC up for this long: standby.
@@ -103,18 +103,18 @@ impl PowerPlan {
     pub const ACTIVE: PowerPlan = PowerPlan { mode: PowerMode::Active, ports: [true; PORTS], hub0: true };
 }
 
-/// Follows both PCs over time and decides the power plan.
+/// Follows the PCs over time (`Pc::index`; one the board lacks stays `Unknown`) and decides the power plan.
 pub struct Tracker {
-    last: [Presence; 2],
+    last: [Presence; PCS],
     /// When each PC's presence last changed class.
-    since: [u32; 2],
+    since: [u32; PCS],
     /// The PC gave 5 V at some point since boot.
-    seen_vbus: [bool; 2],
+    seen_vbus: [bool; PCS],
     /// Since when no PC has been up (and nothing kept the KVM awake).
     idle_since: Option<u32>,
     /// The front ports to power in wake standby, decided when standby started.
     wake_ports: [bool; PORTS],
-    wake_sent: [Option<u32>; 2],
+    wake_sent: [Option<u32>; PCS],
     plan: PowerPlan,
 }
 
@@ -127,18 +127,18 @@ impl Default for Tracker {
 impl Tracker {
     pub const fn new() -> Self {
         Tracker {
-            last: [Presence::Unknown; 2],
-            since: [0; 2],
-            seen_vbus: [false; 2],
+            last: [Presence::Unknown; PCS],
+            since: [0; PCS],
+            seen_vbus: [false; PCS],
             idle_since: None,
             wake_ports: [true; PORTS],
-            wake_sent: [None; 2],
+            wake_sent: [None; PCS],
             plan: PowerPlan::ACTIVE,
         }
     }
 
     /// Records what the PCs do; call on every status and tick.
-    pub fn observe(&mut self, now: u32, p: [Presence; 2]) {
+    pub fn observe(&mut self, now: u32, p: [Presence; PCS]) {
         for (k, p) in p.into_iter().enumerate() {
             if p.class() != self.last[k].class() {
                 self.since[k] = now;
@@ -156,20 +156,26 @@ impl Tracker {
         self.plan
     }
 
-    /// The PC to make active instead of `active` (auto-select), if `active` is off and the other one runs:
-    /// - `active` gives no 5 V for [`VBUS_GONE_MS`], or never did since boot (the KVM came up with the other PC), and
-    ///   the other one gives 5 V;
-    /// - `active` is dormant (no host, or asleep and not wakeable) for [`DORMANT_MS`], and the other one is up.
+    /// The PC to make active instead of `active` (auto-select), if `active` is off and another one runs:
+    /// - `active` gives no 5 V for [`VBUS_GONE_MS`], or never did since boot (the KVM came up with another PC), and
+    ///   another one gives 5 V (one that is up first);
+    /// - `active` is dormant (no host, or asleep and not wakeable) for [`DORMANT_MS`], and another one is up.
+    ///
+    /// Of several, the first after `active` in the panel order (`Pc::PANEL`, round).
     pub fn auto_target(&self, now: u32, active: Pc) -> Option<Pc> {
-        let (a, o) = (active.index(), active.other().index());
+        let a = active.index();
         let for_ms = now.wrapping_sub(self.since[a]);
-        let other = self.last[o];
-        let switch = match self.last[a] {
-            Presence::NoVbus => other.has_vbus() && (!self.seen_vbus[a] || for_ms >= VBUS_GONE_MS),
-            p if p.dormant() => other == Presence::Up && for_ms >= DORMANT_MS,
-            _ => false,
+        let at = Pc::PANEL.iter().position(|p| *p == active).unwrap_or(0);
+        let pick = |want: fn(Presence) -> bool| {
+            (1..PCS).map(|k| Pc::PANEL[(at + k) % PCS]).find(|pc| want(self.last[pc.index()]))
         };
-        switch.then_some(active.other())
+        match self.last[a] {
+            Presence::NoVbus if !self.seen_vbus[a] || for_ms >= VBUS_GONE_MS => {
+                pick(|p| p == Presence::Up).or_else(|| pick(Presence::has_vbus))
+            }
+            p if p.dormant() && for_ms >= DORMANT_MS => pick(|p| p == Presence::Up),
+            _ => None,
+        }
     }
 
     /// Starts the idle time again (the KVM's key was pressed): the next [`Tracker::update`] leaves standby.
@@ -224,9 +230,14 @@ mod tests {
     const WAKEABLE: Presence = Presence::Asleep { wake: true };
     const ASLEEP: Presence = Presence::Asleep { wake: false };
 
+    /// PC1 and PC2 as given, a board without PC3 and PC4.
+    fn pcs(p: [Presence; 2]) -> [Presence; PCS] {
+        [p[0], p[1], Presence::Unknown, Presence::Unknown]
+    }
+
     fn tracker(p: [Presence; 2]) -> Tracker {
         let mut t = Tracker::new();
-        t.observe(0, p);
+        t.observe(0, pcs(p));
         t
     }
 
@@ -269,25 +280,45 @@ mod tests {
 
         // PC1 had 5 V, then lost it: a short dip (a reboot) doesn't count.
         let mut t = tracker([UP, UP]);
-        t.observe(1_000, [OFF, UP]);
+        t.observe(1_000, pcs([OFF, UP]));
         assert_eq!(t.auto_target(1_000 + VBUS_GONE_MS - 1, Pc::Pc1), None);
         assert_eq!(t.auto_target(1_000 + VBUS_GONE_MS, Pc::Pc1), Some(Pc::Pc2));
-        t.observe(2_000, [UP, UP]);
+        t.observe(2_000, pcs([UP, UP]));
         assert_eq!(t.auto_target(9_000, Pc::Pc1), None);
+    }
+
+    #[test]
+    fn of_four_pcs_auto_select_takes_the_next_one_up_in_panel_order() {
+        // `Pc::index` order: PC1, PC2, PC3, PC4; panel order: PC1, PC3, PC4, PC2.
+        let mut t = Tracker::new();
+        t.observe(0, [UP, UP, OFF, OFF]);
+        // PC1 switched off: PC3 only has 5 V, PC2 is up: PC2, though PC3 comes first.
+        t.observe(1_000, [OFF, UP, NO_HOST, OFF]);
+        assert_eq!(t.auto_target(1_000 + VBUS_GONE_MS, Pc::Pc1), Some(Pc::Pc2));
+        // PC4 up too: it comes before PC2.
+        t.observe(2_000, [OFF, UP, NO_HOST, UP]);
+        assert_eq!(t.auto_target(9_000, Pc::Pc1), Some(Pc::Pc4));
+        // PC2 dormant: after it come PC1 (off), then PC3 (up).
+        t.observe(3_000, [OFF, NO_HOST, UP, UP]);
+        assert_eq!(t.auto_target(3_000 + DORMANT_MS, Pc::Pc2), Some(Pc::Pc3));
+        // Only 5 V elsewhere: that one, as with two PCs.
+        let mut t = Tracker::new();
+        t.observe(0, [OFF, OFF, OFF, NO_HOST]);
+        assert_eq!(t.auto_target(0, Pc::Pc1), Some(Pc::Pc4));
     }
 
     #[test]
     fn a_dormant_pc_gives_way_only_to_one_that_is_up() {
         let mut t = tracker([UP, UP]);
         // Shut down with standby power: no host, then a suspended bus without wakeup; one dormant stretch.
-        t.observe(1_000, [NO_HOST, UP]);
-        t.observe(5_000, [ASLEEP, UP]);
+        t.observe(1_000, pcs([NO_HOST, UP]));
+        t.observe(5_000, pcs([ASLEEP, UP]));
         assert_eq!(t.auto_target(1_000 + DORMANT_MS - 1, Pc::Pc1), None);
         assert_eq!(t.auto_target(1_000 + DORMANT_MS, Pc::Pc1), Some(Pc::Pc2));
         // Not if the other one sleeps too, nor away from a PC that a key press can wake.
-        t.observe(6_000, [ASLEEP, WAKEABLE]);
+        t.observe(6_000, pcs([ASLEEP, WAKEABLE]));
         assert_eq!(t.auto_target(99_000, Pc::Pc1), None);
-        t.observe(7_000, [WAKEABLE, UP]);
+        t.observe(7_000, pcs([WAKEABLE, UP]));
         assert_eq!(t.auto_target(99_000, Pc::Pc1), None);
     }
 
@@ -296,7 +327,7 @@ mod tests {
         let ports = [true, false, true, true];
         let mut t = tracker([UP, OFF]);
         assert_eq!(t.update(0, Pc::Pc1, true, false, ports), PowerPlan::ACTIVE);
-        t.observe(1_000, [OFF, OFF]);
+        t.observe(1_000, pcs([OFF, OFF]));
         assert_eq!(t.update(1_000, Pc::Pc1, true, false, ports).mode, PowerMode::Active);
         assert_eq!(t.update(1_000 + STANDBY_AFTER_MS - 1, Pc::Pc1, true, false, ports).mode, PowerMode::Active);
         let deep = t.update(1_000 + STANDBY_AFTER_MS, Pc::Pc1, true, false, ports);
@@ -308,7 +339,7 @@ mod tests {
         assert_eq!(t.update(20_000 + STANDBY_AFTER_MS, Pc::Pc1, true, false, ports).mode, PowerMode::DeepStandby);
         // Something on the LEDs keeps it awake; a PC coming up ends standby at once.
         assert_eq!(t.update(40_000, Pc::Pc1, true, true, ports).mode, PowerMode::Active);
-        t.observe(41_000, [OFF, UP]);
+        t.observe(41_000, pcs([OFF, UP]));
         assert_eq!(t.update(41_000, Pc::Pc1, true, false, ports), PowerPlan::ACTIVE);
     }
 
@@ -316,7 +347,7 @@ mod tests {
     fn a_wakeable_pc_keeps_the_ports_that_can_wake_it() {
         let mut t = tracker([UP, OFF]);
         t.update(0, Pc::Pc1, true, false, [true; PORTS]);
-        t.observe(1_000, [WAKEABLE, OFF]);
+        t.observe(1_000, pcs([WAKEABLE, OFF]));
         t.update(1_000, Pc::Pc1, true, false, [true; PORTS]);
         let plan = t.update(1_000 + STANDBY_AFTER_MS, Pc::Pc1, true, false, [true, true, true, false]);
         assert_eq!(plan, PowerPlan { mode: PowerMode::WakeStandby, ports: [true, true, true, false], hub0: true });

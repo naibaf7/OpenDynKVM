@@ -2,6 +2,27 @@
 
 Implements [specs.md](specs.md). The KiCad project is generated from scripts in [hardware/](hardware/) (§14).
 
+**0.21.0 changes** (2026-12-05, plan scratch/4USB.md — designed, not routed yet):
+- **Four rear USB-C ports**, odd numbers left, even right (PC1, PC3, PC4, PC2 at a 30 mm pitch). The outer two keep
+  their hubs and AT32 OTGHS1 — PC1 → Hub-1, PC2 → Hub-2. The middle two go to the AT32F405s' OTGFS1 (PA11/PA12, pins
+  32/33), Normalized and Mirrored only: no hub, no router, no pass-through.
+  - PC3 → AT32 #1 OTGFS1 (direct; sink from a PC, source to a box). PC2's AT32 reaches PC4 through the S_PC switch.
+- **Middle-port blocks** (one macro, per scratch/4USB.md §3.2): HRO receptacle, USBLC6-2SC6 data ESD,
+  TUSB320LAI (shared I2C0 — SDA GPIO4 / SCL GPIO5, wired-OR INT_N on GPIO7 — DRP, 3.3 V pull-ups), TPS259472A eFuse
+  for a source-side 5 V, AO3401A from ID to pull the port's OV pin over VREF, and a sink gate (BAT54WS + 10 kΩ from
+  the port's AT32 GPIO pin 41) that forbids the port as a power input.
+- **Service switches: two TS3USB221 in cascade** (S_RP replaces U601's TS3USB3031, S_PC behind PC4):
+  PC4 → S_PC → (S_RP or AT32 #2 OTGFS1), RP2354B → S_RP → (S_PC or Hub-0). Both selects are pulled down
+  10 kΩ (low = recovery: blank RP2354B, boot ROM and the pinhole land on PC4). Normal: 2D = Hub-0 and AT32 #2.
+- **Power: three TPS2121 in cascade.** U_L (PC1, PC3) and U_R (PC2, PC4) feed U_M (+5V); OV 22k/5.1k on every
+  input, 47 kΩ ILM on U_M, one three-state GPIO per mux (GPIO30/31/41, ~1 kΩ into the CP2 node) for the preference
+  R6, and U_M's ST on GPIO42. Every port now goes through two stages, so every source path drops the same.
+- **GPIO map** (§3.6 of the plan): GPIO0 SVC_SEL (S_RP), GPIO1 PC4_SEL (S_PC), GPIO4/5 I2C0 SDA/SCL, GPIO7 TC_INT_N,
+  GPIO30/31 PMUX_L/PMUX_R, GPIO40 ADC VSNS_5V (+5V × 47/147), GPIO41 PMUX_M, GPIO42 ST_M; the PWR port's CC ADCs
+  (GPIO41/42), RS-485 (LINK_TX/RX, GPIO4/5) and the LINK block (THVD1406, its pull-ups, the eFuse, the LINK connector)
+  are gone. PWR/SERVICE and LINK are gone as separate ports — a charger works on any port, and the preference picks
+  the source (R6).
+
 **0.20.0 changes** (2026-11-27 to 2026-11-30):
 - **Rear USB-C LINK** instead of 0.19.0's JST SH extension connector, next to PC1. It carries the RS-485 bus to the
   extension boxes on D+/D− (A/B, both rows shorted) and their 5 V ([extensions_plan.md](extensions_plan.md)).

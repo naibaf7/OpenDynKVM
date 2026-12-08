@@ -7,7 +7,8 @@ use kvm_proto::ctrl::{Pc, Rgb};
 use resvg::{tiny_skia, usvg};
 
 /// The default PC colours (the config's defaults), used where no KVM is asked.
-pub const PC_COLORS: [Rgb; 2] = [Rgb::new(0, 90, 255), Rgb::new(255, 110, 0)];
+pub const PC_COLORS: [Rgb; kvm_proto::ctrl::PCS] =
+    [Rgb::new(0, 90, 255), Rgb::new(255, 110, 0), Rgb::new(150, 255, 0), Rgb::new(0, 255, 170)];
 
 pub const SIZE: usize = 32;
 
@@ -26,7 +27,7 @@ const INK: &str = "#ffffff";
 pub const DISCONNECTED: Rgb = Rgb::new(110, 110, 110);
 
 /// The tile colour for a PC: its configured colour.
-pub fn pc_tile(pc: Pc, colors: [Rgb; 2]) -> Rgb {
+pub fn pc_tile(pc: Pc, colors: [Rgb; kvm_proto::ctrl::PCS]) -> Rgb {
     colors[pc.index()]
 }
 
@@ -107,7 +108,7 @@ mod tests {
         assert!(white > SIZE * SIZE / 8, "the mark is drawn: {white} white pixels");
         // Disconnected: grey; a light colour gets dark ink.
         assert_eq!(px(&rgba(DISCONNECTED), SIZE, 3, 3), [110, 110, 110, 255]);
-        let light = rgba(pc_tile(Pc::Pc1, [Rgb::new(255, 230, 0), PC_COLORS[1]]));
+        let light = rgba(pc_tile(Pc::Pc1, [Rgb::new(255, 230, 0), PC_COLORS[1], PC_COLORS[2], PC_COLORS[3]]));
         assert!(light.as_chunks::<4>().0.contains(&[0x0f, 0x13, 0x16, 255]));
     }
 

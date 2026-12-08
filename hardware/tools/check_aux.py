@@ -12,12 +12,12 @@ is the pin it serves, and the part should be radially *outward* from it.
 Known, accepted results (they are geometry, not mistakes):
   - the PWR/SERVICE block's parts are placed as copies of PC1's block (gen_pcb.py MACRO_TWINS), so a part whose
     circuit differs (R304, the VBUS_PWR/VSNS_PWR divider) is measured against PC1's equivalent pin;
-  - C1501 (the MX key cap) is pushed out by the key's KEEP_FREE courtyard;
+  - C1601 (the MX key cap) is pushed out by the key's KEEP_FREE courtyard;
   - R501 and C516 (the 33 R and cap that feed RP_VREG): the RP2354B's RP_VREG pins are on its north row, whose ring
     is taken by the RP2354B's own via fan-out and Hub-0's port-line corridor, so they land about 10 mm east instead.
-  - R1201/R1202, R1301/R1302, R1401/R1402 (the port switches' SEL0 pull-down / SEL1 pull-up): the switches' SEL pins
+  - R1301/R1302, R1401/R1402, R1501/R1502 (the port switches' SEL0 pull-down / SEL1 pull-up): the switches' SEL pins
     face east, and the three output macros are placed as copies (gen_pcb.py MACRO_TWINS), so a strap's spot must be
-    free beside all three switches - and east of the Other switch U1402 is where Hub-2's Other pair leaves.  The
+    free beside all three switches - and east of the Aux 2 switch U1502 is where Hub-2's Aux 2 pair leaves.  The
     placer takes the nearest spot free in all three, 6-9 mm west.  They are DC straps on lines the MCUs drive (the
     power-up default SEL = 10), so where they tap the net does not matter electrically (checked 2026-10-27).
 
@@ -37,16 +37,14 @@ PCB = os.path.join(HERE, 'kvm.kicad_pcb')
 MM = pcbnew.ToMM
 POWER = {'GND', '+3V3', '+5V', '+1V1'}
 # the chips whose pins an auxiliary part should sit beside
-CHIPS = ('U501', 'U601', 'U701', 'U801', 'U901', 'U1001', 'U1101', 'U1202', 'U1302', 'U1402')
-ACCEPTED = {'R304', 'R204', 'C1501', 'R501', 'C516',     # see the docstring
-            'R1201', 'R1202', 'R1301', 'R1302', 'R1401', 'R1402',
-            'R1702', 'R1703'}       # the Aux 1 port's FAULT / EN straps, at its switch (see FACING_OK), 40 mm from the RP
+CHIPS = ('U601', 'U701', 'U801', 'U901', 'U1001', 'U1101', 'U1302', 'U1402', 'U1502')
+ACCEPTED = {'R304', 'R204', 'C1601', 'R501', 'C516',     # see the docstring
+            'R1301', 'R1302', 'R1401', 'R1402', 'R1501', 'R1502',
+            'R1802', 'R1803'}       # the Aux 1 port's FAULT / EN straps, at its switch (see FACING_OK), 40 mm from the RP
 # front-port EN pull-downs and FAULT pull-ups: measured against the RP2354B pin they belong to, but they are placed at
 # the port's switch (their other connection), which is what the net needs; the pad they connect by is the switch-side
 # one (0.19.0: the FAULT pull-ups too - the macros are hand-placed, 40-45 mm from the RP2354B)
-# 0.20.0: the LINK_TX / LINK_RX pull-ups sit at the THVD1406 (U1801, not one of CHIPS), signal pad towards its D / R pin,
-# 15 mm from the RP2354B pins they are measured against
-FACING_OK = {'R1205', 'R1305', 'R1405', 'R1703', 'R1204', 'R1304', 'R1404', 'R1702', 'R1102', 'R403', 'R1807', 'R1808'}
+FACING_OK = {'R1305', 'R1405', 'R1505', 'R1803', 'R1304', 'R1404', 'R1504', 'R1802', 'R1102', 'R403'}
 
 
 def main():

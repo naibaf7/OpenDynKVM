@@ -49,9 +49,11 @@ crates/
                            the flash store (§4.8)
   kvm-map/                Vial protocol, keymap and keymap engine (§4.11); parts adapted from RMK
   kvm-usbdev/              USB device core that serves a descriptor set (generic over embassy-usb-driver)
+  kvm-usbhost/             USB host enumeration of a LINK device (generic over embassy-usb-driver's host traits)
 firmware/
   rp2354/                  RP2354B image (own Cargo workspace, target thumbv8m.main-none-eabihf)
   at32f405/                AT32F405 image (own Cargo workspace, target thumbv7em-none-eabihf)
+  at32-box/                the Type A / B switch boxes' AT32F405 image (shares clocks, OTG and time with at32f405)
   esp32c3/                 Bluetooth module image (own Cargo workspace, target riscv32imc-unknown-none-elf)
 software/
   odkvmctl/                  CLI + GUI, device simulator, DDC/CI, udev rule, installers
@@ -163,6 +165,36 @@ power task run, and the LED chain has seven LEDs; without it, hardware 0.12.0, t
 The engine (`Engine::has_port`) and the host software (`Snapshot::has_port`) leave Aux 1 out of the diagnostics, the
 lists of ports and devices, and `odkvmctl port aux1` on a board without it. A FAULT line stuck low on a 0.19.0 board
 would make it look like an older one (three ports, its Aux 1 unused).
+
+**Board 0.21.0** (0.1.68): four rear PCs in the panel order PC1, PC3, PC4, PC2 (`Pc::PANEL`), PC3 and PC4 on the two
+AT32F405s' OTGFS1 at full speed, each behind a TUSB320 CC controller on I2C0, and no PWR/SERVICE port (`board.rs` has
+the pin table of both boards). The pins that differ keep their reset state until the board is known, and that
+reset state is the recovery path the boot ROM needs: both USB switches on their 10 kΩ pull-downs connect PC4's port to
+the RP2354B, whatever the firmware does or doesn't do. `board::straps` reads, before any of those pins is driven:
+- **S0:** GPIO0 with the pad's pull-up, and again without a pull. Low both times only against 0.21.0's 10 kΩ
+  pull-down (0.12.0 pulls it up; disagreeing reads mean a floating pin, taken as 0.12.0).
+- **S1:** GPIO4 and GPIO5 with the pad's pull-down. High only against 0.21.0's I2C pull-ups.
+- **S2** (only when S0 and S1 say 0.21.0): the TUSB320s are asked for their ID, PC3's at 0x67 and PC4's at 0x47.
+- **S3:** Aux 1's FAULT line, as above.
+
+S0 low decides 0.21.0 (`Kind::Rear4`), and a middle port runs only if its TUSB320 answered. Neither answering is a
+**degraded** 0.21.0: PC1, PC2 and the four front ports run, PC3 and PC4 are off (GPIO1 is never driven, so PC4's
+port stays on the recovery path), and the self-test sets `BOARD`, `MIDDLE3` and `MIDDLE4` (one `MIDDLE` bit alone
+when one TUSB320 is silent; `BOARD` also when GPIO0's two reads disagree, on any board). `Info`
+says hardware 0.21.0 either way, and `caps::PCS4` only when the middle ports run. The engine (`Engine::has_pc`) and
+the host software (`Snapshot::has_pc`, `Snapshot::panel_pcs`) leave PC3 and PC4 out without `caps::PCS4`: the PC
+lists, targets, LED colours, hop mappings and monitor inputs. `SetActive` to a PC the board doesn't have answers
+`NoDevice`. The diagnostics' `Board` item says which board the firmware took this one for (§8.4).
+
+**The middle ports** (`kvm_core::middle`, `firmware/rp2354/src/middle.rs`; §5.5 for the AT32F405's side). The
+TUSB320's attach state and the AT32F405's findings drive a small state machine per port: a PC (a bus reset), a
+charger, a LINK switch box, or a foreign device, which the port leaves alone (it keeps its 5 V while the KVM sources
+it, since the TUSB320 switches VBUS). A box is mastered by the AT32F405 and its reports reach the engine as
+`BoxReport`s. The port's sink gate keeps the KVM from running on a box or a charger while another source is there,
+and is never held on the only source it has. A powered box is mastered when the AT32F405 first enumerates it; the KVM
+then swaps roles and sources it, but only once another source is there (a box that powers the KVM alone keeps doing
+so: the swap would cut the KVM's own supply). The swap keeps the box's USB session, so the box stays mastered through
+it.
 
 ```
 Empty ─attach─► Probing ─descriptors read─► decide mode ─┬─► Hosted (Normalized | Mirrored | Mirrored+identity | Off)
@@ -1342,14 +1374,19 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   24 MHz.
 - **Without the crystal** (HEXT not stable within 100 ms, counted at the 8 MHz reset clock): the PLL takes HICK / 6 =
   8 MHz instead (`PLLRCS` = 0, `HICKDIV` left at its reset value; RM §4.1.1) × 72 ÷ 4 = the same 144 MHz, factory
-  calibrated to 1 %. SPI link, timers and status work as usual; the USB core isn't started (the HS PHY needs the
-  crystal), its commands are drained, and `Hello` carries `NO_CRYSTAL` (§4.9).
+  calibrated to 1 %. SPI link, timers and status work as usual; neither USB core is started (the HS PHY and the FS
+  host need the crystal), their commands are drained, and `Hello` carries `NO_CRYSTAL` (§4.9).
 - **Why 144 MHz:** about 35 mA instead of 57 mA per chip (DS v2.03 Table 21; analysis.md finding 6), with plenty of
   headroom for HS. The LDO stays at its 1.2 V default, which allows up to 192 MHz.
 - The OTGHS PHY takes its 12 MHz straight from HEXT (`CRM_OTGHS.USBHS_PHY12_SEL = 0`, the reset value). Power-up order:
   OTGHS clock on → `GCCFG = PWRDOWN | VBUSIG` → wait 1 ms (RM §21.3.2) → core soft reset → device mode. `GCCFG` is
   written directly: its bits differ from ST's (ST bit 21 = VBUS detection enable, Artery bit 21 = VBUSIG), so the
   Synopsys driver's `config_v*` helpers are not used.
+- **OTGFS1** (the middle rear port, boards from 0.21.0) takes its 48 MHz from the PLL's second output: PLLU = VCO
+  576 MHz ÷ 12 (`PLL_FU` = 0b010, `PLLU_EN`, `PLLU_USB48_SEL` = 0). A full-speed host needs ±500 ppm, which only the
+  crystal gives. `otg.rs` holds the bring-up of both controllers and is shared with the switch boxes' firmware; the
+  host driver writes `GCCFG` itself by the core ID (`0x1000`, the "v1" layout, whose PWRDWN and NOVBUSSENS are
+  Artery's bits 16 and 21).
 - `embassy-time` runs on a SysTick driver at 1 kHz; nothing here needs finer timing.
 
 | LQFP-48 pin | Port | Net | Use |
@@ -1361,14 +1398,18 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
 | 11 / 18 | PA1 / PB0 | `CC1/CC2_PCn` | ADC, advertised current (thresholds as §4.7) |
 | 2 | PC13 | `ATn_ROLE` | strap: low = PC1, high = PC2 |
 | 26 / 27 / 25 | — | OTGHS1 D−/D+/R | USB HS to the PC's hub |
+| 32 / 33 | PA11 / PA12 | OTGFS1 D−/D+ | the middle rear port (PC3 on #1, PC4 on #2; 0.21.0), MUX10 |
+| 41 | PB5 | `SINK_OFF_PCn` | the middle port's sink gate: high keeps the KVM from taking power from that port; low, or floating in reset and in the ROM, has no effect |
 
 ### 5.2 USB device core (`crates/kvm-usbdev`)
 
-- At boot the core allocates **EP1–EP7 IN and EP1–EP7 OUT** as interrupt endpoints with a 64-byte max packet size,
-  once. The OTGHS has exactly 7 + 7 plus EP0, and every endpoint a PC can see on this device is an interrupt endpoint
+- There are two cores, one per controller, serving the same descriptor set: OTGHS1 behind the PC hub, and OTGFS1 on
+  the middle rear port while that is a device (§5.5). Each core's messages on the link carry its device (`Dev`).
+- At boot each core allocates **EP1–EP7 IN and EP1–EP7 OUT** as interrupt endpoints with a 64-byte max packet size,
+  once. Both controllers have exactly 7 + 7 plus EP0, and every endpoint a PC can see on this device is an interrupt endpoint
   (HID and XInput). A new descriptor set therefore never re-creates the driver: the core soft-disconnects
   (`DCTL.SDIS` for 50 ms, through the firmware's `Host::soft_connect`; the driver's own `Bus::enable/disable` are no-ops),
-  swaps the set and reconnects. FIFO use is about 300 of the 1024 words.
+  swaps the set and reconnects. FIFO use is about 300 of the 1024 words on OTGHS1, 286 of the 320 on OTGFS1.
 - Until the first descriptor set arrives, the core never polls the bus, so the controller stays uninitialised and off
   the PC's hub.
 - **Serves the descriptor set verbatim:** device, configuration, string, BOS, HID report and Microsoft OS descriptors. It
@@ -1395,11 +1436,29 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
 
 ### 5.4 Status
 
-Every 100 ms and on change: USB state (detached / default / addressed / configured / suspended), link speed, VBUS, CC1,
-CC2, frame number, error counters, whether the PC allowed remote wakeup, and for the diagnostics (§8.4) the chip's VDDA
-(the board's 3.3 V, against its 1.20 V reference VINTRV on ADC1_IN17) and die temperature (ADC1_IN16) → `Status`
-message. Fields are only ever added at the end: firmware 0.1.0 sends neither the wake flag (the RP2354B then reads "not
-allowed") nor the two measurements (left out of the diagnostics).
+`Status` (OTGHS1 and the chip) and `PortStatus` (the middle port, §5.5) every 100 ms and on change. `Status`: USB
+state (detached / default / addressed / configured / suspended), link speed, VBUS, CC1, CC2, frame number, error
+counters, whether the PC allowed remote wakeup, and for the diagnostics (§8.4) the chip's VDDA (the board's 3.3 V,
+against its 1.20 V reference VINTRV on ADC1_IN17) and die temperature (ADC1_IN16). Every field is required: the link
+protocol is strict, and both chips are flashed together (§4.9).
+
+### 5.5 The middle rear port (`port.rs`)
+
+OTGFS1 is a device, a host or off, as the RP2354B's `PortMode` says; it decides from the port's CC state
+(scratch/4USB.md §3.3). Every change of role resets the controller (`CRM_AHBRST2`), and the device core parks first
+(endpoints off, pull-up off, `PowerRemoved` to its core):
+
+| `PortMode` | OTGFS1 |
+|---|---|
+| `Off` | in reset: D+ / D− released |
+| `Device` | the FS device with the descriptor set, for a PC |
+| `Host` | a USB host for a LINK box: `kvm-usbhost` enumerates it, and its 64-byte reports go to the RP2354B and back as `BoxReport`s, untouched (link-protocol.md §1) |
+| `Discover` | a device for 300 ms; a bus reset within that is a PC (`PortEvent::Pc`, stays a device). Otherwise one host probe of 300 ms: a box (`LinkBox`, stays a host), another device (`Foreign`, stays a host), or nothing (`Nothing`, back to a device) |
+
+`PortMode` also sets the sink gate (PB5); one that repeats the current mode only does that, so a PC on the port
+stays connected. The host role reports `LinkBox`, `Foreign` and `Gone` as devices come and
+go. The host driver is `embassy-usb-synopsys-otg`'s (feature `host`), whose transfer buffers are static here: a
+transfer cut short leaves the driver pointing at them until the next controller reset.
 
 ## 6. Link protocol (RP2354B ↔ AT32F405)
 
@@ -1448,16 +1507,25 @@ The first byte is the type.
 
 | Type | Direction | Message | Body |
 |---|---|---|---|
-| 0x01 | both | `Hello` | protocol version, firmware version (u32), role (AT32F405 → RP2354B), flags (bit 0 `NO_CRYSTAL`; a `Hello` without the byte reads as 0) |
-| 0x11–0x17 | RP → AT | `InReport` | report for IN endpoint 1–7 (type − 0x10) |
-| 0x11–0x17 | AT → RP | `OutReport` | data received on OUT endpoint 1–7 |
-| 0x20 / 0x21 / 0x22 | RP → AT | `DescBegin` / `DescData` / `DescCommit` | total length + CRC-32 / offset + up to 62 bytes / — |
-| 0x30 | AT → RP | `CtrlRequest` | tag, setup packet, OUT data stage (fragmented) |
-| 0x31 | RP → AT | `CtrlReply` | tag, status (ok / stall), IN data stage (fragmented) |
-| 0x32 | AT → RP | `SetReport` | interface, report type, report ID, data (on `LOCAL_HID` interfaces) |
-| 0x33 | AT → RP | `ProtocolChanged` | interface, 0 = boot / 1 = report |
-| 0x40 | RP → AT | `Command` | attach, detach, remote wakeup, hub-reset pulse, request status |
+Protocol version 2 (`kvm_proto::link::PROTOCOL_VERSION`): every message about a USB device names it, `Dev` 0 =
+OTGHS1, 1 = OTGFS1 (§5.2). Reports keep the device in the type byte, so that a 64-byte report still fits.
+
+| Type | Direction | Message | Body |
+|---|---|---|---|
+| 0x01 | both | `Hello` | protocol version, firmware version (u32), role (AT32F405 → RP2354B), flags (bit 0 `NO_CRYSTAL`) |
+| 0x11–0x17 / 0x19–0x1F | RP → AT | `Report` | report for IN endpoint 1–7 of OTGHS1 (type − 0x10) / OTGFS1 (type − 0x18) |
+| 0x11–0x17 / 0x19–0x1F | AT → RP | `Report` | data received on OUT endpoint 1–7, the same way |
+| 0x20 / 0x21 / 0x22 | RP → AT | `DescBegin` / `DescData` / `DescCommit` | total length + CRC-32 / offset + up to 62 bytes / —; both devices serve the set |
+| 0x30 | AT → RP | `CtrlRequest` | dev, tag, setup packet, OUT data stage (fragmented) |
+| 0x31 | RP → AT | `CtrlReply` | dev, tag, status (ok / stall), IN data stage (fragmented) |
+| 0x32 | AT → RP | `SetReport` | dev, interface, report type, report ID, data (on `LOCAL_HID` interfaces) |
+| 0x33 | AT → RP | `ProtocolChanged` | dev, interface, 0 = boot / 1 = report |
+| 0x40 | RP → AT | `Command` | dev, then attach, detach, remote wakeup, hub-reset pulse, request status (the last two ignore dev) |
+| 0x41 | RP → AT | `PortMode` | the middle port's mode (§5.5), sink gate held |
 | 0x50 | AT → RP | `Status` | §5.4 |
+| 0x51 | AT → RP | `PortStatus` | mode, role, sink gate, OTGFS1's USB state, bus resets, frame, descriptor CRC, wake flag, what is attached to the host |
+| 0x52 | AT → RP | `PortEvent` | `Pc`, `LinkBox`, `Foreign`, `Nothing`, `Gone` (§5.5) |
+| 0x60 | both | `BoxReport` | one 64-byte report of the LINK box on the middle port (link-protocol.md §2) |
 
 ## 7. Descriptor sets: what each PC sees
 
@@ -1550,11 +1618,11 @@ yet); events use request id 0.
 
 | Request | Response |
 |---|---|
-| 0x01 `GetInfo` | protocol version (16), firmware versions (RP2354B, AT32F405 ×2), hardware version (u32, packed like the firmware's: 0.19.0 on a board with the Aux 1 port, else 0.12.0, §4.3), serial, capability bits (`BLUETOOTH` when the module answers, `AUX1` on a board with the Aux 1 port); then the Bluetooth module's firmware version |
+| 0x01 `GetInfo` | protocol version (16), firmware versions (RP2354B, AT32F405 ×2), hardware version (u32, packed like the firmware's: 0.21.0 on a board with four rear PCs, 0.19.0 on one with the Aux 1 port, else 0.12.0, §4.3), serial, capability bits (`BLUETOOTH` when the module answers, `AUX1` on a board with the Aux 1 port); then the Bluetooth module's firmware version |
 | 0x02 `GetStatus` | active PC, **which PC is asking**, link state of each PC, power source, advertised current, budget, lock bits, uptime, link errors, self-test bits 0–15 (§4.10); then the Bluetooth host that gets input, the hosts ready and bonded (bit masks), seconds of pairing left, the host waiting for a passkey, the module's state, and self-test bits 16–31; then screen hop's state (off, on, or what it needs) and the pointer's place in the arrangement (two i16); then the supply judged from its measured 5 V (unknown, good, sags, low), its voltage now and lowest in the last minute, and what the front devices declare (§4.7); then the Bluetooth devices bonded and ready (bit masks), seconds of looking for devices left, how many found, how far pairing a device got, and the passkey to type on it |
 | 0x03 `GetPort` | state, mode setting and effective mode, where its input goes now (a host, or none), Auto reason, VID:PID, speed, interface classes, report rate, faults |
 | 0x04 `GetPortString` | manufacturer or product string of a port's device (UTF-8, ≤ 58 bytes) |
-| 0x05 `SetActive` | PC1 / PC2 / toggle |
+| 0x05 `SetActive` | PC1–PC4, Bluetooth host 1–4, toggle (the host active before), next / previous (the rear panel's order, then the Bluetooth hosts); `NoDevice` for a PC the board doesn't have |
 | 0x07 `GetConfig`, 0x08 `SetConfig` | key + value (§8.3) |
 | 0x09 `SaveConfig`, 0x0A `FactoryReset`, 0x0B `Reboot`, 0x0C `Identify`, 0x0D `Redetect` | — |
 | 0x0E `LearnHotkey` | start (1) or stop (0) learning a hotkey (§4.5); start answers `NotActive` from the inactive PC, `Busy` while another PC's session runs |
@@ -1581,6 +1649,9 @@ yet); events use request id 0.
 | 0x31 `GetOverride` / 0x32 `SetOverride` | a device and field override 0–7: interface, report ID, first bit, bits, flags (signed, inverted), target (gamepad button 0–31, or 0x40 + axis), or none; kept with the device's identity |
 | 0x33 `GetOutputs` | a host: what it is offered and what it took, as bits (keyboard, mouse, media, pointer, gamepad, XInput, Vial, mirrors) |
 | 0x34 `AskControl` | from a Bluetooth host over the module: may it control the KVM (§8.1 "Over Bluetooth")? `Ok` if it may, `NeedsKeyPress` while the KVM waits for its key; from anyone else `Unsupported` |
+| 0x36 `GetPc` | a PC (1–4): its link, the speed the PC runs the KVM at, what it advertises on CC, VBUS, link errors, its AT32F405's firmware, what the KVM found on a middle port, sink gate held, the KVM runs from it, remote wakeup; `NoDevice` for a PC the board doesn't have |
+| 0x37 `GetBox` | entry n of the LINK devices on the KVM's chains (a middle port, a front port): where (port, hop), UID, kind, firmware, hardware revision, whether it speaks this protocol, and a video switch's input, inputs with HPD, monitor and EDID; none past the last |
+| 0x38 `BoxSelect` / 0x39 `BoxIdentify` | a box by its entry: put its video switch on input n now, or on none, retraining as its settings say, until the next switch (`Locked` where switching from software isn't allowed); blink its LED for n seconds |
 | 0x28 `GetCalibration` / 0x29 `SetCalibration` | a device and its gamepad axis 0–9: minimum, centre, maximum (i16) and deadzone (256ths); kept with the device's identity, `Set` is a configuration change |
 
 | Event | Body |
@@ -1596,6 +1667,8 @@ yet); events use request id 0.
 | 0xC8 `BtDeviceChanged` | a Bluetooth device slot changed, or 0: looking for devices started, found one, stopped, or a pairing moved on |
 | 0xC9 `Control` | a control's position (u16, `kvm_map::pos`) and whether it went down; only while watching |
 | 0xCA `Axis` | an axis input (0–13) and its value (absolute) or the motion since the last event (relative); only while watching |
+| 0xCC `BoxesChanged` | a LINK device came, went or changed (`GetBox` again) |
+| 0xCD `PcChanged` | a PC's port changed: its link, power, or what is on a middle port (`GetPc` again) |
 | 0xCB `Report` | a piece of the monitored device's raw report: device, interface, offset, total length, up to 56 bytes (the report ID first when the interface has them); only while monitoring |
 
 ### 8.3 Config keys
@@ -1606,11 +1679,12 @@ yet); events use request id 0.
 | 0x0005 / 0x0006 | what a tap / a long press on the KVM's key does: nothing, toggle PC (tap's default), next profile (long press's default), cycle the Aux 2 port's mode and routing (§4.6) |
 | 0x0007 | how long the key is held for a long press: 800–3000 ms (default 1000) |
 | 0x0010 | LED brightness |
-| 0x0011 / 0x0012 | PC1 / PC2 colour |
+| 0x0011–0x0014 | PC1–PC4 colour |
 | 0x0020 | PC-side polling: 125 µs or 1 ms |
 | 0x0021 | VBUS power cycle when a passthrough port switches |
+| 0x0022 | the rear port the KVM prefers to run from (boards from 0.21.0): 0 automatic (default), n PC n; another source takes over when that one has no power |
 | 0x0030–0x0037 | mode of each device in the active profile (`Device` order: the Keyboard, Mouse, Aux 1 and Aux 2 ports, Bluetooth devices 1–4; Aux 1 is kept on a board without it too): auto, normalized, mirrored, mirrored + identity, passthrough, off (Aux 1: all but passthrough; a Bluetooth device: auto, normalized, off) |
-| 0x0038–0x003F | routing of each device in the active profile: 0 follow, 1 + a host's index pinned to it (PC1, PC2, Bluetooth hosts 1–4) |
+| 0x0038–0x003F | routing of each device in the active profile: 0 follow, 1 + a host's index pinned to it (PC1–PC4, Bluetooth hosts 1–4) |
 | 0x0040 | software switching allowed; from software only **off**: turning it on answers `NeedsKeyPress` and waits 30 s for a tap on the key (§4.6) |
 | 0x0041 | software configuration allowed (likewise; asking for it back works while it is off) |
 | 0x0050 | Vial interface: off / on / auto (§4.11) |
@@ -1631,19 +1705,20 @@ yet); events use request id 0.
 | 0x00A2 | pointer speed, −10–10 (default 0) |
 | 0x00A3 | edge resistance: how far the pointer is pushed against an edge to the other PC before it hops, 0–2000 logical pixels (default 100) |
 | 0x00A4 | corners: how far from each end of such an edge it never hops, 0–500 (default 20) |
-| 0x00A6 / 0x00A7 | how PC1 / PC2 maps the absolute pointer: across all its screens (default) or onto its main screen only |
-| 0x00AC / 0x00AD | what PC1's / PC2's desktop coordinates count: physical pixels (default) or logical |
-| 0x00B0–0x00CF | arrangement a's screen slot s at 0x00B0 + 8a + s: host (0 = free, 1 PC1, 2 PC2, 0x11–0x14 Bluetooth host 1–4; bit 7 off for hop, bit 6 fixed place), width, height, scaling %, `desk` x, y, `at` x, y (15 bytes). Arrangement 0's slots are protocol 8's one arrangement. In the arrangement's own item (§4.8), not the config item |
+| 0x00A6–0x00A9 | how PC1–PC4 maps the absolute pointer: across all its screens (default) or onto its main screen only |
+| 0x00AC–0x00AF | what PC1's–PC4's desktop coordinates count: physical pixels (default) or logical |
+| 0x00B0–0x00CF | arrangement a's screen slot s at 0x00B0 + 8a + s: host (0 = free, 1–4 PC1–PC4, 0x11–0x14 Bluetooth host 1–4; bit 7 off for hop, bit 6 fixed place), width, height, scaling %, `desk` x, y, `at` x, y (15 bytes). Arrangement 0's slots are protocol 8's one arrangement. In the arrangement's own item (§4.8), not the config item |
 | 0x00D0–0x00D3 | name of arrangement 0–3, UTF-8, at most 12 bytes (empty: "Arrangement n"); in the arrangement's item |
 | 0x00D8–0x00DB | how Bluetooth host 1–4 maps the absolute pointer, as 0x00A6 |
 | 0x00DC–0x00DF | what Bluetooth host 1–4's desktop coordinates count, as 0x00AC |
 | 0x00E0–0x00E3 | how screen hop moves Bluetooth host 1–4's pointer: its absolute pointer (default) or relative motion only |
-| 0x00E8–0x00ED | the keyboard layout of PC1, PC2, Bluetooth hosts 1–4 (`kvm_hid::layouts::Layout`, 0 US by default): macro text is typed through it (§4.11) |
+| 0x00E8–0x00EF | the keyboard layout of PC1–PC4, Bluetooth hosts 1–4 (`kvm_hid::layouts::Layout`, 0 US by default): macro text is typed through it (§4.11) |
 | 0x00F0–0x00FF | entry 0–15 of the hotkey list (§4.5): action (kind, argument: a host for select-host, a profile for select-profile; kind 0 = unused entry), then the hotkey: kind (none, double-tap, combo), modifiers, key usage, swallow |
 | 0x0100–0x0107 | every device's routing in profile 0–7 (7 bytes, as 0x0038–0x003E; default all follow) |
 | 0x0108–0x010F | the arrangement profile 0–7 uses: 0 none (default, screen hop off), n + 1 arrangement n |
 | 0x0110–0x0117 | the keymap profile 0–7 uses: 0 none (default, the short path), n + 1 keymap n (§4.11) |
 | 0x0118–0x011F | profile 0–7's fallback keymap, for a host that can't take the gamepad: 0 none (default, the profile's own), n + 1 keymap n |
+| 0x0120–0x0127 | switch box settings slot 0–7, for a box on the KVM's chains: its UID (12 bytes; all zero = free), the host of video input A, B, C (0 none, as the screen slots' hosts), retrain the link on a switch; a box without a slot gets A = PC1, B = PC2, C = PC3, retrain on (link-protocol.md §12) |
 
 0x0030–0x003E are the active profile's modes and routings: the config item (§4.8) doesn't keep them, the profiles'
 are there.
@@ -1655,7 +1730,8 @@ no grade (a count, a setting, or a part that is off). The firmware grades becaus
 context, and a host that doesn't know an item still shows its grade and number. Ids, names and units are in
 `kvm_proto::ctrl::diag`, the limits and their sources in `kvm_core::diag`. An id's high nibble is its group; the USB
 and Power groups were full, so Aux 1's two items (0.19.0 on, left out on a board without it) are 0x70 and 0x80, and
-0x6x continues the Bluetooth group.
+0x6x continues the Bluetooth group. Board 0.21.0 adds `Board` (0x07, System: two PCs, four PCs, or unidentified)
+and, with its middle ports running, one item per middle port (0x81 PC3, 0x82 PC4: what the KVM found there).
 
 | Group | Items | Where from |
 |---|---|---|
@@ -1678,6 +1754,9 @@ The main limits:
 - **PC USB speed:** orange at full speed, since 125 µs polling needs high speed.
 - **Hub-0:** red as low speed (errata E1), or when missing outside deep standby.
 - **Bluetooth module:** orange while it is programmed, and while it needs an update (as the self-test's `BT_FW`).
+- **Board:** red when unidentified: a 0.21.0 strap whose TUSB320s don't answer (degraded, §4.3), or a floating GPIO0.
+  The *Overview* page and `odkvmctl status` say so too.
+- **PC3 / PC4 port:** red when its CC controller didn't answer at boot (the port is off).
 
 The firmware measures every 2 s, and the engine builds the list when asked. Readings not taken yet (before the first
 measurement, a PC whose chip doesn't answer) are left out, so a host merges the pages by id.
@@ -1689,7 +1768,8 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
 
 - **CLI:**
   - `odkvmctl status` (the default), `odkvmctl list` (control interfaces this computer sees), `odkvmctl watch` (events);
-  - `odkvmctl switch pc1|pc2|toggle|next|host1…host4`;
+  - `odkvmctl switch pc1|pc2|pc3|pc4|toggle|next|prev|host1…host4` (PC3 and PC4 on boards from 0.21.0; toggle: the
+    host active before; next / previous: the rear panel's order PC1, PC3, PC4, PC2, then the wireless hosts);
   - `odkvmctl wireless` (the four host slots), `wireless pair [stop]`, `wireless passkey <digits>`,
     `wireless forget <slot|all>`, `wireless name <slot> [<name>]`, `wireless policy <slot> stay|on-select`,
     `wireless erase` (every pairing the module holds, hosts and devices, and a restart of the module), `wireless
@@ -1756,6 +1836,13 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     attempts for the AT32F405s, §4.9).
     `odkvmctl status` names the Bluetooth module's firmware, or what it is doing instead, where one is fitted.
   - `odkvmctl display [list]`, `odkvmctl display input <id> <value>`: the monitors' inputs over DDC/CI (no KVM needed).
+  - `odkvmctl box [list]`, `box select <box> a|b|c|none`, `box identify <box> [<seconds>]`, `box set <box>
+    <host>,<host>,<host> [--no-retrain]`: the switch boxes (below), those on the KVM's chains by their number in the
+    list, those on this computer's USB as `usb1`, `usb2`, … (no KVM needed); hosts are `pc1`–`pc4`, `host1`–`host4` or
+    `none`. As settings: `box0`–`box7` (`<uid> pc1,pc2,pc3 retrain|no-retrain`, or `free`).
+  - `odkvmctl power [show]`, `power prefer auto|pc1…pc4`: the power source and each PC port's power, and the rear port
+    the KVM prefers to run from (0.21.0); `odkvmctl status` lists every PC port with its link and power, or what is on
+    a middle port, and says when a 0.21.0 board runs degraded.
   - `odkvmctl screens [--arrangement <n|name>] [list]`: screen hop's state, the arrangements (those with screens or a
     profile using them, `*` the one in use, or the one named) slot by slot with the profiles using each, each host's
     mapping, units and (a Bluetooth host's) pointer, and the pointer settings, with a warning naming the arrangements
@@ -1770,16 +1857,22 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     `pc1 2560x1440 150% at 1920,0 desk 0,0` (`pc1`, `pc2` or `host1`–`host4`; scaling and positions may be left out;
     `no-hop` for a screen off for hop, `fixed` for a place on its computer that dragging doesn't change) or `off`.
     `odkvmctl status` has a screen-hop line.
-  - `--sim` runs any command against a built-in simulated device, a 0.19.0 board with a media dial on Aux 1
-    (`OPENDYN_SIM_BOARD=0.12`: a board before it, three ports; `OPENDYN_SIM_HOP=1`: with screen hop set up, two
+  - `--sim` runs any command against a built-in simulated device, a 0.21.0 board with a media dial on Aux 1, PC1 to PC4
+    (PC3 and PC4 on the middle ports) and PC1 powering it (`OPENDYN_SIM_BOARD=0.12`: the 0.12.0 board, two PCs and
+    three ports; `OPENDYN_SIM_REAR=degraded`: a 0.21.0 board whose middle ports didn't answer; `OPENDYN_SIM_PC4=box`,
+    `charger`, `foreign` or `none` on PC4's port instead of a PC; `OPENDYN_SIM_BOX=aux2`: boxes on the Aux 2 port, as
+    through an A-to-C cable, on any board; `OPENDYN_SIM_BOXES=1`–`3`: how many boxes in such a chain, default 2, the
+    first two with a PC on inputs A and B; `OPENDYN_SIM_HOP=1`: with screen hop set up, two
     arrangements and, with `OPENDYN_SIM_BT=1`, the tablet of host 1 in both; `OPENDYN_SIM_PAD=1`, `receiver` or
     `symmetric`: a generic gamepad, a wireless receiver with a pad linked, or a symmetric-stick pad with a touch pad on
     the Aux 2 port instead of the webcam, Normalized, with the virtual gamepad on).
 - **GUI** (`opendyn-kvm`), laid out after Creative's Sound Blaster app: a sidebar with the logo, coloured page icons
-  and, at its foot, the quick controls (profile, PC1 / PC2 in the KVM's LED colours, LED brightness, dark / light), and
+  and, at its foot, the quick controls (profile, the board's PCs in the rear panel's order, four on two rows, and the KVM's LED colours,
+  LED brightness, dark / light), and
   the pages as rounded cards. The accent colour is the active PC's. Pages:
-  - *Overview*: the two PCs (active one highlighted, which one this computer is, link and VBUS, switch button), the
-    front ports in one line each, power, recent events;
+  - *Overview*: the board's PCs, two or four in the rear panel's order, four on two rows (active one highlighted, which one this
+    computer is, link and VBUS or what is on a middle port, switch button), a note when a 0.21.0 board runs degraded
+    (§4.3), the front ports in one line each, power, recent events;
   - *Ports*: a tab per profile in use (the active one bold in the accent colour), and in the tab: its name, its
     screen-hop arrangement, *Make active*, and a block per device: the board's front ports and each Bluetooth device
     that holds a bond (a free slot is nothing to set). Its row has the device (its state, its product or name), its
@@ -1788,7 +1881,7 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     the card, what the port cards up to 0.1.29 said: a front port's IDs and speed, the mode it runs in and why, its
     classes, report rate and power, and over-current faults; a wireless device's battery and signal. Below, how many
     profiles are in use and whether the KVM powers up in the last one;
-  - *Displays*: monitors that follow the KVM, per profile (below);
+  - *Displays*: monitors that follow the KVM, per profile, and the switch boxes (below);
   - *Screen hop* (the feature's name is a translation term, §4.14): whether it
     runs and, if not, what it needs, with a button for the absolute pointer or the Mouse port's mode; the profiles it
     is on in; the absolute pointer. The arrangement on a canvas: the screens to scale in their PC's colour (its main
@@ -1980,6 +2073,24 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     on one PC, and on both (the same way) only for a monitor that answers on its shown input alone. A fix would keep
     the bindings on the KVM (an EDID-based monitor id on Windows too) and let only the PC the monitor shows send,
     with a status bit for whether the other PC's software is running; not built.
+- **Switch boxes** (`kvm_core::boxes`, `odkvmctl::direct`; link-protocol.md §12): the Type A / B video switch boxes
+  follow the KVM on three paths, alike to the user.
+  - **On a middle rear port** (0.21.0): the AT32F405 is the chain's USB host (§5.5), the engine follows.
+  - **On a front port**, through an A-to-C cable, on any board (0.12.0 too): the engine knows the box by its VID:PID
+    (1209:0002), keeps it from the PCs (`PortState::LinkBox`, mode off) and drives the chain over Hub-0, through its
+    HID interface (usage page 0xFF4B).
+  - **Direct**, on a PC's own USB (no box on the KVM): the app's follower thread finds LINK chains with hidapi (every
+    2 s), polls them every 10 ms, and drives them from the KVM's events as the engine would. Without a KVM it follows
+    nothing, but `odkvmctl box … usbN` still selects and identifies.
+
+  On a switch each box shows the input its settings give the new host (it keeps its input if none does) and its LED
+  takes the host's colour at the KVM's brightness; a press on a box's button switches the KVM to the host of the
+  box's next input (`Snapshot::boxes`, the engine's `Boxes::next_host`; in direct mode as a software switch). A box's
+  settings, by its UID: which host each video input A–C is, and whether a switch retrains the link. The KVM keeps
+  those of its chains' boxes (config keys 0x0120–0x0127, eight slots, the default A = PC1, B = PC2, C = PC3 for a box
+  without one); the local settings keep those of boxes on this computer's USB. The *Displays* page lists the boxes,
+  both kinds, under the monitors: where each is, its UID and firmware, a button per input (the input driven by a PC
+  marked) to show it now, the host of each input, retrain, and *Blink its LED*.
 - **Start in the tray, start at login:** `opendyn-kvm --tray` starts with the tray icon only (on Linux no window until
   *Open*; on Windows the window exists, hidden, because its event loop runs the tray icon). Settings → This computer →
   "Start with the system, in the tray" (`odkvmctl::autostart`) writes the `OpenDynKVM` value under
@@ -2039,7 +2150,8 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   `autostart::BUNDLE_ID`); the boot ROM's drive under `/Volumes`; the firmware in the app's `Contents/Resources`;
   DDC/CI as above (0.1.28).
 - **Linux:** `software/odkvmctl/udev/70-opendyn-kvm.rules` gives the logged-in user access to the control interface's
-  hidraw node and to the graphics cards' I2C buses (PCI class 0x03, as ddcutil's rule) for DDC/CI; the packages install
+  hidraw node, to a switch box's (1209:0002, for direct mode) and to the graphics cards' I2C buses (PCI class 0x03, as
+  ddcutil's rule) for DDC/CI; the packages install
   it, reload udev, and load `i2c-dev` (`modules-load.d`, and `modprobe` on install).
 - **Installers** (`cargo xtask package`, files in `software/odkvmctl/packaging/`):
   - **Windows:** an NSIS installer for the current user (no administrator rights) to `%LOCALAPPDATA%\Programs\OpenDynKVM`:

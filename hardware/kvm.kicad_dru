@@ -1,4 +1,4 @@
 (version 1)
 (rule "Key LED pads at its own cut-out"
-  (condition "A.Parent == 'D1501'")
+  (condition "A.Parent == 'D1601'")
   (constraint edge_clearance (min 0.2mm)))

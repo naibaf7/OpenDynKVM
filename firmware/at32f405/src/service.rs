@@ -1,4 +1,5 @@
-//! Handles messages from the RP2354B: reports, descriptor sets, control replies, commands.
+//! Handles messages from the RP2354B: reports, descriptor sets, control replies, commands, the middle port's mode and
+//! the reports for a LINK box on it.
 
 use core::cell::RefCell;
 
@@ -8,11 +9,11 @@ use embassy_time::Timer;
 use heapless::Vec;
 use kvm_proto::crc::crc32;
 use kvm_proto::descset::{DescSet, MAX_LEN};
-use kvm_proto::link::msg::{Command, CtrlStatus, Reassembly, hello_flags};
+use kvm_proto::link::msg::{Command, CtrlStatus, Dev, Reassembly, hello_flags};
 use kvm_proto::link::{LinkMsg, PROTOCOL_VERSION};
 use kvm_usbdev::Cmd;
 
-use crate::{FW_VERSION, board, link, usb};
+use crate::{FW_VERSION, board, link, port, usb};
 
 static STAGING: Mutex<RefCell<Reassembly<MAX_LEN>>> = Mutex::new(RefCell::new(Reassembly::new()));
 static COMMITTED: Mutex<RefCell<Vec<u8, MAX_LEN>>> = Mutex::new(RefCell::new(Vec::new()));
@@ -43,8 +44,8 @@ pub async fn hello(role: u8) {
 pub async fn run(role: u8) {
     hello(role).await;
     let mut desc_crc = 0u32;
-    let mut reply = Reassembly::<1024>::new();
-    let mut reply_tag = 0u8;
+    // a control reply in fragments, per device: (tag, data so far)
+    let mut replies = [(0u8, Reassembly::<1024>::new()), (0u8, Reassembly::<1024>::new())];
     loop {
         let msg = link::INBOX.receive().await;
         let Ok(m) = LinkMsg::decode(&msg) else {
@@ -52,7 +53,7 @@ pub async fn run(role: u8) {
             continue;
         };
         match m {
-            LinkMsg::Report { ep, data } => usb::queue_report(ep, data),
+            LinkMsg::Report { dev, ep, data } => usb::queue_report(dev, ep, data),
             LinkMsg::Hello { proto, .. } => {
                 // The RP2354B's link (re)started: tell it who this is. It doesn't answer this one (software.md §6.2).
                 info!("RP2354B says hello (protocol {})", proto);
@@ -87,7 +88,9 @@ pub async fn run(role: u8) {
                 match commit {
                     Commit::New => {
                         info!("descriptor set {=u32:#010x} committed", desc_crc);
-                        usb::COMMANDS.send(Cmd::NewSet).await;
+                        // both devices serve it
+                        usb::dev(Dev::Hs).commands.send(Cmd::NewSet).await;
+                        usb::dev(Dev::Fs).commands.send(Cmd::NewSet).await;
                     }
                     // The same set again (a repeated upload): taking it would only drop the PC's connection for a
                     // moment, and back-to-back repeats would keep it off the bus.
@@ -95,23 +98,24 @@ pub async fn run(role: u8) {
                     Commit::Rejected => warn!("descriptor set rejected (incomplete, CRC or format)"),
                 }
             }
-            LinkMsg::CtrlReply { tag, status, total_len, offset, data } => {
+            LinkMsg::CtrlReply { dev, tag, status, total_len, offset, data } => {
+                let (reply_tag, reply) = &mut replies[dev as usize];
                 if offset == 0 {
-                    reply_tag = tag;
+                    *reply_tag = tag;
                     let _ = reply.start(total_len as usize);
                 }
-                if tag != reply_tag || reply.put(offset as usize, data).is_err() {
+                if tag != *reply_tag || reply.put(offset as usize, data).is_err() {
                     continue;
                 }
                 if reply.is_complete() {
                     let data = Vec::from_slice(reply.data()).unwrap_or_default();
-                    usb::CTRL_REPLY.signal(usb::CtrlReply { tag, stall: status == CtrlStatus::Stall, data });
+                    usb::CTRL_REPLY[dev as usize].signal(usb::CtrlReply { tag, stall: status == CtrlStatus::Stall, data });
                 }
             }
-            LinkMsg::Command(c) => match c {
-                Command::Attach => usb::COMMANDS.send(Cmd::Attach).await,
-                Command::Detach => usb::COMMANDS.send(Cmd::Detach).await,
-                Command::RemoteWakeup => usb::COMMANDS.send(Cmd::RemoteWakeup).await,
+            LinkMsg::Command { dev, cmd } => match cmd {
+                Command::Attach => usb::dev(dev).commands.send(Cmd::Attach).await,
+                Command::Detach => usb::dev(dev).commands.send(Cmd::Detach).await,
+                Command::RemoteWakeup => usb::dev(dev).commands.send(Cmd::RemoteWakeup).await,
                 Command::RequestStatus => usb::STATUS_DIRTY.signal(()),
                 Command::HubReset => {
                     board::hub_reset(true);
@@ -119,11 +123,27 @@ pub async fn run(role: u8) {
                     board::hub_reset(false);
                 }
             },
+            LinkMsg::PortMode { mode, sink_hold } => {
+                board::sink_hold(sink_hold);
+                port::MODE.signal(mode);
+                usb::STATUS_DIRTY.signal(());
+            }
+            LinkMsg::BoxReport { data } => {
+                if let Ok(r) = Vec::from_slice(data) {
+                    // a box that doesn't read its reports loses the oldest
+                    if let Err(embassy_sync::channel::TrySendError::Full(r)) = port::BOX_OUT.try_send(r) {
+                        let _ = port::BOX_OUT.try_receive();
+                        let _ = port::BOX_OUT.try_send(r);
+                    }
+                }
+            }
             // Messages that only travel AT32F405 → RP2354B.
             LinkMsg::CtrlRequest { .. }
             | LinkMsg::SetReport { .. }
             | LinkMsg::ProtocolChanged { .. }
-            | LinkMsg::Status(_) => {}
+            | LinkMsg::Status(_)
+            | LinkMsg::PortStatus(_)
+            | LinkMsg::PortEvent(_) => {}
         }
     }
 }

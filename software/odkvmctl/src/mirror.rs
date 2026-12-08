@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use kvm_map::keymap::Dynamic;
 use kvm_proto::ctrl::{
-    BT_HOSTS, ConfigValue, Device, ErrorCode, MAX_ARRANGEMENTS, MAX_HOTKEYS, MAX_PROFILES, MAX_OVERRIDES, MAX_SCREENS,
+    BT_HOSTS, ConfigValue, Device, ErrorCode, MAX_ARRANGEMENTS, MAX_HOTKEYS, MAX_OVERRIDES, MAX_PROFILES, MAX_SCREENS,
     Port, Screen, caps, status_flags,
 };
 use serde::{Deserialize, Serialize};
@@ -388,7 +388,7 @@ const PROFILE_PARTS: [&str; 6] = ["name", "modes", "routes", "arrangement", "key
 /// The Bluetooth host flat keys, without the `host{slot}-` prefix.
 const HOST_PARTS: [&str; 4] = ["name", "policy", "control", "pointer"];
 /// The host names whose layout and hop mapping/units flat keys are keyed by name.
-const HOST_NAMES: [&str; 6] = ["pc1", "pc2", "host1", "host2", "host3", "host4"];
+const HOST_NAMES: [&str; 8] = ["pc1", "pc2", "pc3", "pc4", "host1", "host2", "host3", "host4"];
 
 /// The text a value in the file holds: a string as it is, a number stringified, a bool `on`/`off`, anything else dropped.
 fn text_of(value: &serde_json::Value) -> Option<String> {
@@ -435,9 +435,18 @@ fn config_to_json(flat: &BTreeMap<String, String>) -> serde_json::Value {
     let mut profiles = Map::new();
     for (name, text) in flat {
         match name.as_str() {
-            "profiles" => { meta.insert("count".into(), text.clone().into()); continue; }
-            "profile" => { meta.insert("active".into(), text.clone().into()); continue; }
-            "remember-profile" => { meta.insert("remember-profile".into(), text.clone().into()); continue; }
+            "profiles" => {
+                meta.insert("count".into(), text.clone().into());
+                continue;
+            }
+            "profile" => {
+                meta.insert("active".into(), text.clone().into());
+                continue;
+            }
+            "remember-profile" => {
+                meta.insert("remember-profile".into(), text.clone().into());
+                continue;
+            }
             _ => {}
         }
         if let Some(rest) = name.strip_prefix("profile") {
@@ -531,20 +540,42 @@ fn config_to_json(flat: &BTreeMap<String, String>) -> serde_json::Value {
         scalars.insert(name.clone(), text.clone().into());
     }
     let mut out = Map::new();
-    for (k, v) in scalars { out.insert(k, v); }
-    if !hotkeys.is_empty() { out.insert("hotkeys".into(), Value::Object(hotkeys)); }
-    if !devices.is_empty() { out.insert("devices".into(), Value::Object(devices)); }
+    for (k, v) in scalars {
+        out.insert(k, v);
+    }
+    if !hotkeys.is_empty() {
+        out.insert("hotkeys".into(), Value::Object(hotkeys));
+    }
+    if !devices.is_empty() {
+        out.insert("devices".into(), Value::Object(devices));
+    }
     let mut profiles_obj = Map::new();
-    for (k, v) in meta { profiles_obj.insert(k, v); }
-    for (k, v) in profiles { profiles_obj.insert(k, v); }
-    if !profiles_obj.is_empty() { out.insert("profiles".into(), Value::Object(profiles_obj)); }
-    if !hosts.is_empty() { out.insert("hosts".into(), Value::Object(hosts)); }
-    if !layouts.is_empty() { out.insert("layouts".into(), Value::Object(layouts)); }
+    for (k, v) in meta {
+        profiles_obj.insert(k, v);
+    }
+    for (k, v) in profiles {
+        profiles_obj.insert(k, v);
+    }
+    if !profiles_obj.is_empty() {
+        out.insert("profiles".into(), Value::Object(profiles_obj));
+    }
+    if !hosts.is_empty() {
+        out.insert("hosts".into(), Value::Object(hosts));
+    }
+    if !layouts.is_empty() {
+        out.insert("layouts".into(), Value::Object(layouts));
+    }
     if !hop.is_empty() || !hop_mapping.is_empty() || !hop_units.is_empty() {
         let mut hop_obj = Map::new();
-        for (k, v) in hop { hop_obj.insert(k, v); }
-        if !hop_mapping.is_empty() { hop_obj.insert("mapping".into(), Value::Object(hop_mapping)); }
-        if !hop_units.is_empty() { hop_obj.insert("units".into(), Value::Object(hop_units)); }
+        for (k, v) in hop {
+            hop_obj.insert(k, v);
+        }
+        if !hop_mapping.is_empty() {
+            hop_obj.insert("mapping".into(), Value::Object(hop_mapping));
+        }
+        if !hop_units.is_empty() {
+            hop_obj.insert("units".into(), Value::Object(hop_units));
+        }
         out.insert("hop".into(), Value::Object(hop_obj));
     }
     Value::Object(out)
@@ -578,7 +609,9 @@ fn config_from_json(value: &serde_json::Value) -> BTreeMap<String, String> {
     for (key, value) in obj {
         // A format-1 backup's meta keys are plain scalars at the top level.
         if (key == "profiles" || key == "profile" || key == "remember-profile") && !value.is_object() {
-            if let Some(text) = text_of(value) { out.insert(key.clone(), text); }
+            if let Some(text) = text_of(value) {
+                out.insert(key.clone(), text);
+            }
             continue;
         }
         match key.as_str() {
@@ -596,7 +629,9 @@ fn config_from_json(value: &serde_json::Value) -> BTreeMap<String, String> {
             "devices" => {
                 let Some(map) = value.as_object() else { continue };
                 for (device, device_value) in map {
-                    if device_name(device).is_none() { continue; }
+                    if device_name(device).is_none() {
+                        continue;
+                    }
                     let Some(device_obj) = device_value.as_object() else { continue };
                     if let Some(mode) = device_obj.get("mode").and_then(text_of) {
                         out.insert(format!("mode-{device}"), mode);
@@ -610,11 +645,21 @@ fn config_from_json(value: &serde_json::Value) -> BTreeMap<String, String> {
                 let Some(map) = value.as_object() else { continue };
                 for (number, profile) in map {
                     match number.as_str() {
-                        "count" => if let Some(text) = text_of(profile) { out.insert("profiles".into(), text); },
-                        "active" => if let Some(text) = text_of(profile) { out.insert("profile".into(), text); },
-                        "remember-profile" => if let Some(text) = text_of(profile) {
-                            out.insert("remember-profile".into(), text);
-                        },
+                        "count" => {
+                            if let Some(text) = text_of(profile) {
+                                out.insert("profiles".into(), text);
+                            }
+                        }
+                        "active" => {
+                            if let Some(text) = text_of(profile) {
+                                out.insert("profile".into(), text);
+                            }
+                        }
+                        "remember-profile" => {
+                            if let Some(text) = text_of(profile) {
+                                out.insert("remember-profile".into(), text);
+                            }
+                        }
                         n if n.chars().all(|c| c.is_ascii_digit()) && n.parse::<usize>().unwrap() < MAX_PROFILES => {
                             let n: usize = n.parse().unwrap();
                             let Some(profile_obj) = profile.as_object() else { continue };
@@ -2046,5 +2091,4 @@ mod tests {
         assert_eq!(old.settings.config.get("led-brightness").map(String::as_str), Some("99"));
         assert_eq!(old.settings.config.get("profiles").map(String::as_str), Some("2"));
     }
-
 }

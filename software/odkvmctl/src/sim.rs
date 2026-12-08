@@ -1,6 +1,13 @@
-//! A simulated KVM: the firmware's own `kvm_core::Engine`, on a 0.19.0 board with a fake device on each of its four
-//! front ports, and both PCs connected. This computer plays PC1. With `OPENDYN_SIM_BOARD=0.12` it is a board before
-//! 0.19.0: three front ports, no Aux 1.
+//! A simulated KVM: the firmware's own `kvm_core::Engine`, on a 0.21.0 board with a fake device on each of its four
+//! front ports and four rear PC ports. This computer plays PC1; PC2 and PC3 are connected, and on PC4's middle port is
+//! what `OPENDYN_SIM_PC4` says: `pc` (the default), `box` (a chain of switch boxes, mastered by the KVM), `charger`,
+//! `foreign` (a USB device that is no box) or `none`. The middle ports run the firmware's own discovery
+//! (`kvm_core::middle`) against fake CC and AT32F405 events. With `OPENDYN_SIM_REAR=degraded` the board could not be
+//! identified for sure (neither middle port's CC controller answered): PC3 and PC4 are off and the self-test says so.
+//! With `OPENDYN_SIM_BOARD=0.12` it is the 0.12.0 board: two rear PCs, three front ports, no Aux 1.
+//!
+//! With `OPENDYN_SIM_BOX=aux2` a chain of switch boxes is on the Aux 2 port (through an A-to-C cable, as on any board).
+//! `OPENDYN_SIM_BOXES` (1–3, default 2) is how many boxes a chain has. Their PCs drive inputs A and B.
 //!
 //! The mouse streams 1 kHz reports through the engine (so report rates and normalization are real); re-detection,
 //! firmware updates and descriptor-set changes are acted out with plausible delays. Someone presses the KVM's key when
@@ -27,16 +34,20 @@ use kvm_core::bt::BtOut;
 use kvm_core::config::Config;
 use kvm_core::diag::BoardDiag;
 use kvm_core::engine::{Asker, Engine, FwOp, KeyEvent, Output, PowerInfo, Probed};
+use kvm_core::middle::{Action as MiddleAction, Cc};
 use kvm_core::usbdesc::DeviceDesc;
 use kvm_proto::ctrl::DevicePairing;
 use kvm_proto::ctrl::diag::BtModule;
 use kvm_proto::ctrl::{
     Advertised, DeviceMsg, ErrorCode, FwState, FwTarget, Info, Pc, Port, PowerSource, REPORT_LEN, Response, Speed, caps,
 };
+use kvm_proto::ext::sim::Chain;
 use kvm_proto::link::bt::{
     DeviceState, EventKind as BtEvent, HostState, MAP_CHUNK, appearance, device_flags, host_flags,
 };
-use kvm_proto::link::msg::{Status, UsbSpeed, UsbState};
+use kvm_proto::link::msg::{
+    Attached, PortEvent, PortMode as LinkPortMode, PortRole, PortStatus, Status, UsbSpeed, UsbState,
+};
 use kvm_proto::version_u32;
 
 use crate::transport::{Link, Report, Transport};
@@ -47,9 +58,111 @@ pub const FW_VERSION: u32 = {
     version_u32(major, minor, patch)
 };
 
-/// The simulated board has the Aux 1 port (0.19.0, the default), or is one before it (`OPENDYN_SIM_BOARD=0.12`).
-fn sim_aux1() -> bool {
-    crate::env_var("OPENDYN_SIM_BOARD").as_deref() != Some("0.12")
+/// The simulated board (`OPENDYN_SIM_BOARD`, `OPENDYN_SIM_REAR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimBoard {
+    /// 0.12.0: PC1 and PC2, three front ports, the PWR port.
+    V012,
+    /// 0.21.0: four rear PCs and four front ports. `degraded`: neither middle port's CC controller answered, so the
+    /// firmware runs PC1 and PC2 only.
+    V021 { degraded: bool },
+}
+
+impl SimBoard {
+    fn from_env() -> Self {
+        match crate::env_var("OPENDYN_SIM_BOARD").as_deref() {
+            Some("0.12") => SimBoard::V012,
+            _ => SimBoard::V021 { degraded: crate::env_var("OPENDYN_SIM_REAR").as_deref() == Some("degraded") },
+        }
+    }
+
+    fn pcs4(self) -> bool {
+        self == SimBoard::V021 { degraded: false }
+    }
+
+    fn aux1(self) -> bool {
+        self != SimBoard::V012
+    }
+}
+
+/// What is on PC4's middle port (`OPENDYN_SIM_PC4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimPc4 {
+    Pc,
+    Box,
+    Charger,
+    Foreign,
+    None,
+}
+
+impl SimPc4 {
+    fn from_env() -> Self {
+        match crate::env_var("OPENDYN_SIM_PC4").as_deref() {
+            Some("box") => SimPc4::Box,
+            Some("charger") => SimPc4::Charger,
+            Some("foreign") => SimPc4::Foreign,
+            Some("none") => SimPc4::None,
+            _ => SimPc4::Pc,
+        }
+    }
+}
+
+/// How many boxes a simulated chain has (`OPENDYN_SIM_BOXES`, 1–3).
+fn sim_boxes() -> usize {
+    crate::env_var("OPENDYN_SIM_BOXES").and_then(|n| n.parse().ok()).unwrap_or(2).clamp(1, 3)
+}
+
+/// The simulated boxes' UIDs, hop 0 first.
+const BOX_UIDS: [kvm_proto::ext::Uid; 3] = [
+    [0x42, 0x58, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+    [0x42, 0x58, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02],
+    [0x42, 0x58, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03],
+];
+
+/// A simulated chain of `n` boxes, the PCs of inputs A and B driving them.
+fn box_chain(n: usize) -> Chain<3> {
+    let mut chain = Chain::new(&BOX_UIDS[..n.min(3)]);
+    for hop in 0..n {
+        chain.set_hpd(hop, 0, true);
+        chain.set_hpd(hop, 1, true);
+    }
+    chain
+}
+
+/// A box chain's Port A as a USB device: one HID interface, the LINK report descriptor.
+fn link_box() -> Probed {
+    let config = config_descriptor(
+        &[Iface {
+            class: (3, 0, 0),
+            report_len: Some(kvm_proto::ext::usb::REPORT_DESCRIPTOR.len()),
+            eps: &[(0x81, 64, 1), (0x01, 64, 1)],
+            alt_with_iso: false,
+        }],
+        100,
+    );
+    probed(
+        kvm_proto::ext::usb::VID,
+        kvm_proto::ext::usb::PID,
+        kvm_proto::ext::usb::MANUFACTURER,
+        "Switch box (simulated)",
+        config,
+        &[(0, &kvm_proto::ext::usb::REPORT_DESCRIPTOR)],
+    )
+}
+
+/// A middle port's USB device as the PC sees it.
+fn middle_status(state: UsbState) -> PortStatus {
+    PortStatus {
+        mode: LinkPortMode::Device,
+        role: PortRole::Device,
+        sink_held: false,
+        usb_state: state,
+        resets: 1,
+        frame: 0,
+        desc_crc: 0,
+        wake_enabled: true,
+        attached: Attached::Nothing,
+    }
 }
 
 #[rustfmt::skip]
@@ -199,7 +312,7 @@ fn device_for(port: Port) -> Probed {
         // A media dial: consumer keys only, mirrored there as on Aux 2.
         Port::Aux1 => probed(
             0x1209,
-            0x0002,
+            0x0D1A,
             "Simulated",
             "Media dial (simulated)",
             config_descriptor(
@@ -369,6 +482,12 @@ pub struct SimTransport {
     /// Who this program is to the simulated KVM: PC1, or wireless host 1 over the module's control service
     /// (`OPENDYN_SIM_BT=wireless`).
     asker: Asker,
+    board: SimBoard,
+    /// PC3's and PC4's middle ports (0.21.0), as the firmware runs them.
+    middle: [kvm_core::middle::Port; 2],
+    /// A box chain on PC4's middle port (`OPENDYN_SIM_PC4=box`) and on the Aux 2 port (`OPENDYN_SIM_BOX=aux2`).
+    pc4_chain: Option<Chain<3>>,
+    aux2_chain: Option<Chain<3>>,
 }
 
 /// An ESP32-C3 board's USB serial port (303A:1001: IAD, CDC-ACM, CDC data with bulk endpoints, the JTAG interface).
@@ -570,7 +689,7 @@ impl SimTransport {
             hosts[0].flags |= host_flags::CONTROL;
             sim.engine.bt_host(hosts[0]);
         }
-        while sim.engine.poll_output().is_some() {}
+        sim.boot_drain();
         sim
     }
 
@@ -597,7 +716,7 @@ impl SimTransport {
         sim.dongle = true;
         sim.engine.port_detached(Port::Aux2);
         sim.attach(Port::Aux2);
-        while sim.engine.poll_output().is_some() {}
+        sim.boot_drain();
         sim
     }
 
@@ -622,18 +741,21 @@ impl SimTransport {
     /// The simulated KVM with its Bluetooth module `module`: absent, up, or needing an update (anything else counts as
     /// up).
     pub fn with_module(module: BtModule) -> Self {
-        Self::with_board(module, sim_aux1())
+        let aux2_box = crate::env_var("OPENDYN_SIM_BOX").as_deref() == Some("aux2");
+        Self::with_board(module, SimBoard::from_env(), SimPc4::from_env(), aux2_box)
     }
 
-    /// The simulated KVM with its Bluetooth module `module`, on a board with the Aux 1 port (0.19.0) or one before it.
-    pub fn with_board(module: BtModule, aux1: bool) -> Self {
+    /// The simulated KVM with its Bluetooth module `module` on board `board`, `pc4` on PC4's middle port (0.21.0), and
+    /// a box chain on the Aux 2 port if `aux2_box`.
+    pub fn with_board(module: BtModule, board: SimBoard, pc4: SimPc4, aux2_box: bool) -> Self {
+        let aux1 = board.aux1();
         let info = Info {
             proto: kvm_proto::ctrl::PROTOCOL_VERSION,
             rp_fw: FW_VERSION,
             at_fw: [0; 2],
             hw: {
                 let (major, minor, patch) =
-                    if aux1 { kvm_proto::HARDWARE_VERSION_AUX1 } else { kvm_proto::HARDWARE_VERSION };
+                    if aux1 { kvm_proto::HARDWARE_VERSION_PCS4 } else { kvm_proto::HARDWARE_VERSION };
                 version_u32(major, minor, patch)
             },
             serial: *b"SIM00001",
@@ -644,6 +766,7 @@ impl SimTransport {
                 | caps::BT_UPDATE
                 | caps::VIAL
                 | if aux1 { caps::AUX1 } else { 0 }
+                | if board.pcs4() { caps::PCS4 } else { 0 }
                 | caps::SIMULATED,
             bt_fw: 0,
         };
@@ -652,8 +775,17 @@ impl SimTransport {
         engine.pc_hello(Pc::Pc2, FW_VERSION);
         engine.pc_status(Pc::Pc1, pc_status(940, 5050, UsbState::Configured));
         engine.pc_status(Pc::Pc2, pc_status(420, 4980, UsbState::Configured));
-        engine.set_power(PowerInfo { source: PowerSource::PcBus, adv_pwr: Advertised::None, vbus_pwr_mv: 0 });
-        engine.set_selftest(if module == BtModule::NeedsUpdate { kvm_proto::ctrl::selftest::BT_FW } else { 0 });
+        engine.set_power(match board {
+            SimBoard::V012 => PowerInfo { source: PowerSource::PcBus, adv_pwr: Advertised::None, rail_mv: 0 },
+            SimBoard::V021 { .. } => {
+                PowerInfo { source: PowerSource::Pc1, adv_pwr: Advertised::Default, rail_mv: 5030 }
+            }
+        });
+        let mut selftest = if module == BtModule::NeedsUpdate { kvm_proto::ctrl::selftest::BT_FW } else { 0 };
+        if board == (SimBoard::V021 { degraded: true }) {
+            selftest |= kvm_proto::ctrl::selftest::BOARD;
+        }
+        engine.set_selftest(selftest);
         engine.set_board_diag(BoardDiag::TYPICAL);
         if sim_pad().is_some() {
             use kvm_proto::ctrl::{ConfigValue, Device, GamepadOut, PortMode};
@@ -661,7 +793,8 @@ impl SimTransport {
             let _ = engine.set_config(normalized, kvm_core::config::Origin::Device);
             let _ = engine.set_config(ConfigValue::Gamepad(GamepadOut::Hid), kvm_core::config::Origin::Device);
         }
-        for p in Port::ALL.iter().filter(|p| aux1 || **p != Port::Aux1) {
+        // A box chain on Aux 2 is plugged in once the simulator runs (its master's first request must reach it).
+        for p in Port::ALL.iter().filter(|p| (aux1 || **p != Port::Aux1) && !(aux2_box && **p == Port::Aux2)) {
             engine.port_attached(*p, &device_for(*p));
         }
         // The receiver's pad is linked.
@@ -693,25 +826,138 @@ impl SimTransport {
             devices: [None; 4],
             module_stream: None,
             asker: Asker::Pc(Pc::Pc1),
+            board,
+            middle: [kvm_core::middle::Port::new(); 2],
+            pc4_chain: None,
+            aux2_chain: aux2_box.then(|| box_chain(sim_boxes())),
         };
+        sim.boot_drain();
         if sim.bt.is_some() {
             sim.devices_up();
         }
-        while sim.engine.poll_output().is_some() {}
+        if board.pcs4() {
+            sim.middle_up(pc4);
+        }
+        if aux2_box {
+            sim.engine.port_attached(Port::Aux2, &link_box());
+            sim.boot_drain();
+        }
+        sim.boot_drain();
         sim
+    }
+
+    /// The middle ports as the firmware brings them up: PC3 a PC, PC4 `pc4`. The CC controller's attach state and the
+    /// AT32F405's findings are acted out at once.
+    fn middle_up(&mut self, pc4: SimPc4) {
+        self.middle_step(0, |p, other| p.start(other));
+        self.middle_step(1, |p, other| p.start(other));
+        // PC3: a PC sources the port, the AT32F405 sees a bus reset, the PC enumerates the composite.
+        self.middle_step(0, |p, other| p.cc(0, Cc::Sink(Advertised::Default), other));
+        self.middle_step(0, |p, other| p.event(0, PortEvent::Pc, other));
+        self.engine.pc_hello(Pc::Pc3, FW_VERSION);
+        self.engine.pc_port_status(Pc::Pc3, middle_status(UsbState::Configured));
+        match pc4 {
+            SimPc4::Pc => {
+                self.middle_step(1, |p, other| p.cc(0, Cc::Sink(Advertised::A1_5), other));
+                self.middle_step(1, |p, other| p.event(0, PortEvent::Pc, other));
+                self.engine.pc_hello(Pc::Pc4, FW_VERSION);
+                self.engine.pc_port_status(Pc::Pc4, middle_status(UsbState::Configured));
+            }
+            SimPc4::Charger => {
+                self.middle_step(1, |p, other| p.cc(0, Cc::Sink(Advertised::A3_0), other));
+                self.middle_step(1, |p, other| p.event(0, PortEvent::Nothing, other));
+            }
+            // A box without power of its own (or a sink-only device): the KVM sources it, the AT32F405 enumerates it.
+            SimPc4::Box => {
+                self.pc4_chain = Some(box_chain(sim_boxes()));
+                self.middle_step(1, |p, other| p.cc(0, Cc::Source, other));
+                self.middle_step(1, |p, other| p.event(0, PortEvent::LinkBox, other));
+            }
+            SimPc4::Foreign => {
+                self.middle_step(1, |p, other| p.cc(0, Cc::Source, other));
+                self.middle_step(1, |p, other| p.event(0, PortEvent::Foreign, other));
+            }
+            SimPc4::None => {}
+        }
+    }
+
+    /// The engine's outputs while the simulator comes up: not acted out (everything is enumerated already), but for the
+    /// module's and the box chains'. Drained after every step, as the firmware does: the queue is sized for one call.
+    fn boot_drain(&mut self) {
+        let now = self.now();
+        while let Some(o) = self.engine.poll_output() {
+            match o {
+                Output::Bt(b) if self.bt.is_some() => self.bt_out(b),
+                Output::BoxReport { pc: Pc::Pc4, report } => {
+                    if let Some(chain) = self.pc4_chain.as_mut() {
+                        chain.report_in(now, &report);
+                    }
+                }
+                Output::DeviceOut { port: Port::Aux2, data, .. } => {
+                    if let Some(chain) = self.aux2_chain.as_mut() {
+                        chain.report_in(now, &data);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One step of middle port `k`'s discovery, its actions carried out as the firmware does.
+    fn middle_step(
+        &mut self,
+        k: usize,
+        step: impl FnOnce(&mut kvm_core::middle::Port, bool) -> kvm_core::middle::Actions,
+    ) {
+        // PC1 powers the KVM in the simulation: there always is another source.
+        let pc = [Pc::Pc3, Pc::Pc4][k];
+        for a in step(&mut self.middle[k], true) {
+            match a {
+                MiddleAction::BoxAttached => self.engine.box_attached(pc),
+                MiddleAction::BoxDetached => self.engine.box_detached(pc),
+                MiddleAction::Mode { .. } | MiddleAction::DrpTrySnk | MiddleAction::SwapToSource => {}
+            }
+        }
+        self.engine.set_middle(pc, self.middle[k].view());
+        self.boot_drain();
+    }
+
+    /// The box chains' answers and `NOTIFY`s, into the engine (its reports to them go in at [`Self::drain`]).
+    fn boxes_pump(&mut self, now: u32) {
+        let aux2 = self.engine.port_info(Port::Aux2).state == kvm_proto::ctrl::PortState::LinkBox;
+        for chain in [self.pc4_chain.as_mut(), self.aux2_chain.as_mut().filter(|_| aux2)].into_iter().flatten() {
+            chain.tick(now);
+        }
+        while let Some(r) = self.pc4_chain.as_mut().and_then(|c| c.report_out()) {
+            self.engine.box_report(Pc::Pc4, &r, now);
+            self.drain();
+        }
+        while let Some(r) = self.aux2_chain.as_mut().filter(|_| aux2).and_then(|c| c.report_out()) {
+            self.engine.device_report(Port::Aux2, 0, &r, now);
+            self.drain();
+        }
+    }
+
+    /// Someone pressed the side button of the box at `hop` on PC4's port, or on the Aux 2 port's chain.
+    pub fn press_box(&mut self, hop: usize) {
+        if let Some(chain) = self.pc4_chain.as_mut().or(self.aux2_chain.as_mut()) {
+            chain.press(hop, 0);
+        }
+    }
+
+    /// The box at `hop`'s input and LED, on PC4's port or on the Aux 2 port's chain.
+    pub fn box_state(&self, hop: usize) -> Option<(u8, [u8; 3])> {
+        let chain = self.pc4_chain.as_ref().or(self.aux2_chain.as_ref())?;
+        (hop < chain.len()).then(|| (chain.input(hop), chain.led(hop)))
     }
 
     /// The module's devices: the keyboard paired from the start, connected, in slot 1.
     fn devices_up(&mut self) {
         self.devices = [Some(SIM_DEVICES[0]), None, None, None];
         for slot in 1..=4u8 {
+            // Its report map, as the engine asks for it.
             self.device_to_engine(slot, DEVICE_READY);
-        }
-        // Its report map, as the engine asks for it; nothing else is acted out (as at boot).
-        while let Some(o) = self.engine.poll_output() {
-            if let Output::Bt(b) = o {
-                self.bt_out(b);
-            }
+            self.boot_drain();
         }
     }
 
@@ -950,6 +1196,7 @@ impl SimTransport {
         }
         self.engine.tick(now);
         self.drain();
+        self.boxes_pump(now);
 
         let due: Vec<Delayed> = {
             let (due, keep): (Vec<_>, Vec<_>) = self.timeline.drain(..).partition(|(at, _)| *at <= now);
@@ -977,6 +1224,7 @@ impl SimTransport {
                 Delayed::PcsConfigured => {
                     self.engine.pc_status(Pc::Pc1, pc_status(940, 5050, UsbState::Configured));
                     self.engine.pc_status(Pc::Pc2, pc_status(420, 4980, UsbState::Configured));
+                    self.middle_pcs(UsbState::Configured);
                 }
                 Delayed::KeyPress => self.engine.key(KeyEvent::Tap),
                 Delayed::FirmwareDone => self.engine.set_fw_state(FwState::Done, 0),
@@ -995,6 +1243,15 @@ impl SimTransport {
                 Delayed::DeviceStage(stage, d) => self.device_stage(stage, d),
             }
             self.drain();
+        }
+    }
+
+    /// The PCs on the middle ports re-enumerate too.
+    fn middle_pcs(&mut self, state: UsbState) {
+        for (k, pc) in [Pc::Pc3, Pc::Pc4].into_iter().enumerate() {
+            if self.board.pcs4() && self.middle[k].view().state == kvm_proto::ctrl::MiddleState::Pc {
+                self.engine.pc_port_status(pc, middle_status(state));
+            }
         }
     }
 
@@ -1019,7 +1276,20 @@ impl SimTransport {
                     // Both PCs re-enumerate the composite.
                     self.engine.pc_status(Pc::Pc1, pc_status(940, 5050, UsbState::Default));
                     self.engine.pc_status(Pc::Pc2, pc_status(420, 4980, UsbState::Default));
+                    self.middle_pcs(UsbState::Default);
                     self.later(900, Delayed::PcsConfigured);
+                }
+                Output::BoxReport { pc: Pc::Pc4, report } => {
+                    let now = self.now();
+                    if let Some(chain) = self.pc4_chain.as_mut() {
+                        chain.report_in(now, &report);
+                    }
+                }
+                Output::DeviceOut { port: Port::Aux2, data, .. } if self.aux2_chain.is_some() => {
+                    let now = self.now();
+                    if let Some(chain) = self.aux2_chain.as_mut() {
+                        chain.report_in(now, &data);
+                    }
                 }
                 Output::Save => {
                     let mut buf = [0u8; kvm_core::engine::SAVE_ITEM_MAX];
@@ -1119,29 +1389,130 @@ mod tests {
     use crate::Client;
     use crate::client::DeviceSlot;
     use kvm_proto::ctrl::{
-        ConfigValue, Device, Event, Hotkey, HotkeyAction, HotkeyBinding, LearnEnd, PortMode, PortState, SwitchSource,
-        Target,
+        ConfigValue, Device, Event, Hotkey, HotkeyAction, HotkeyBinding, LearnEnd, LinkState, MiddleState, PortMode,
+        PortState, SwitchSource, Target,
     };
 
     #[test]
-    fn a_board_before_0_19_has_three_ports_and_a_newer_one_four() {
-        let mut c = Client::new(Box::new(SimTransport::with_board(BtModule::Absent, false)));
+    fn the_0_12_board_has_two_pcs_and_three_ports_and_the_0_21_board_four_of_each() {
+        let mut c =
+            Client::new(Box::new(SimTransport::with_board(BtModule::Absent, SimBoard::V012, SimPc4::Pc, false)));
         let s = c.snapshot().unwrap();
         assert!(!s.has_port(Port::Aux1));
         assert_eq!(s.front_ports().collect::<Vec<_>>(), [Port::Keyboard, Port::Mouse, Port::Aux2]);
         assert_eq!(s.routed_devices(), [Device::Keyboard, Device::Mouse, Device::Aux2]);
         assert_eq!(s.info.hw, version_u32(0, 12, 0));
         assert_eq!(s.ports[Port::Aux1.index()].state, PortState::Empty);
+        assert_eq!(s.panel_pcs().collect::<Vec<_>>(), [Pc::Pc1, Pc::Pc2]);
+        assert_eq!(c.switch(Target::Pc3), Err(crate::Error::Device(ErrorCode::NoDevice)));
 
-        let mut c = Client::new(Box::new(SimTransport::with_board(BtModule::Absent, true)));
+        let mut c = Client::new(Box::new(SimTransport::with_board(
+            BtModule::Absent,
+            SimBoard::V021 { degraded: false },
+            SimPc4::Pc,
+            false,
+        )));
         let s = c.snapshot().unwrap();
         assert_eq!(s.front_ports().count(), 4);
-        assert_eq!(s.info.hw, version_u32(0, 19, 0));
+        assert_eq!(s.info.hw, version_u32(0, 21, 0));
+        // The rear panel's order, PC3 and PC4 on the middle ports, at full speed, running the firmware's discovery.
+        assert_eq!(s.panel_pcs().collect::<Vec<_>>(), Pc::PANEL);
+        let pc4 = s.pc(Pc::Pc4).unwrap();
+        assert_eq!((pc4.link, pc4.speed, pc4.middle), (LinkState::Connected, Speed::Full, MiddleState::Pc));
+        assert!(!s.degraded_board());
         // Its media dial is mirrored, as on Aux 2; it can't be passed through.
         let a1 = &s.ports[Port::Aux1.index()];
         assert_eq!((a1.state, a1.effective), (PortState::Hosted, PortMode::Mirrored));
         assert_eq!(s.products[Port::Aux1.index()], "Media dial (simulated)");
         assert!(c.set_mode(Device::Aux1, PortMode::Passthrough).is_err());
+        // Next follows the panel, toggle goes back to the host before.
+        for want in [Pc::Pc3, Pc::Pc4, Pc::Pc2] {
+            c.switch(Target::Next).unwrap();
+            assert_eq!(c.status().unwrap().active, want);
+        }
+        c.switch(Target::Pc3).unwrap();
+        c.switch(Target::Toggle).unwrap();
+        assert_eq!(c.status().unwrap().active, Pc::Pc2);
+    }
+
+    #[test]
+    fn a_degraded_0_21_board_runs_two_pcs_and_says_so() {
+        use kvm_proto::ctrl::diag::{Grade, id};
+        let board = SimBoard::V021 { degraded: true };
+        let mut c = Client::new(Box::new(SimTransport::with_board(BtModule::Absent, board, SimPc4::Pc, false)));
+        let s = c.snapshot().unwrap();
+        assert!(s.degraded_board());
+        assert_eq!(s.panel_pcs().collect::<Vec<_>>(), [Pc::Pc1, Pc::Pc2]);
+        let items = c.diag().unwrap();
+        let b = items.iter().find(|i| i.id == id::BOARD).unwrap();
+        assert_eq!(b.grade, Grade::Bad);
+        assert!(crate::names::diag_value(b).contains("0.21.0"));
+    }
+
+    /// The simulator shared with the test, which plays someone at the boxes.
+    struct Shared(std::sync::Arc<std::sync::Mutex<SimTransport>>);
+
+    impl Transport for Shared {
+        fn write(&mut self, r: &Report) -> Result<(), String> {
+            self.0.lock().unwrap().write(r)
+        }
+        fn read(&mut self, timeout: Duration) -> Result<Option<Report>, String> {
+            self.0.lock().unwrap().read(timeout)
+        }
+        fn describe(&self) -> String {
+            self.0.lock().unwrap().describe()
+        }
+        fn link(&self) -> Link {
+            Link::Simulated
+        }
+    }
+
+    /// The simulator runs a while (the boxes' masters walk their chains, a switch reaches them).
+    fn settle(c: &mut Client) {
+        for _ in 0..20 {
+            let _ = c.events(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn boxes_on_pc4s_port_follow_the_switch_and_their_button_switches() {
+        let sim = std::sync::Arc::new(std::sync::Mutex::new(SimTransport::with_board(
+            BtModule::Absent,
+            SimBoard::V021 { degraded: false },
+            SimPc4::Box,
+            false,
+        )));
+        let mut c = Client::new(Box::new(Shared(sim.clone())));
+        settle(&mut c);
+        let s = c.snapshot().unwrap();
+        assert_eq!(s.pc(Pc::Pc4).unwrap().middle, MiddleState::LinkBox);
+        assert_eq!(s.boxes.len(), 2, "{:?}", s.boxes);
+        assert!(s.boxes.iter().all(|b| b.at == kvm_proto::ctrl::ChainPort::Pc4));
+        // Input B is PC2 (the defaults): a switch to PC2 puts both boxes there, with PC2's colour on their LEDs.
+        c.switch(Target::Pc2).unwrap();
+        settle(&mut c);
+        assert_eq!(sim.lock().unwrap().box_state(1).map(|(input, _)| input), Some(1));
+        assert!(c.boxes().unwrap().iter().all(|b| b.video.is_some_and(|v| v.input == 1)));
+        // The button of the second box: its next input, C, is PC3.
+        sim.lock().unwrap().press_box(1);
+        settle(&mut c);
+        assert_eq!(c.status().unwrap().active, Pc::Pc3);
+        // Selected from software.
+        c.box_select(0, 0).unwrap();
+        settle(&mut c);
+        assert_eq!(sim.lock().unwrap().box_state(0).map(|(input, _)| input), Some(0));
+    }
+
+    #[test]
+    fn a_box_on_a_front_port_of_the_0_12_board_follows_the_switch() {
+        let mut c = Client::new(Box::new(SimTransport::with_board(BtModule::Absent, SimBoard::V012, SimPc4::Pc, true)));
+        settle(&mut c);
+        let s = c.snapshot().unwrap();
+        assert_eq!(s.ports[Port::Aux2.index()].state, PortState::LinkBox);
+        assert_eq!(s.boxes.first().map(|b| b.at), Some(kvm_proto::ctrl::ChainPort::Aux2));
+        c.switch(Target::Pc2).unwrap();
+        settle(&mut c);
+        assert!(c.boxes().unwrap().iter().all(|b| b.video.is_some_and(|v| v.input == 1)));
     }
 
     #[test]
@@ -1327,7 +1698,10 @@ mod tests {
         let ev = c.events(Duration::from_millis(50)).unwrap();
         assert!(ev.contains(&Event::ConfigChanged(kvm_proto::ctrl::key::DOUBLE_TAP_MS)));
         // What only USB may do.
-        assert_eq!(c.reboot(kvm_proto::ctrl::RebootTarget::Bootloader), Err(crate::Error::Device(ErrorCode::Unsupported)));
+        assert_eq!(
+            c.reboot(kvm_proto::ctrl::RebootTarget::Bootloader),
+            Err(crate::Error::Device(ErrorCode::Unsupported))
+        );
     }
 
     /// Over the wireless link the module drops an answer it has no room for (a switch's events came between): a read

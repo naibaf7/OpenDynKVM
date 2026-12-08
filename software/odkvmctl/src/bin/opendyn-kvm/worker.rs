@@ -33,6 +33,9 @@ pub enum UiCmd {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     WebSimulator,
     Switch(Target),
+    /// One of the KVM's switch boxes: onto an input (0 = A), or blinking its LED.
+    BoxSelect(u8, u8),
+    BoxIdentify(u8),
     Redetect(Port),
     Config(ConfigValue),
     Save,
@@ -179,6 +182,11 @@ pub struct DeviceView {
 #[derive(Default)]
 pub struct Shared {
     pub snap: Option<Snapshot>,
+    /// The switch boxes on this computer's own USB (direct mode), as the follower thread finds them; what the window
+    /// asks of them; and a host a press on one's button asks the KVM for.
+    pub direct_boxes: Vec<odkvmctl::direct::DirectBox>,
+    pub direct_cmds: Vec<odkvmctl::direct::Command>,
+    pub box_switch: Option<Target>,
     /// Description of the connected KVM.
     pub device: Option<String>,
     pub error: Option<String>,
@@ -357,6 +365,9 @@ fn describe(e: &Event) -> Option<String> {
         Event::ConfigChanged(k) => fl!("ev-setting-changed", name = names::config_name(*k)),
         Event::HotkeyLearned(LearnEnd::Learned, h) => fl!("ev-hotkey-learned", hotkey = format_spec(h).to_string()),
         Event::HotkeyLearned(end, _) => fl!("ev-hotkey-not-learned", why = names::learn_end(*end)),
+        Event::PcChanged(pc) => fl!("ev-pc-changed", pc = pc.name().to_uppercase()),
+        // A box's video changes with every switch: the Displays page shows it.
+        Event::BoxesChanged => return None,
         // The mapping editor's learn stream is not news for the list.
         Event::BtActive(_)
         | Event::BtChanged(_)
@@ -439,32 +450,99 @@ fn device_changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
 /// Sets the monitors' inputs when the KVM's active PC or profile changes (`odkvmctl::ddc`), on its own thread: DDC/CI
 /// takes 50 ms or more per monitor, and the worker must keep polling the KVM. The first state it hears of is only noted:
 /// the monitors are assumed to show it already.
+///
+/// The same thread is the master of the switch boxes on this computer's own USB (`odkvmctl::direct`): it moves their
+/// reports every few milliseconds, keeps them on the KVM's host, carries out the Displays page's commands, and passes a
+/// press on a box's button to the worker as a switch (`Shared::box_switch`).
+#[cfg(not(target_arch = "wasm32"))]
 fn follower(shared: Arc<Mutex<Shared>>, wake: Wake) -> Sender<KvmState> {
     let (tx, rx) = channel::<KvmState>();
     std::thread::spawn(move || {
-        let mut last = None;
-        while let Ok(mut to) = rx.recv() {
+        let mut last: Option<KvmState> = None;
+        let mut direct = odkvmctl::direct::Direct::new();
+        let mut settings = odkvmctl::local::load().box_settings();
+        let mut settings_at = Instant::now();
+        loop {
+            let mut next = match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(s) => Some(s),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
             // Several changes in a row: only the last one counts.
             while let Ok(s) = rx.try_recv() {
-                to = s;
+                next = Some(s);
             }
-            if let Some(from) = last.as_ref().filter(|from| **from != to) {
-                let local = odkvmctl::local::load();
-                for e in odkvmctl::ddc::follow(from, &to, &local.displays) {
-                    shared.lock().unwrap().events.push_front(fl!("ev-monitor-not-switched", error = e));
-                    wake();
+            // The boxes' settings change on the Displays page: read again now and then.
+            if settings_at.elapsed() >= Duration::from_secs(1) {
+                settings = odkvmctl::local::load().box_settings();
+                settings_at = Instant::now();
+            }
+            if let Some(to) = next {
+                if let Some(from) = last.as_ref().filter(|from| **from != to) {
+                    let local = odkvmctl::local::load();
+                    for e in odkvmctl::ddc::follow(from, &to, &local.displays) {
+                        shared.lock().unwrap().events.push_front(fl!("ev-monitor-not-switched", error = e));
+                        wake();
+                    }
                 }
+                if let Some(host) = to.boxes.host {
+                    direct.follow(host, to.boxes.led, &to.boxes.selectable, &settings);
+                }
+                last = Some(to);
             }
-            last = Some(to);
+            let cmds = std::mem::take(&mut shared.lock().unwrap().direct_cmds);
+            for c in cmds {
+                direct.command(c);
+            }
+            for n in direct.pump(&settings) {
+                let mut s = shared.lock().unwrap();
+                match n {
+                    odkvmctl::direct::News::Changed => s.direct_boxes = direct.list(),
+                    odkvmctl::direct::News::Switch(h) => s.box_switch = Some(h.target()),
+                }
+                drop(s);
+                wake();
+            }
         }
     });
     tx
 }
 
-/// The monitors' view of a snapshot: active PC, the Bluetooth host with the input (by address), profile.
+/// What the boxes on this computer's USB follow in a snapshot, with `host` having the input: its colour at the LEDs'
+/// brightness (violet for a wireless host, as on the KVM), and the hosts the KVM could select.
+fn box_follow(s: &Snapshot, host: kvm_proto::ctrl::Host) -> odkvmctl::local::BoxFollow {
+    let rgb = match host.as_pc() {
+        Some(pc) => crate::pc_colors(s)[pc.index()],
+        None => kvm_core::leds::BT_VIOLET,
+    };
+    let level = crate::config(s, |v| if let ConfigValue::LedBrightness(b) = v { Some(*b) } else { None }).unwrap_or(64);
+    let scale = |v: u8| (u16::from(v) * u16::from(level) / 255) as u8;
+    let selectable = kvm_proto::ctrl::Host::PANEL
+        .iter()
+        .copied()
+        .filter(|h| match h.as_pc() {
+            Some(pc) => s.pc(pc).is_some_and(|p| p.link == kvm_proto::ctrl::LinkState::Connected),
+            None => s.bt.iter().any(|b| Some(b.slot) == h.bt_slot() && b.ready()),
+        })
+        .collect();
+    odkvmctl::local::BoxFollow { host: Some(host), led: [scale(rgb.r), scale(rgb.g), scale(rgb.b)], selectable }
+}
+
+/// The host with the input in a snapshot: a wireless host's slot, or the active PC.
+fn active_host(s: &Snapshot) -> kvm_proto::ctrl::Host {
+    kvm_proto::ctrl::Host::bt(s.status.bt_active).unwrap_or(kvm_proto::ctrl::Host::pc(s.status.active))
+}
+
+/// The monitors' view of a snapshot: active PC, the Bluetooth host with the input (by address), profile; and the
+/// boxes'.
 fn kvm_state(s: &Snapshot) -> KvmState {
     let bt = s.bt.iter().find(|h| h.slot == s.status.bt_active && s.status.bt_active != 0).map(|h| h.address());
-    KvmState { pc: s.status.active.index(), bt, profile: s.profiles().map_or(0, |p| p.0 as usize) }
+    KvmState {
+        pc: s.status.active.index(),
+        bt,
+        profile: s.profiles().map_or(0, |p| p.0 as usize),
+        boxes: box_follow(s, active_host(s)),
+    }
 }
 
 /// Passes the KVM's active PC, Bluetooth host and profile on to the follower when they change.
@@ -476,7 +554,6 @@ fn tell(follow: &Option<Sender<KvmState>>, last: &mut Option<KvmState>, state: K
         }
     }
 }
-
 
 #[maybe_async::maybe_async]
 async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) -> Result<(), Error> {
@@ -492,6 +569,8 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
         // The browser's worker takes these itself (`spawn_web`).
         UiCmd::WebConnect(_) | UiCmd::WebSimulator => Ok(()),
         UiCmd::Switch(t) => c.switch(t).await,
+        UiCmd::BoxSelect(index, input) => c.box_select(index, input).await,
+        UiCmd::BoxIdentify(index) => c.box_identify(index, 5).await,
         UiCmd::Redetect(p) => c.redetect(p).await,
         UiCmd::Config(v) => match c.set_config(v).await {
             // Allowing software control again: the KVM now waits for its key, and the Settings page says so.
@@ -551,10 +630,12 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
                     // A copy of the settings first, in case the update loses them: best effort, from a real KVM on
                     // this protocol only (`mirror::before_flash`).
                     let _ = mirror::before_flash(c, mirror::Source::Window).await;
-                    let r = c.update_firmware(&f.data, |state, done, total| {
-                        shared.lock().unwrap().update = Some((state, done, total));
-                        wake();
-                    }).await;
+                    let r = c
+                        .update_firmware(&f.data, |state, done, total| {
+                            shared.lock().unwrap().update = Some((state, done, total));
+                            wake();
+                        })
+                        .await;
                     let mut s = shared.lock().unwrap();
                     if r.is_ok() && module {
                         s.module_pending = Some(path.clone());
@@ -765,7 +846,11 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
         }
         UiCmd::LoadOutputs => {
             let mut out = Vec::new();
-            for h in kvm_proto::ctrl::Host::ALL.iter().copied() {
+            let present = |h: kvm_proto::ctrl::Host| {
+                let sh = shared.lock().unwrap();
+                h.as_pc().is_none_or(|pc| sh.snap.as_ref().is_none_or(|s| s.has_pc(pc)))
+            };
+            for h in kvm_proto::ctrl::Host::PANEL.iter().copied().filter(|h| present(*h)) {
                 let (offered, taken) = c.outputs(h).await?;
                 out.push((h, offered, taken));
             }
@@ -797,10 +882,13 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
                 s.finished = None;
             }
             let r = match chosen {
-                Ok(m) => c.update_module(&m.data, |state, done, total| {
-                    shared.lock().unwrap().module_update = Some((state, done, total));
-                    wake();
-                }).await,
+                Ok(m) => {
+                    c.update_module(&m.data, |state, done, total| {
+                        shared.lock().unwrap().module_update = Some((state, done, total));
+                        wake();
+                    })
+                    .await
+                }
                 Err(e) => Err(Error::Transport(e)),
             };
             if r.is_ok() {
@@ -1059,15 +1147,18 @@ async fn take_events(
         // Switches go to the monitors straight away, without waiting for the refresh: to a PC, or to a host the last
         // snapshot knows. Back from a host (BtActive(0)) a Switched follows.
         let now = seen.kvm.clone().unwrap_or_default();
+        let boxes = |h: kvm_proto::ctrl::Host| seen.last.as_ref().map_or_else(Default::default, |l| box_follow(l, h));
         match e {
             Event::Switched(pc, _) => {
-                tell(follow, &mut seen.kvm, KvmState { pc: pc.index(), bt: None, ..now });
+                let boxes = boxes(kvm_proto::ctrl::Host::pc(*pc));
+                tell(follow, &mut seen.kvm, KvmState { pc: pc.index(), bt: None, boxes, ..now });
             }
             Event::BtActive(n @ 1..) => {
                 let host = seen.last.as_ref().and_then(|l| l.bt.iter().find(|h| h.slot == *n));
                 if let Some(h) = host {
                     let bt = Some(h.address());
-                    tell(follow, &mut seen.kvm, KvmState { bt, ..now });
+                    let boxes = kvm_proto::ctrl::Host::bt(*n).map(boxes).unwrap_or_default();
+                    tell(follow, &mut seen.kvm, KvmState { bt, boxes, ..now });
                 }
             }
             _ => {}
@@ -1148,6 +1239,14 @@ pub fn spawn_with(
                         wake();
                     }
                 }
+                // A press on the button of a box on this computer's USB.
+                let pressed = shared.lock().unwrap().box_switch.take();
+                if let Some(t) = pressed {
+                    match command(&mut c, UiCmd::Switch(t), &shared, &wake) {
+                        Ok(_) => next_refresh = Instant::now(),
+                        Err(()) => break 'connected,
+                    }
+                }
                 loop {
                     match rx.try_recv() {
                         Ok(cmd) => match command(&mut c, cmd, &shared, &wake) {
@@ -1194,7 +1293,11 @@ pub fn spawn_with(
                 && let Some(now) = seen.kvm.clone()
             {
                 let home = seen.last.as_ref().and_then(|s| s.status.asking_pc()).map_or(0, |pc| pc.index());
-                tell(&follow, &mut seen.kvm, KvmState { pc: home, bt: None, ..now });
+                let boxes = odkvmctl::local::BoxFollow {
+                    host: Some(kvm_proto::ctrl::Host::from_index(home).unwrap_or(kvm_proto::ctrl::Host::Pc1)),
+                    ..now.boxes.clone()
+                };
+                tell(&follow, &mut seen.kvm, KvmState { pc: home, bt: None, boxes, ..now });
             }
             {
                 let mut s = shared.lock().unwrap();

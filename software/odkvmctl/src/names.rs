@@ -5,11 +5,11 @@ use kvm_core::hotkey::{format_spec, parse_spec};
 use crate::{fl, i18n};
 use kvm_hid::layouts::Layout;
 use kvm_proto::ctrl::{
-    Accel, Advertised, AutoReason, BT_HOSTS, BtPointer, BtPolicy, ConfigValue, DEVICES, Device, DevicePairing,
-    ErrorCode, FaultKind, FwState, GamepadOut, HOP_CORNER_MAX, HOP_RESISTANCE_MAX, HOP_SPEED, HopState, Host, Hotkey,
-    HotkeyAction, HotkeyBinding, HotkeyKind, KeyAction, LearnEnd, LinkState, MAX_ARRANGEMENTS, MAX_PROFILES, Mapping,
-    PROFILE_NAME_MAX, Polling, Port, PortMode, PortState, PowerSource, ProfileName, Rgb, Routing, Screen, Speed,
-    Status, Supply, SwitchSource, Units, VialMode, class, diag, key,
+    Accel, Advertised, AutoReason, BOX_INPUTS, BT_HOSTS, BoxSetting, BtPointer, BtPolicy, ConfigValue, DEVICES, Device,
+    DevicePairing, ErrorCode, FaultKind, FwState, GamepadOut, HOP_CORNER_MAX, HOP_RESISTANCE_MAX, HOP_SPEED, HopState,
+    Host, Hotkey, HotkeyAction, HotkeyBinding, HotkeyKind, KeyAction, LearnEnd, LinkState, MAX_ARRANGEMENTS,
+    MAX_PROFILES, Mapping, MiddleState, PROFILE_NAME_MAX, PcInfo, Polling, Port, PortMode, PortState, PowerSource,
+    ProfileName, Rgb, Routing, Screen, Speed, Status, Supply, SwitchSource, Units, VialMode, class, diag, key,
 };
 use kvm_proto::link::bt::appearance;
 
@@ -155,6 +155,7 @@ pub fn port_state(s: PortState) -> String {
         PortState::Fault => fl!("port-state-fault"),
         PortState::Unsupported => fl!("port-state-unsupported"),
         PortState::Module => fl!("port-state-module"),
+        PortState::LinkBox => fl!("port-state-link-box"),
     }
 }
 
@@ -215,7 +216,46 @@ pub fn power_source(p: PowerSource) -> String {
     match p {
         PowerSource::PwrPort => fl!("power-source-pwr"),
         PowerSource::PcBus => fl!("power-source-pc"),
+        PowerSource::Pc1 | PowerSource::Pc2 | PowerSource::Pc3 | PowerSource::Pc4 => {
+            fl!("power-source-pc-n", pc = p.as_pc().map_or(0, |pc| pc as u8))
+        }
+        PowerSource::Unknown => fl!("power-source-unknown"),
     }
+}
+
+/// What is on a middle rear port (PC3 / PC4).
+pub fn middle_state(m: MiddleState) -> String {
+    match m {
+        MiddleState::None => String::new(),
+        MiddleState::Empty => fl!("middle-empty"),
+        MiddleState::Discovering => fl!("middle-discovering"),
+        MiddleState::Pc => fl!("middle-pc"),
+        MiddleState::Charger => fl!("middle-charger"),
+        MiddleState::LinkBox => fl!("middle-link-box"),
+        MiddleState::Foreign => fl!("middle-foreign"),
+        MiddleState::Unavailable => fl!("middle-unavailable"),
+    }
+}
+
+/// A PC's port in a line: its VBUS and what it offers (PC1, PC2), or what the KVM found on it (PC3, PC4); and whether
+/// it powers the KVM or is held off its supply.
+pub fn pc_line(p: &PcInfo) -> String {
+    let mut parts = Vec::new();
+    if p.pc.is_middle() {
+        parts.push(middle_state(p.middle));
+        if p.vbus_mv > 0 {
+            parts.push(fl!("pc-offers", offers = advertised(p.adv)));
+        }
+    } else {
+        parts.push(fl!("pc-vbus", volts = i18n::decimal(p.vbus_mv as f64 / 1000.0, 2), offers = advertised(p.adv)));
+    }
+    if p.feeds {
+        parts.push(fl!("pc-feeds"));
+    } else if p.sink_held && p.vbus_mv > 0 {
+        parts.push(fl!("pc-held"));
+    }
+    parts.retain(|t| !t.is_empty());
+    parts.join(" · ")
 }
 
 /// The source and what is measured of its 5 V; before the first reading, the estimate left for the front ports.
@@ -308,6 +348,9 @@ pub fn selftest(bits: u32) -> String {
         (AT32_XTAL1, fl!("selftest-at32-xtal1")),
         (AT32_XTAL2, fl!("selftest-at32-xtal2")),
         (BT_FW, fl!("selftest-bt-fw")),
+        (MIDDLE3, fl!("selftest-middle3")),
+        (MIDDLE4, fl!("selftest-middle4")),
+        (BOARD, fl!("selftest-board")),
     ];
     let failed: Vec<String> = names.into_iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| n).collect();
     match (failed.is_empty(), bits & RUNNING != 0) {
@@ -327,6 +370,7 @@ pub fn switch_source(s: SwitchSource) -> String {
         SwitchSource::Boot => fl!("switch-source-boot"),
         SwitchSource::Power => fl!("switch-source-power"),
         SwitchSource::Edge => fl!("switch-source-edge"),
+        SwitchSource::Box => fl!("switch-source-box"),
     }
 }
 
@@ -357,7 +401,7 @@ pub fn mapping(m: Mapping) -> String {
     }
 }
 
-/// A host as the CLI writes it: `pc1`, `pc2`, or `host1`–`host4` for the wireless hosts (as in `switch` and the
+/// A host as the CLI writes it: `pc1`–`pc4`, or `host1`–`host4` for the wireless hosts (as in `switch` and the
 /// `hostN-…` settings).
 pub fn host_name(h: Host) -> String {
     match h.bt_slot() {
@@ -366,11 +410,13 @@ pub fn host_name(h: Host) -> String {
     }
 }
 
-/// [`host_name`]'s form, or `bt1`–`bt4`, `1`, `2`.
+/// [`host_name`]'s form, or `bt1`–`bt4`, `1`–`4`.
 pub fn parse_host(s: &str) -> Option<Host> {
     match s {
         "pc1" | "1" => Some(Host::Pc1),
         "pc2" | "2" => Some(Host::Pc2),
+        "pc3" | "3" => Some(Host::Pc3),
+        "pc4" | "4" => Some(Host::Pc4),
         _ => s.strip_prefix("host").or_else(|| s.strip_prefix("bt")).and_then(|n| Host::bt(n.parse().ok()?)),
     }
 }
@@ -486,6 +532,9 @@ pub fn diag_name(id: u8) -> String {
         SELFTEST => fl!("diag-selftest"),
         DROPPED => fl!("diag-dropped"),
         FW_UPDATES => fl!("diag-fw-updates"),
+        BOARD => fl!("diag-board"),
+        PC3_PORT => fl!("diag-pc-port", pc = "PC3"),
+        PC4_PORT => fl!("diag-pc-port", pc = "PC4"),
         XOSC => fl!("diag-xosc"),
         PLL_SYS => fl!("diag-pll-sys"),
         PLL_USB => fl!("diag-pll-usb"),
@@ -596,6 +645,13 @@ pub fn diag_value(i: &diag::Item) -> String {
         Unit::BtModule => diag::BtModule::from_u8(v as u8).map_or_else(|| fl!("state-other", state = v), bt_module),
         Unit::FwUpdates => fw_updates(v),
         Unit::Hex => format!("{:#x}", v as u32),
+        Unit::Board => match diag::Board::from_u8(v as u8) {
+            Some(diag::Board::TwoPcs) => fl!("board-two-pcs"),
+            Some(diag::Board::FourPcs) => fl!("board-four-pcs"),
+            Some(diag::Board::Unidentified) => fl!("board-unidentified"),
+            None => v.to_string(),
+        },
+        Unit::Middle => MiddleState::from_u8(v as u8).map_or_else(|| v.to_string(), middle_state),
     }
 }
 
@@ -635,6 +691,8 @@ pub fn diag_help(id: u8) -> String {
         BT_LINK_ERRORS => fl!("diag-help-bt-link-errors"),
         BT_HOSTS => fl!("diag-help-bt-hosts"),
         BT_SETTINGS_HELD => fl!("diag-help-bt-settings-held"),
+        BOARD => fl!("diag-help-board"),
+        PC3_PORT | PC4_PORT => fl!("diag-help-pc-port"),
         _ => String::new(),
     }
 }
@@ -705,6 +763,17 @@ pub const CONFIG_NAMES: &[(&str, u16)] = &[
     ("led-brightness", key::LED_BRIGHTNESS),
     ("color-pc1", key::COLOR_PC1),
     ("color-pc2", key::COLOR_PC2),
+    ("color-pc3", key::COLOR_PC3),
+    ("color-pc4", key::COLOR_PC4),
+    ("power-prefer", key::POWER_PREFER),
+    ("box0", key::BOX_BASE),
+    ("box1", key::BOX_BASE + 1),
+    ("box2", key::BOX_BASE + 2),
+    ("box3", key::BOX_BASE + 3),
+    ("box4", key::BOX_BASE + 4),
+    ("box5", key::BOX_BASE + 5),
+    ("box6", key::BOX_BASE + 6),
+    ("box7", key::BOX_BASE + 7),
     ("polling", key::PC_POLLING),
     ("power-cycle", key::POWER_CYCLE_ON_SWITCH),
     ("mode-keyboard", key::MODE_BASE),
@@ -795,10 +864,12 @@ pub const CONFIG_NAMES: &[(&str, u16)] = &[
     ("host4-control", key::BT_CONTROL_BASE + 3),
     ("layout-pc1", key::LAYOUT_BASE),
     ("layout-pc2", key::LAYOUT_BASE + 1),
-    ("layout-host1", key::LAYOUT_BASE + 2),
-    ("layout-host2", key::LAYOUT_BASE + 3),
-    ("layout-host3", key::LAYOUT_BASE + 4),
-    ("layout-host4", key::LAYOUT_BASE + 5),
+    ("layout-pc3", key::LAYOUT_BASE + 2),
+    ("layout-pc4", key::LAYOUT_BASE + 3),
+    ("layout-host1", key::LAYOUT_BASE + 4),
+    ("layout-host2", key::LAYOUT_BASE + 5),
+    ("layout-host3", key::LAYOUT_BASE + 6),
+    ("layout-host4", key::LAYOUT_BASE + 7),
     ("abs-pointer", key::ABS_POINTER),
     ("hop-accel", key::HOP_ACCEL),
     ("hop-speed", key::HOP_SPEED),
@@ -806,12 +877,16 @@ pub const CONFIG_NAMES: &[(&str, u16)] = &[
     ("hop-corner", key::HOP_CORNER),
     ("hop-mapping-pc1", key::HOP_MAPPING_BASE),
     ("hop-mapping-pc2", key::HOP_MAPPING_BASE + 1),
+    ("hop-mapping-pc3", key::HOP_MAPPING_BASE + 2),
+    ("hop-mapping-pc4", key::HOP_MAPPING_BASE + 3),
     ("hop-mapping-host1", key::HOP_MAPPING_BT_BASE),
     ("hop-mapping-host2", key::HOP_MAPPING_BT_BASE + 1),
     ("hop-mapping-host3", key::HOP_MAPPING_BT_BASE + 2),
     ("hop-mapping-host4", key::HOP_MAPPING_BT_BASE + 3),
     ("hop-units-pc1", key::HOP_UNITS_BASE),
     ("hop-units-pc2", key::HOP_UNITS_BASE + 1),
+    ("hop-units-pc3", key::HOP_UNITS_BASE + 2),
+    ("hop-units-pc4", key::HOP_UNITS_BASE + 3),
     ("hop-units-host1", key::HOP_UNITS_BT_BASE),
     ("hop-units-host2", key::HOP_UNITS_BT_BASE + 1),
     ("hop-units-host3", key::HOP_UNITS_BT_BASE + 2),
@@ -913,6 +988,58 @@ pub fn parse_binding(s: &str) -> Result<HotkeyBinding, String> {
     Ok(HotkeyBinding::new(parse_action(action)?, hotkey))
 }
 
+/// A box's settings as the CLI writes them: its UID in hex, the hosts on inputs A, B and C (`none` for an unused
+/// one) and `retrain` or `no-retrain`; `free` for an unused slot.
+pub fn format_box(b: &BoxSetting) -> String {
+    if b.is_free() {
+        return "free".into();
+    }
+    let uid: String = b.uid.iter().map(|x| format!("{x:02x}")).collect();
+    let inputs = b.inputs.map(|h| h.map_or("none".into(), host_name)).join(",");
+    format!("{uid} {inputs} {}", if b.retrain { "retrain" } else { "no-retrain" })
+}
+
+/// [`format_box`]'s text back; the inputs and the retrain word may be left out (the defaults).
+pub fn parse_box(s: &str) -> Result<BoxSetting, String> {
+    let s = s.trim();
+    if s == "free" {
+        return Ok(BoxSetting::free());
+    }
+    let mut words = s.split_whitespace();
+    let uid_text = words.next().unwrap_or("");
+    let mut uid = [0u8; kvm_proto::ext::UID_LEN];
+    let digits = 2 * kvm_proto::ext::UID_LEN as u32;
+    let bad_uid = || fl!("parse-box-uid", value = uid_text, digits = digits);
+    if uid_text.len() != 2 * uid.len() || !uid_text.is_ascii() {
+        return Err(bad_uid());
+    }
+    for (i, b) in uid.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&uid_text[2 * i..2 * i + 2], 16).map_err(|_| bad_uid())?;
+    }
+    let mut setting = BoxSetting { uid, ..BoxSetting::DEFAULT };
+    if let Some(inputs) = words.next() {
+        let list: Vec<&str> = inputs.split(',').collect();
+        if list.len() != BOX_INPUTS {
+            return Err(fl!("parse-box-inputs", value = inputs, count = (BOX_INPUTS as u32)));
+        }
+        for (slot, name) in setting.inputs.iter_mut().zip(list) {
+            *slot = match name {
+                "none" => None,
+                _ => Some(
+                    parse_host(name)
+                        .ok_or_else(|| fl!("parse-box-inputs", value = inputs, count = (BOX_INPUTS as u32)))?,
+                ),
+            };
+        }
+    }
+    match words.next() {
+        None | Some("retrain") => {}
+        Some("no-retrain") => setting.retrain = false,
+        Some(w) => return Err(fl!("parse-one-of", value = w, choices = "retrain, no-retrain")),
+    }
+    Ok(setting)
+}
+
 pub fn format_value(v: &ConfigValue) -> String {
     let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
     match v {
@@ -928,7 +1055,11 @@ pub fn format_value(v: &ConfigValue) -> String {
         ConfigValue::Gamepad(g) => gamepad_name(*g).into(),
         ConfigValue::DoubleTapMs(ms) | ConfigValue::LongPressMs(ms) => ms.to_string(),
         ConfigValue::LedBrightness(b) => b.to_string(),
-        ConfigValue::ColorPc1(c) | ConfigValue::ColorPc2(c) => color(*c),
+        ConfigValue::ColorPc1(c) | ConfigValue::ColorPc2(c) | ConfigValue::ColorPc3(c) | ConfigValue::ColorPc4(c) => {
+            color(*c)
+        }
+        ConfigValue::PowerPrefer(pc) => pc.map_or("auto", |pc| pc.name()).into(),
+        ConfigValue::Box(_, b) => format_box(b),
         ConfigValue::PcPolling(Polling::Us125) => "125us".into(),
         ConfigValue::PcPolling(Polling::Ms1) => "1ms".into(),
         ConfigValue::Mode(_, m) => m.name().into(),
@@ -982,6 +1113,17 @@ pub fn parse_value(k: u16, s: &str) -> Result<ConfigValue, String> {
         key::LED_BRIGHTNESS => ConfigValue::LedBrightness(num(255)? as u8),
         key::COLOR_PC1 => ConfigValue::ColorPc1(parse_color(s)?),
         key::COLOR_PC2 => ConfigValue::ColorPc2(parse_color(s)?),
+        key::COLOR_PC3 => ConfigValue::ColorPc3(parse_color(s)?),
+        key::COLOR_PC4 => ConfigValue::ColorPc4(parse_color(s)?),
+        key::POWER_PREFER => ConfigValue::PowerPrefer(match s.trim() {
+            "auto" => None,
+            s => Some(
+                parse_host(s)
+                    .and_then(Host::as_pc)
+                    .ok_or_else(|| fl!("parse-one-of", value = s, choices = "auto, pc1, pc2, pc3, pc4"))?,
+            ),
+        }),
+        k if let Some(i) = key::box_of(k) => ConfigValue::Box(i, parse_box(s)?),
         key::PC_POLLING => ConfigValue::PcPolling(match s {
             "125us" | "125" | "8khz" => Polling::Us125,
             "1ms" | "1000" | "1khz" => Polling::Ms1,
@@ -1166,7 +1308,7 @@ mod tests {
         let mut st = c.status().unwrap();
         assert_eq!(st.supply, Supply::Good);
         st = Status { supply_mv: 4950, supply_lowest_mv: 4870, budget_ma: 300, declared_ma: 200, ..st };
-        assert_eq!(power_line(&st), "From PC USB: 4.95 V, lowest 4.87 V in the last minute");
+        assert_eq!(power_line(&st), "From PC1 USB: 4.95 V, lowest 4.87 V in the last minute");
         assert_eq!((power_warning(&st, false), power_note(&st)), (None, None));
         // More declared than the estimate, but the 5 V holds: a note why that is fine, no warning.
         st.declared_ma = 700;
@@ -1179,7 +1321,7 @@ mod tests {
         assert!(power_warning(&st, false).is_some_and(|(_, bad)| bad));
         // Before the first reading: the estimate, and no warning.
         st = Status { supply: Supply::Unknown, flags: 0, ..st };
-        assert_eq!(power_line(&st), "From PC USB, about 300 mA left for the front ports");
+        assert_eq!(power_line(&st), "From PC1 USB, about 300 mA left for the front ports");
         assert_eq!(power_warning(&st, false), None);
     }
 
@@ -1274,7 +1416,7 @@ mod tests {
         assert_eq!(format_screen(&tablet), "host3 2388x1668 100% at 1920,0 desk 0,0");
         assert_eq!(parse_screen("bt3 2388x1668 at 1920,0"), Ok(tablet));
         assert_eq!(parse_screen("off"), Ok(Screen::NONE));
-        for bad in ["pc3 1920x1080", "pc1 1920", "pc1 10x10", "pc1 1920x1080 at 5", "pc1 1920x1080 50%"] {
+        for bad in ["pc5 1920x1080", "pc1 1920", "pc1 10x10", "pc1 1920x1080 at 5", "pc1 1920x1080 50%"] {
             assert!(parse_screen(bad).is_err(), "{bad}");
         }
         let off = Screen { off: true, fixed: true, ..s };

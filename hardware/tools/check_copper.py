@@ -383,7 +383,7 @@ def main():
     # the net reaches a point by two paths, which is what rev 8's SVC pair did between the USB-C connector and U301
     # (see the docstring).  Only track endpoints are used, so a track *passing through* another's end is not a node -
     # that can hide a loop, never invent one.
-    PLANE_NETS = ('GND', '+3V3')
+    PLANE_NETS = ('GND', '+3V3', '+5V')
     loops = []
     for net, ns in sorted(by_net.items()):
         edges = {}

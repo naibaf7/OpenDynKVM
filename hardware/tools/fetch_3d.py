@@ -607,7 +607,7 @@ def named(shape, label, colour):
 def mx_switch():
     """A Cherry MX-style switch: bottom housing in the 14 mm plate cut-out, top housing to 11.6 mm, the stem's cross
     to 15.2 mm; under the board the centre post, the two plastic pegs and the two contact pins (the footprint's
-    holes: pin 1 at (2.54, 5.08), pin 2 at (-3.81, 2.54), 3D y up).  The LED window faces -y, over D1501."""
+    holes: pin 1 at (2.54, 5.08), pin 2 at (-3.81, 2.54), 3D y up).  The LED window faces -y, over D1601."""
     bottom = Box(14.0, 14.0, 5.0, align=BOTTOM)
     top = loft([Plane.XY.offset(5.0) * RectangleRounded(15.6, 15.6, 0.6),
                 Plane.XY.offset(6.2) * RectangleRounded(15.6, 15.6, 0.6)])

@@ -82,7 +82,7 @@ def jlc_place(fp, lcsc, corr):
              own top view; KiCad's left/right flip adds 180 - the convention of kicad-jlcpcb-tools' fabrication.py),
              a = -phi for the socket under a top footprint (the same part flipped would read phi + 180).
     theta and t are measured in the part's own top view (tools/jlc_align.py kicad_pads), so they mean the same on
-    both sides.  The bottom rows are derived, not yet confirmed by a JLC order: check D1501 / SW1501 (the polarized
+    both sides.  The bottom rows are derived, not yet confirmed by a JLC order: check D1601 / SW1601 (the polarized
     bottom parts) in JLC's placement preview."""
     if lcsc not in corr:
         raise SystemExit(f'{fp.GetReference()} ({lcsc}) has no JLC correction: run tools/jlc_align.py')

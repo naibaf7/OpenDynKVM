@@ -1,12 +1,9 @@
-//! LINK messages (link-protocol.md §7). The frame's `type` byte says which; replies have bit 7 set.
+//! LINK messages (link-protocol.md §7). A request's or reply's `type` byte says which; replies have bit 7 set.
 
-use super::{MAX_PAYLOAD, UID_LEN, Uid};
+use super::{MAX_PAYLOAD, Uid};
 use crate::wire::{Reader, WireError, Writer, wire_enum};
 
 pub mod ty {
-    pub const DISCOVER: u8 = 0x01;
-    pub const ASSIGN: u8 = 0x02;
-    pub const RELEASE: u8 = 0x03;
     pub const GET_INFO: u8 = 0x04;
     pub const GET_UNIT: u8 = 0x05;
     pub const POLL: u8 = 0x06;
@@ -23,7 +20,6 @@ pub mod ty {
     pub const PIXELS: u8 = 0x23;
     pub const CLEAR: u8 = 0x24;
     pub const ACK: u8 = 0x81;
-    pub const HELLO: u8 = 0x82;
     pub const INFO: u8 = 0x84;
     pub const UNIT_INFO: u8 = 0x85;
     pub const STATUS: u8 = 0x86;
@@ -64,10 +60,47 @@ pub mod video_caps {
     pub const RETRAIN: u8 = 1 << 1;
 }
 
-/// `VIDEO_SELECT.flags` bits.
-pub mod select_flags {
-    pub const RETRAIN: u8 = 1 << 0;
+wire_enum! {
+    /// `VIDEO_SELECT.retrain`: whether the newly selected input's HPD is pulsed, so that its source reads the EDID and
+    /// sets the link up afresh (link-protocol.md §9).
+    pub enum Retrain {
+        /// No pulse, where the box can do without one: a Type A box still pulses an input whose link it can't set up
+        /// itself (today every one: it doesn't know the inputs' modes yet), since a source that never configured the
+        /// monitor shows nothing.
+        Never = 0,
+        Always = 1,
+        /// The box decides: Type B pulses; Type A pulses unless it can set the monitor up for the input's mode itself.
+        Auto = 2,
+    }
 }
+
+wire_enum! {
+    /// `VideoState.link`: the monitor's link as the box reads it (Type A: the monitor's SCDC status).
+    pub enum LinkStatus {
+        /// Not read (Type B, or a box that doesn't read it yet).
+        Unknown = 0,
+        Locked = 1,
+        /// The monitor sees no stable signal.
+        NoSignal = 2,
+    }
+}
+
+wire_enum! {
+    /// `VideoState.modes`: what an input's source last set the link up for (Type A: its SCDC writes).
+    pub enum InputMode {
+        Unknown = 0,
+        /// TMDS up to 3.4 Gbps a lane, not scrambled.
+        Tmds = 1,
+        /// TMDS above 3.4 Gbps (HDMI 2.0): scrambled, clock ratio 1/40.
+        TmdsScrambled = 2,
+        /// HDMI 2.1 fixed rate link: trained by the source with the monitor, so only an HPD pulse sets it up.
+        Frl = 3,
+    }
+}
+
+/// `VIDEO_SELECT.hpd_low`: the HPD pulse in this unit; 0 asks for the box's default.
+pub const HPD_LOW_UNIT_MS: u16 = 10;
+pub const HPD_LOW_DEFAULT_MS: u16 = 100;
 
 /// `STATUS.flags` bits.
 pub mod status_flags {
@@ -78,6 +111,8 @@ pub mod status_flags {
     /// A USB-C port's power switch tripped.
     pub const FAULT: u8 = 1 << 2;
     pub const IDENTIFY: u8 = 1 << 3;
+    /// The device on this device's downstream port came or went: the master walks the chain behind it again.
+    pub const CHAIN: u8 = 1 << 4;
 }
 
 /// One input event, 5 bytes on the wire.
@@ -212,24 +247,43 @@ pub struct VideoState {
     pub input: u8,
     /// The monitor's HPD is high.
     pub monitor: bool,
-    /// An EDID is cached (Type A).
-    pub edid: bool,
+    /// The EDID blocks the box serves to the inputs without the monitor (Type A; 0: none cached).
+    pub edid_blocks: u8,
+    /// The monitor's EDID has more blocks than the box serves (or a later one didn't read back right): its counts
+    /// were lowered to what is served (`ext::edid::fit`).
+    pub edid_cut: bool,
     /// Bit n: input n sees HPD high.
     pub inputs_hpd: u8,
+    pub link: LinkStatus,
+    /// By input.
+    pub modes: [InputMode; 3],
+}
+
+impl VideoState {
+    /// A unit's state without an EDID, link status or input modes (a Type B box, the simulations).
+    pub const fn plain(unit: u8, input: u8, monitor: bool, inputs_hpd: u8) -> Self {
+        VideoState {
+            unit,
+            input,
+            monitor,
+            edid_blocks: 0,
+            edid_cut: false,
+            inputs_hpd,
+            link: LinkStatus::Unknown,
+            modes: [InputMode::Unknown; 3],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Msg<'a> {
-    Discover { prefix_len: u8, prefix: Uid },
-    Assign { uid: Uid, addr: u8 },
-    Release,
     GetInfo,
     GetUnit { unit: u8 },
     Poll { ack: u8 },
     Identify { seconds: u8 },
     Reset,
-    VideoSelect { unit: u8, input: u8, flags: u8 },
+    VideoSelect { unit: u8, input: u8, retrain: Retrain, hpd_low: u8 },
     VideoGet { unit: u8 },
     EdidRead { unit: u8, offset: u16, len: u8 },
     EdidWrite { unit: u8, offset: u16, data: &'a [u8] },
@@ -240,7 +294,6 @@ pub enum Msg<'a> {
     Pixels { unit: u8, x: u16, y: u16, w: u16, data: &'a [u8] },
     Clear { unit: u8 },
     Ack(AckStatus),
-    Hello { uid: Uid, kind: u32, fw_version: u32, proto: u8 },
     Info { proto: u8, kind: u32, fw_version: u32, hw_rev: u8, uid: Uid, units: &'a [u8] },
     UnitInfo { unit: u8, info: UnitInfo },
     Status { flags: u8, first: u8, events: Events<'a> },
@@ -251,9 +304,6 @@ pub enum Msg<'a> {
 impl<'a> Msg<'a> {
     pub fn ty(&self) -> u8 {
         match self {
-            Msg::Discover { .. } => ty::DISCOVER,
-            Msg::Assign { .. } => ty::ASSIGN,
-            Msg::Release => ty::RELEASE,
             Msg::GetInfo => ty::GET_INFO,
             Msg::GetUnit { .. } => ty::GET_UNIT,
             Msg::Poll { .. } => ty::POLL,
@@ -270,7 +320,6 @@ impl<'a> Msg<'a> {
             Msg::Pixels { .. } => ty::PIXELS,
             Msg::Clear { .. } => ty::CLEAR,
             Msg::Ack(_) => ty::ACK,
-            Msg::Hello { .. } => ty::HELLO,
             Msg::Info { .. } => ty::INFO,
             Msg::UnitInfo { .. } => ty::UNIT_INFO,
             Msg::Status { .. } => ty::STATUS,
@@ -284,24 +333,17 @@ impl<'a> Msg<'a> {
         let limit = out.len().min(MAX_PAYLOAD);
         let mut w = Writer::new(&mut out[..limit]);
         match *self {
-            Msg::Discover { prefix_len, prefix } => {
-                w.u8(prefix_len)?;
-                w.bytes(&prefix)?;
-            }
-            Msg::Assign { uid, addr } => {
-                w.bytes(&uid)?;
-                w.u8(addr)?;
-            }
-            Msg::Release | Msg::GetInfo | Msg::Reset => {}
+            Msg::GetInfo | Msg::Reset => {}
             Msg::GetUnit { unit } | Msg::VideoGet { unit } | Msg::EdidLearn { unit } | Msg::Clear { unit } => {
                 w.u8(unit)?
             }
             Msg::Poll { ack } => w.u8(ack)?,
             Msg::Identify { seconds } => w.u8(seconds)?,
-            Msg::VideoSelect { unit, input, flags } => {
+            Msg::VideoSelect { unit, input, retrain, hpd_low } => {
                 w.u8(unit)?;
                 w.u8(input)?;
-                w.u8(flags)?;
+                w.u8(retrain as u8)?;
+                w.u8(hpd_low)?;
             }
             Msg::EdidRead { unit, offset, len } => {
                 w.u8(unit)?;
@@ -336,12 +378,6 @@ impl<'a> Msg<'a> {
                 w.bytes(data)?;
             }
             Msg::Ack(status) => w.u8(status as u8)?,
-            Msg::Hello { uid, kind, fw_version, proto } => {
-                w.bytes(&uid)?;
-                w.u32(kind)?;
-                w.u32(fw_version)?;
-                w.u8(proto)?;
-            }
             Msg::Info { proto, kind, fw_version, hw_rev, uid, units } => {
                 w.u8(proto)?;
                 w.u32(kind)?;
@@ -364,8 +400,13 @@ impl<'a> Msg<'a> {
                 w.u8(s.unit)?;
                 w.u8(s.input)?;
                 w.bool(s.monitor)?;
-                w.bool(s.edid)?;
+                w.u8(s.edid_blocks)?;
+                w.bool(s.edid_cut)?;
                 w.u8(s.inputs_hpd)?;
+                w.u8(s.link as u8)?;
+                for m in s.modes {
+                    w.u8(m as u8)?;
+                }
             }
         }
         Ok(w.len())
@@ -374,15 +415,17 @@ impl<'a> Msg<'a> {
     pub fn decode(t: u8, payload: &'a [u8]) -> Result<Self, WireError> {
         let mut r = Reader::new(payload);
         let m = match t {
-            ty::DISCOVER => Msg::Discover { prefix_len: r.u8()?, prefix: r.array()? },
-            ty::ASSIGN => Msg::Assign { uid: r.array()?, addr: r.u8()? },
-            ty::RELEASE => Msg::Release,
             ty::GET_INFO => Msg::GetInfo,
             ty::GET_UNIT => Msg::GetUnit { unit: r.u8()? },
             ty::POLL => Msg::Poll { ack: r.u8()? },
             ty::IDENTIFY => Msg::Identify { seconds: r.u8()? },
             ty::RESET => Msg::Reset,
-            ty::VIDEO_SELECT => Msg::VideoSelect { unit: r.u8()?, input: r.u8()?, flags: r.u8()? },
+            ty::VIDEO_SELECT => Msg::VideoSelect {
+                unit: r.u8()?,
+                input: r.u8()?,
+                retrain: Retrain::try_from(r.u8()?)?,
+                hpd_low: r.u8()?,
+            },
             ty::VIDEO_GET => Msg::VideoGet { unit: r.u8()? },
             ty::EDID_READ => Msg::EdidRead { unit: r.u8()?, offset: r.u16()?, len: r.u8()? },
             ty::EDID_WRITE => Msg::EdidWrite { unit: r.u8()?, offset: r.u16()?, data: r.rest() },
@@ -393,7 +436,6 @@ impl<'a> Msg<'a> {
             ty::PIXELS => Msg::Pixels { unit: r.u8()?, x: r.u16()?, y: r.u16()?, w: r.u16()?, data: r.rest() },
             ty::CLEAR => Msg::Clear { unit: r.u8()? },
             ty::ACK => Msg::Ack(AckStatus::try_from(r.u8()?)?),
-            ty::HELLO => Msg::Hello { uid: r.array()?, kind: r.u32()?, fw_version: r.u32()?, proto: r.u8()? },
             ty::INFO => {
                 let (proto, kind, fw_version, hw_rev, uid) = (r.u8()?, r.u32()?, r.u32()?, r.u8()?, r.array()?);
                 let n = r.u8()? as usize;
@@ -412,8 +454,11 @@ impl<'a> Msg<'a> {
                 unit: r.u8()?,
                 input: r.u8()?,
                 monitor: r.bool()?,
-                edid: r.bool()?,
+                edid_blocks: r.u8()?,
+                edid_cut: r.bool()?,
                 inputs_hpd: r.u8()?,
+                link: LinkStatus::try_from(r.u8()?)?,
+                modes: [InputMode::try_from(r.u8()?)?, InputMode::try_from(r.u8()?)?, InputMode::try_from(r.u8()?)?],
             }),
             ty::EDID_DATA => Msg::EdidData { unit: r.u8()?, offset: r.u16()?, data: r.rest() },
             _ => return Err(WireError::Invalid),
@@ -432,20 +477,6 @@ pub fn encode_events(events: &[Event], out: &mut [u8]) -> Result<usize, WireErro
         e.write(&mut w)?;
     }
     Ok(w.len())
-}
-
-/// `uid` starts with the first `prefix_len` bits of `prefix` (most significant bit of byte 0 first).
-pub fn uid_matches(uid: &Uid, prefix: &Uid, prefix_len: u8) -> bool {
-    let bits = (prefix_len as usize).min(UID_LEN * 8);
-    let (bytes, rest) = (bits / 8, bits % 8);
-    if uid[..bytes] != prefix[..bytes] {
-        return false;
-    }
-    if rest == 0 {
-        return true;
-    }
-    let mask = 0xFFu8 << (8 - rest);
-    uid[bytes] & mask == prefix[bytes] & mask
 }
 
 #[cfg(test)]
@@ -472,15 +503,13 @@ mod tests {
         )
         .unwrap();
         for m in [
-            Msg::Discover { prefix_len: 9, prefix: uid },
-            Msg::Assign { uid, addr: 5 },
-            Msg::Release,
             Msg::GetInfo,
             Msg::GetUnit { unit: 2 },
             Msg::Poll { ack: 200 },
             Msg::Identify { seconds: 5 },
             Msg::Reset,
-            Msg::VideoSelect { unit: 0, input: 2, flags: select_flags::RETRAIN },
+            Msg::VideoSelect { unit: 0, input: 2, retrain: Retrain::Auto, hpd_low: 25 },
+            Msg::VideoSelect { unit: 0, input: NO_INPUT, retrain: Retrain::Never, hpd_low: 0 },
             Msg::VideoGet { unit: 0 },
             Msg::EdidRead { unit: 0, offset: 128, len: 64 },
             Msg::EdidWrite { unit: 0, offset: 0, data: &[0, 0xFF, 0xFF] },
@@ -491,8 +520,7 @@ mod tests {
             Msg::Pixels { unit: 3, x: 1, y: 2, w: 8, data: &[0xAA] },
             Msg::Clear { unit: 3 },
             Msg::Ack(AckStatus::NoUnit),
-            Msg::Hello { uid, kind: super::super::kind::TYPE_B_BOX, fw_version: 0x000143, proto: 1 },
-            Msg::Info { proto: 1, kind: 3, fw_version: 4, hw_rev: 1, uid, units: &[1, 2, 3] },
+            Msg::Info { proto: 1, kind: super::super::kind::TYPE_B_BOX, fw_version: 4, hw_rev: 1, uid, units: &[1, 2, 3] },
             Msg::UnitInfo {
                 unit: 0,
                 info: UnitInfo::Video { inputs: 3, outputs: 1, interface: Interface::TypeB, caps: video_caps::RETRAIN },
@@ -502,7 +530,16 @@ mod tests {
             Msg::UnitInfo { unit: 3, info: UnitInfo::Display { cols: 16, rows: 2, width: 0, height: 0, bpp: 0 } },
             Msg::UnitInfo { unit: 4, info: UnitInfo::Vendor { ty: 0x90 } },
             Msg::Status { flags: status_flags::MORE, first: 7, events: Events(&ev[..n]) },
-            Msg::VideoState(VideoState { unit: 0, input: NO_INPUT, monitor: true, edid: false, inputs_hpd: 5 }),
+            Msg::VideoState(VideoState {
+                unit: 0,
+                input: NO_INPUT,
+                monitor: true,
+                edid_blocks: 4,
+                edid_cut: true,
+                inputs_hpd: 5,
+                link: LinkStatus::NoSignal,
+                modes: [InputMode::Frl, InputMode::Unknown, InputMode::TmdsScrambled],
+            }),
             Msg::EdidData { unit: 0, offset: 64, data: &[1, 2] },
         ] {
             roundtrip(m);
@@ -527,20 +564,5 @@ mod tests {
         assert_eq!(Msg::decode(ty::GET_INFO, &[0]), Err(WireError::Invalid));
         assert_eq!(Msg::decode(0x7F, &[]), Err(WireError::Invalid));
         assert_eq!(Msg::decode(ty::STATUS, &[0, 0, 1, 2]), Err(WireError::Truncated));
-    }
-
-    #[test]
-    fn prefixes() {
-        let uid = [0b1011_0000, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let mut p = [0u8; UID_LEN];
-        assert!(uid_matches(&uid, &p, 0));
-        p[0] = 0b1000_0000;
-        assert!(uid_matches(&uid, &p, 1));
-        assert!(uid_matches(&uid, &p, 2)); // "10" and "10"
-        assert!(!uid_matches(&uid, &p, 3)); // "101" and "100"
-        p[0] = 0b1011_0000;
-        p[1] = 0xFF;
-        assert!(uid_matches(&uid, &p, 16));
-        assert!(uid_matches(&uid, &uid, 96));
     }
 }

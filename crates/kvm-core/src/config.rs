@@ -9,9 +9,9 @@
 use core::ops::RangeInclusive;
 
 use kvm_proto::ctrl::{
-    Accel, BT_HOSTS, BtPointer, BtPolicy, ConfigValue, DEVICES, Device, ErrorCode, GamepadOut, HOP_CORNER_MAX,
+    Accel, BT_HOSTS, BoxSetting, BtPointer, BtPolicy, ConfigValue, DEVICES, Device, ErrorCode, GamepadOut, HOP_CORNER_MAX,
     HOP_RESISTANCE_MAX, HOP_SPEED, HOSTS, Host, Hotkey, HotkeyAction, HotkeyBinding, KEYMAPS, KeyAction,
-    MAX_ARRANGEMENTS, MAX_HOTKEYS, MAX_PROFILES, MAX_SCREENS, Mapping, PORTS, PROFILE_NAME_MAX, Polling, Port,
+    MAX_ARRANGEMENTS, MAX_BOXES, MAX_HOTKEYS, MAX_PROFILES, MAX_SCREENS, Mapping, PCS, PORTS, PROFILE_NAME_MAX, Pc, Polling, Port,
     PortMode, ProfileName, Rgb, Routing, Screen, Units, VialMode, key,
 };
 use kvm_proto::wire::{Reader, Writer};
@@ -23,6 +23,16 @@ pub const ITEM: u16 = 0x0001;
 /// Room for every key with margin (`item_roundtrip` keeps the item at its longest 24 bytes short of it), and the most
 /// that still packs five config items into a 4 KB store sector ([`crate::store`]: (4096 − 16) / 5 − 8).
 pub const ITEM_MAX: usize = 808;
+/// Store key of the box settings ([`Config::boxes`]): an item of their own, as eight of them would not fit in
+/// [`ITEM_MAX`].
+pub const BOX_ITEM: u16 = 0x0003;
+/// The box item at its longest: every slot in use (key, length, 16 bytes).
+pub const BOX_ITEM_MAX: usize = MAX_BOXES * (3 + 16);
+/// Store key of each host's settings ([`host_key`]: the PCs' colours, the keyboard layouts, how screen hop maps each
+/// host): an item of their own since the board had four PCs, which made the config item too long.
+pub const HOST_ITEM: u16 = 0x0004;
+/// Room for the host item at its longest (`item_roundtrip` checks it).
+pub const HOST_ITEM_MAX: usize = 192;
 /// Store key of arrangement 0's item; arrangement n's is this + n.
 pub const ARRANGEMENT_ITEM: u16 = 0x0010;
 /// An arrangement's item at its longest: its name (key, length, then the name with its own length) and every screen
@@ -42,8 +52,13 @@ pub struct Config {
     pub hotkeys: [HotkeyBinding; MAX_HOTKEYS],
     pub double_tap_ms: u16,
     pub led_brightness: u8,
-    pub color_pc1: Rgb,
-    pub color_pc2: Rgb,
+    /// Each PC's colour (`Pc::index`). PC3 and PC4 (boards from 0.21.0) share the left and the right PC LED with PC1 and
+    /// PC2.
+    pub pc_colors: [Rgb; PCS],
+    /// The rear port the KVM prefers to run from (boards from 0.21.0); None: whichever the power mux picks.
+    pub power_prefer: Option<Pc>,
+    /// What the KVM does with each switch box it has seen, by UID (link-protocol.md §12); a free slot has no UID.
+    pub boxes: [BoxSetting; MAX_BOXES],
     pub polling: Polling,
     pub power_cycle_on_switch: bool,
     pub sw_switch_allowed: bool,
@@ -158,6 +173,12 @@ impl Default for Config {
     }
 }
 
+/// A key of the host item ([`HOST_ITEM`]).
+pub fn host_key(k: u16) -> bool {
+    (key::COLOR_PC1..=key::COLOR_PC4).contains(&k)
+        || Host::ALL.iter().any(|h| k == key::layout(*h) || k == key::hop_mapping(*h) || k == key::hop_units(*h))
+}
+
 impl Config {
     pub const DEFAULT: Config = Config {
         // One entry: double Scroll Lock toggles the PC.
@@ -170,8 +191,10 @@ impl Config {
         double_tap_ms: 300,
         // Dim: at full brightness the six LEDs can draw 0.22 A of a PC port's budget (analysis.md finding 6).
         led_brightness: 32,
-        color_pc1: Rgb::new(0, 90, 255),
-        color_pc2: Rgb::new(255, 110, 0),
+        // Blue, orange, lime and turquoise (Pc::index order).
+        pc_colors: [Rgb::new(0, 90, 255), Rgb::new(255, 110, 0), Rgb::new(150, 255, 0), Rgb::new(0, 255, 170)],
+        power_prefer: None,
+        boxes: [BoxSetting::free(); MAX_BOXES],
         polling: Polling::Us125,
         power_cycle_on_switch: false,
         sw_switch_allowed: true,
@@ -299,8 +322,12 @@ impl Config {
             k if let Some(i) = key::hotkey_of(k) => ConfigValue::Hotkey(i, self.hotkeys[i as usize]),
             key::DOUBLE_TAP_MS => ConfigValue::DoubleTapMs(self.double_tap_ms),
             key::LED_BRIGHTNESS => ConfigValue::LedBrightness(self.led_brightness),
-            key::COLOR_PC1 => ConfigValue::ColorPc1(self.color_pc1),
-            key::COLOR_PC2 => ConfigValue::ColorPc2(self.color_pc2),
+            key::COLOR_PC1 => ConfigValue::ColorPc1(self.pc_colors[0]),
+            key::COLOR_PC2 => ConfigValue::ColorPc2(self.pc_colors[1]),
+            key::COLOR_PC3 => ConfigValue::ColorPc3(self.pc_colors[2]),
+            key::COLOR_PC4 => ConfigValue::ColorPc4(self.pc_colors[3]),
+            key::POWER_PREFER => ConfigValue::PowerPrefer(self.power_prefer),
+            k if let Some(i) = key::box_of(k) => ConfigValue::Box(i, self.boxes[i as usize]),
             key::PC_POLLING => ConfigValue::PcPolling(self.polling),
             key::POWER_CYCLE_ON_SWITCH => ConfigValue::PowerCycleOnSwitch(self.power_cycle_on_switch),
             k if let Some(d) = key::mode_of(k) => {
@@ -433,6 +460,7 @@ impl Config {
             ConfigValue::ArrangementName(a, _) if a as usize >= MAX_ARRANGEMENTS => {
                 return Err(ErrorCode::InvalidValue);
             }
+            ConfigValue::Box(i, _) if i as usize >= MAX_BOXES => return Err(ErrorCode::InvalidValue),
             ConfigValue::ProfileKeymap(i, k) | ConfigValue::ProfileFallback(i, k)
                 if i as usize >= MAX_PROFILES || k.is_some_and(|k| k as usize >= KEYMAPS) =>
             {
@@ -465,8 +493,24 @@ impl Config {
             }
             ConfigValue::DoubleTapMs(ms) => self.double_tap_ms = ms,
             ConfigValue::LedBrightness(b) => self.led_brightness = b,
-            ConfigValue::ColorPc1(c) => self.color_pc1 = c,
-            ConfigValue::ColorPc2(c) => self.color_pc2 = c,
+            ConfigValue::ColorPc1(c) => self.pc_colors[0] = c,
+            ConfigValue::ColorPc2(c) => self.pc_colors[1] = c,
+            ConfigValue::ColorPc3(c) => self.pc_colors[2] = c,
+            ConfigValue::ColorPc4(c) => self.pc_colors[3] = c,
+            ConfigValue::PowerPrefer(pc) => self.power_prefer = pc,
+            ConfigValue::Box(i, b) => {
+                // A free slot is stored as such; one UID has one slot (the one set now).
+                let b = if b.is_free() { BoxSetting::free() } else { b };
+                if !b.is_free() {
+                    for (j, o) in self.boxes.iter_mut().enumerate() {
+                        if j != i as usize && o.uid == b.uid {
+                            *o = BoxSetting::free();
+                        }
+                    }
+                }
+                self.boxes[i as usize] = b;
+                return Ok(ConfigValue::Box(i, b));
+            }
             ConfigValue::PcPolling(p) => self.polling = p,
             ConfigValue::PowerCycleOnSwitch(b) => self.power_cycle_on_switch = b,
             // The modes and routings are the active profile's.
@@ -524,7 +568,9 @@ impl Config {
     pub fn encode(&self, out: &mut [u8; ITEM_MAX]) -> usize {
         let mut w = Writer::new(out);
         let stored = |v: &ConfigValue| {
-            key::arrangement_of(v.key()).is_none() && !matches!(v, ConfigValue::Mode(..) | ConfigValue::Route(..))
+            key::arrangement_of(v.key()).is_none()
+                && !host_key(v.key())
+                && !matches!(v, ConfigValue::Mode(..) | ConfigValue::Route(..) | ConfigValue::Box(..))
         };
         for v in self.all().filter(stored) {
             entry(&mut w, &v);
@@ -537,7 +583,10 @@ impl Config {
     pub fn decode(item: &[u8]) -> Config {
         let mut cfg = Config::default();
         cfg.apply(item, |k| {
-            key::arrangement_of(k).is_none() && key::mode_of(k).is_none() && key::route_of(k).is_none()
+            key::arrangement_of(k).is_none()
+                && key::mode_of(k).is_none()
+                && key::route_of(k).is_none()
+                && key::box_of(k).is_none()
         });
         if !cfg.remember_profile {
             cfg.profile = 0;
@@ -555,6 +604,40 @@ impl Config {
             entry(&mut w, &ConfigValue::Screen(a, i as u8, *s));
         }
         w.len()
+    }
+
+    /// Encodes the host item. Returns its length.
+    pub fn encode_hosts(&self, out: &mut [u8; HOST_ITEM_MAX]) -> usize {
+        let mut w = Writer::new(out);
+        for v in self.all().filter(|v| host_key(v.key())) {
+            entry(&mut w, &v);
+        }
+        w.len()
+    }
+
+    /// The host item, read from flash (after the config item, whose values from before it existed it overrides).
+    pub fn restore_hosts(&mut self, item: &[u8]) {
+        self.apply(item, host_key);
+    }
+
+    /// Encodes the box item: the slots in use. Returns its length.
+    pub fn encode_boxes(&self, out: &mut [u8; BOX_ITEM_MAX]) -> usize {
+        let mut w = Writer::new(out);
+        for (i, b) in self.boxes.iter().enumerate().filter(|(_, b)| !b.is_free()) {
+            entry(&mut w, &ConfigValue::Box(i as u8, *b));
+        }
+        w.len()
+    }
+
+    /// The box item, read from flash.
+    pub fn restore_boxes(&mut self, item: &[u8]) {
+        self.boxes = [BoxSetting::free(); MAX_BOXES];
+        self.apply(item, |k| key::box_of(k).is_some());
+    }
+
+    /// The slot holding `uid`'s settings.
+    pub fn box_slot(&self, uid: &kvm_proto::ext::Uid) -> Option<u8> {
+        self.boxes.iter().position(|b| !b.is_free() && b.uid == *uid).map(|i| i as u8)
     }
 
     /// Arrangement `a`'s item, read from flash.
@@ -606,6 +689,8 @@ mod tests {
         c.set(ConfigValue::Mode(Device::Aux2, PortMode::Passthrough), Origin::Software).unwrap();
         c.set(ConfigValue::Route(Device::Aux2, Routing::Pin(Host::Pc1)), Origin::Software).unwrap();
         c.set(ConfigValue::ColorPc2(Rgb::new(9, 8, 7)), Origin::Software).unwrap();
+        c.set(ConfigValue::ColorPc4(Rgb::new(1, 2, 3)), Origin::Software).unwrap();
+        c.set(ConfigValue::PowerPrefer(Some(Pc::Pc3)), Origin::Software).unwrap();
         c.set(ConfigValue::SwSwitchAllowed(false), Origin::Software).unwrap();
         c.set(ConfigValue::Vial(VialMode::Auto), Origin::Software).unwrap();
         c.set(ConfigValue::AutoSelect(false), Origin::Software).unwrap();
@@ -670,6 +755,10 @@ mod tests {
         // Everything at its longest, with room left for what comes next.
         assert!(n + 24 <= ITEM_MAX, "item {n} bytes of {ITEM_MAX}");
         let mut d = Config::decode(&buf[..n]);
+        let mut hosts = [0xFFu8; HOST_ITEM_MAX];
+        let h = c.encode_hosts(&mut hosts);
+        assert!(h + 16 <= HOST_ITEM_MAX, "host item {h} bytes of {HOST_ITEM_MAX}");
+        d.restore_hosts(&hosts[..h]);
         // The config item holds no arrangement: each comes from its own item.
         assert_eq!(d.arrangements, [Arrangement::EMPTY; MAX_ARRANGEMENTS]);
         for a in 0..MAX_ARRANGEMENTS as u8 {

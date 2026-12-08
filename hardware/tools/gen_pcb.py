@@ -258,7 +258,7 @@ def main():
                 fp.GetField(key).SetVisible(False)
             # the symbol's BOM / placement-file exclusion goes onto the footprint (today only the Tag-Connect pads and
             # the mounting holes are excluded): a library footprint that does not carry it already otherwise disagrees
-            # with its symbol - rev 9's one footprint_symbol_mismatch in --schematic-parity was D1501, from KiCad's
+            # with its symbol - rev 9's one footprint_symbol_mismatch in --schematic-parity was D1601, from KiCad's
             # LED_SMD library, while it was still a hand-fitted part
             if key == 'exclude_from_bom':
                 fp.SetAttributes(fp.GetAttributes() | pcbnew.FP_EXCLUDE_FROM_BOM)
@@ -711,7 +711,9 @@ def main():
         cfp = fixed[cref]
         c = cfp.GetPosition()
         cx, cy = pcbnew.ToMM(c.x), pcbnew.ToMM(c.y)
+        ring_caps = globals().get('HUB_RING_CAPS', {}).get(cref, ())
         free_caps = [(r, f) for r, f in comps if block_of(r) == block_of(cref) and r.startswith('C')
+                     and r not in ring_caps
                      and {q.GetNetname() for q in f.Pads()} == {'+3V3', 'GND'}
                      and f.GetValue().lower() in ('100nf', '100n', '0.1uf')]
         for pin in sorted((p for p in cfp.Pads() if p.GetNetname() == '+3V3'), key=lambda p: int(p.GetNumber())):
@@ -722,6 +724,8 @@ def main():
             pin_half = 0.5 * (pcbnew.ToMM(pb.GetWidth()) * abs(n[0]) + pcbnew.ToMM(pb.GetHeight()) * abs(n[1]))
             vx, vy = px + n[0] * (pin_half + HUB_TIE_OUT), py + n[1] * (pin_half + HUB_TIE_OUT)
             vx, vy = round(vx / 0.05) * 0.05, round(vy / 0.05) * 0.05
+            if (cref, pin.GetNumber()) in HUB_PIN_CAPS_SKIP:
+                continue                                  # its cap stays in the ring (same mapping as the other hubs)
             if not free_caps:
                 print(f'hub cap: none left for {cref}.{pin.GetNumber()}', flush=True)
                 continue
@@ -729,8 +733,6 @@ def main():
             ref, fp = min(free_caps, key=lambda rf: math.hypot(pcbnew.ToMM(rf[1].GetPosition().x) - px,
                                                                   pcbnew.ToMM(rf[1].GetPosition().y) - py))
             free_caps.remove((ref, fp))
-            if (cref, pin.GetNumber()) in HUB_PIN_CAPS_SKIP:
-                continue                                  # its cap stays in the ring (same mapping as the other hubs)
             if fp.GetLayer() != pcbnew.B_Cu:
                 fp.Flip(fp.GetPosition(), False)
             rail = next(q for q in fp.Pads() if q.GetNetname() == '+3V3')
@@ -846,7 +848,7 @@ def place_antenna_keepout(board):
     """ANT_KEEPOUT as a board-level rule area: no tracks, vias or zone fills on any copper layer; pads and footprints
     are allowed, so the module itself does not violate it.  On the board, not in the module: a zone inside the
     footprint made the board's copy differ from the library's (DRC lib_footprint_mismatch); route.py reads both."""
-    fp = board.FindFootprintByReference('U1601')
+    fp = board.FindFootprintByReference('U1701')
     if fp is None:
         return
     x0, y0, x1, y1 = ANT_KEEPOUT
