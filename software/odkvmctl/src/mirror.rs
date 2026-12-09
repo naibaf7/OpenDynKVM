@@ -853,7 +853,7 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(crate::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -861,6 +861,37 @@ fn now_secs() -> u64 {
 pub fn format_utc(t: u64) -> String {
     let (y, mo, d, h, m, s) = civil(t);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+/// `yyyy-mm-dd hh:mm UTC`, for people (the window's backup list).
+pub fn format_minutes(t: u64) -> String {
+    let (y, mo, d, h, m, _) = civil(t);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02} UTC")
+}
+
+/// [`timestamp`] back to seconds since 1970; None if `s` isn't one.
+pub fn parse_timestamp(s: &str) -> Option<u64> {
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<u64>().ok();
+    if s.len() != 15 || s.as_bytes()[8] != b'-' {
+        return None;
+    }
+    let (y, mo, d) = (num(0..4)?, num(4..6)?, num(6..8)?);
+    let (h, m, sec) = (num(9..11)?, num(11..13)?, num(13..15)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || m > 59 || sec > 59 {
+        return None;
+    }
+    let days = days_from_civil(y as i64, mo, d);
+    u64::try_from(days).ok().map(|days| days * 86_400 + h * 3600 + m * 60 + sec)
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's days-from-civil, the inverse of [`civil`]'s).
+fn days_from_civil(y: i64, m: u64, d: u64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 /// `yyyymmdd-hhmmss`, as in the backups' file names.
@@ -967,6 +998,34 @@ pub fn list_backups() -> Vec<PathBuf> {
         .collect();
     out.sort_by(|a, b| b.cmp(a));
     out.into_iter().map(|(_, p)| p).collect()
+}
+
+/// A dated copy as the window lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub path: PathBuf,
+    /// Why it was made, and when (seconds since 1970): both from its file name.
+    pub reason: Reason,
+    pub made: Option<u64>,
+    /// The KVM it comes from; None when the file isn't a backup this version can read.
+    pub kvm: Option<KvmInfo>,
+}
+
+/// The copies `paths` names ([`list_backups`]), each read for its KVM.
+pub fn describe(paths: &[PathBuf]) -> Vec<Listed> {
+    paths
+        .iter()
+        .map(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let reason = PREFIXES
+                .iter()
+                .find(|(_, prefix)| name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('-')))
+                .map_or(Reason::Manual, |(r, _)| *r);
+            let made = file_time(p).as_deref().and_then(parse_timestamp);
+            let kvm = load_from(p).filter(Envelope::format_known).map(|e| e.kvm);
+            Listed { path: p.clone(), reason, made, kvm }
+        })
+        .collect()
 }
 
 /// Keeps the newest [`BACKUP_KEEP`] copies made on request and before firmware updates; those made before a restore
@@ -1863,6 +1922,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_file_name_time_reads_back_as_the_time_it_was_written_for() {
+        for t in [0, 951_782_400, 1_796_788_002, 4_107_542_399] {
+            assert_eq!(parse_timestamp(&timestamp(t)), Some(t), "{}", timestamp(t));
+        }
+        assert_eq!(format_minutes(1_796_788_002), "2026-12-09 03:46 UTC");
+        for bad in ["", "20261209", "20261309-010642", "2026120901-0642", "20261209-250642"] {
+            assert_eq!(parse_timestamp(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_list_reads_why_and_when_from_the_name_and_the_kvm_from_the_file() {
+        let dir = temp("describe");
+        let env = capture(&mut sim(), Source::Cli, Reason::BeforeFlash).unwrap();
+        let good = dir.join("before-flash-20261209-010642.json");
+        save_to(&good, &env).unwrap();
+        let bad = dir.join("kvm-settings-20261208-235900.json");
+        std::fs::write(&bad, b"not a backup").unwrap();
+        let listed = describe(&[good.clone(), bad.clone()]);
+        assert_eq!(listed[0].reason, Reason::BeforeFlash);
+        assert_eq!(listed[0].made, parse_timestamp("20261209-010642"));
+        assert_eq!(listed[0].kvm.as_ref(), Some(&env.kvm));
+        assert_eq!(listed[1].reason, Reason::Manual);
+        assert!(listed[1].made.is_some());
+        assert_eq!(listed[1].kvm, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

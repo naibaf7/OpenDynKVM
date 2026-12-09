@@ -13,22 +13,23 @@
 
 # OpenDynKVM
 
-An open-source USB KVM switch for two PCs that switches in under a millisecond. Each PC is permanently connected to a
+An open-source USB KVM switch for four PCs that switches in under a millisecond. Each PC is permanently connected to a
 keyboard, mouse and aux devices emulated by the KVM ("persistent emulation"), so a switch only changes where the
 reports go: no PC sees a disconnect, nothing re-enumerates, and High-Speed USB on the PC side adds about 0.1 ms of
-latency. Devices that cannot be emulated (webcams, flash drives) go straight to a PC in passthrough mode. Keyboards
-without their own remapping can be remapped on the KVM with the Vial app.
+latency. Devices that cannot be emulated (webcams, flash drives) go straight to PC1 or PC2 in passthrough mode.
+Keyboards without their own remapping can be remapped on the KVM with the Vial app.
 
-- **Back:** USB-C to PC1, USB-C to PC2, USB-C power/service port (optional power, firmware recovery).
-- **Front:** four USB-A ports, Keyboard, Mouse, Aux 1 and Aux 2 (boards before 0.19.0 have three, without Aux 1); a
-  mechanical key (tap = switch PC) with an RGB LED; status LEDs per PC and per port.
-- **Inside:** an RP2354B (USB host for the front ports, all switching logic), two AT32F405 (one High-Speed USB device per
-  PC), three USB 2.0 hubs and a 1:3 analog USB switch per front port but Aux 1, which has no passthrough.
+- **Back:** four USB-C ports, PC1, PC3, PC4 and PC2 from left to right. Any PC that is on powers the KVM. PC4's port is
+  also the recovery port, and PC3 / PC4 take a video switch box instead of a PC.
+- **Front:** four USB-A ports, Keyboard, Mouse, Aux 1 and Aux 2; a mechanical key (tap = switch PC) with an RGB LED;
+  status LEDs for the PCs and per port.
+- **Inside:** an RP2354B (USB host for the front ports, all switching logic), two AT32F405 (each a High-Speed USB
+  device to PC1 or PC2 and a Full-Speed one to PC3 or PC4), three USB 2.0 hubs, a 1:3 analog USB switch per front port
+  but Aux 1, which has no passthrough, and an optional ESP32 Bluetooth module.
 
-**Status (2026-11-14):** the first boards, hardware 0.12.0, run firmware 0.1.19. Hardware 0.19.0, with the fixes from
-their bring-up, a fourth front port and the ESP32-MINI-1 module (2026-11-25), is designed but not ordered yet; one
-firmware serves both. What has been verified on a board and what has not:
-[DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status).
+**Status (2026-12-09):** hardware 0.21.0, with four PCs, is designed and routed, not ordered yet. The one board built
+so far is a 0.12.0 (two PCs, a PWR/SERVICE port, three front ports, no Bluetooth module); firmware 0.1.68 serves both.
+What has been verified on a board and what has not: [DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status).
 
 **Video switch boxes:** two 3:1 boxes switch the monitor along with the KVM, one for Type A and one for Type B video
 ports: three PC inputs, one monitor output, chained to the KVM over USB-C ([link-protocol.md](link-protocol.md)), or
@@ -55,10 +56,10 @@ used standalone from a PC over USB. Their boards are designed and routed, not or
 
 There are no boards for sale. The board is ordered assembled from JLCPCB with the files in [`hardware/`](hardware/):
 [hardware/jlcpcb.md](hardware/jlcpcb.md) lists every setting of the quote form. Only the MX key switch is plugged into
-its socket by hand. The Bluetooth module is optional (boards from 0.16.0): a BOM without it is included. A board
-without it can use a small ESP32-C3 board with a USB port (the chip's own, as most have) on a front port instead: the
-KVM programs it with the module's firmware when it is new or erased, and that port then serves the wireless hosts
-rather than a PC ([software.md §4.13](software.md)).
+its socket by hand. The Bluetooth module is optional: a BOM without it is included. A board without it (and the
+0.12.0 board, which has none) can use a small ESP32-C3 board with a USB port (the chip's own, as most have) on a front
+port instead: the KVM programs it with the module's firmware when it is new or erased, and that port then serves the
+wireless hosts rather than a PC ([software.md §4.13](software.md)).
 
 A 3D-printable case (a tray, a lid with the logo, four spacers and four M3 screws) is in
 [`hardware/case/`](hardware/case/), with how to print and assemble it, along with one case that fits both switch
@@ -68,24 +69,26 @@ boxes.
 
 The chips arrive blank. A USB-C cable is all it takes ([design.md §10](design.md)):
 
-1. Connect a computer to the **PWR/SERVICE** port. A blank RP2354B starts its ROM bootloader and an `RP2350` drive
-   appears. (On a board that has firmware, hold the pinhole button while plugging in.)
+1. Connect a computer to **PC4**'s port, the third from the left, with nothing else plugged in. A blank RP2354B starts
+   its ROM bootloader and an `RP2350` drive appears. (On a board that has firmware, hold the pinhole button while
+   plugging in. On a 0.12.0 board the port for this is PWR/SERVICE, the middle one.)
 2. In the app's *Firmware* page, *Set up* (or `odkvmctl update`): it recognises the new board and installs the shipped
    `kvm-first.uf2`. By hand: copy `kvm-first.uf2` (from a release, or built with `cargo xtask dist`) onto the drive.
    The RP2354B restarts with the firmware.
 3. It programs both AT32F405s over their SPI links: a few seconds, during which the PC-side hubs are held in reset.
 4. The **self-test** runs: one white LED walks along the chain, then for 5 s each LED shows its result, green = passed,
-   blinking red = failed (PC LEDs: that PC's link, hub and AT32F405; port LEDs: the port's power switch; key LED: Hub-0
-   and the power readings). `odkvmctl status` shows failures in words.
-5. Connect PC1 and PC2 to the rear USB-C ports and the devices to the front. Either PC's port can power the KVM, but a
-   USB 2.0 port (500 mA) is not enough; a USB-C charger on PWR/SERVICE covers everything ([design.md §6](design.md)).
+   blinking red = failed (PC LEDs: that side's links, hub, AT32F405 and CC controller; port LEDs: the port's power
+   switch; key LED: Hub-0 and the power readings). `odkvmctl status` shows failures in words.
+5. Connect the PCs to the rear USB-C ports and the devices to the front. Any PC's port can power the KVM, but a USB 2.0
+   port (500 mA) is not enough; a USB-C charger on any rear port covers everything, in place of a PC
+   ([design.md §6](design.md)).
 
-**Firmware updates** later come from either PC: the *Firmware* page's *Install*, or `odkvmctl update` (both take the
+**Firmware updates** later come from any PC: the *Firmware* page's *Install*, or `odkvmctl update` (both take the
 firmware shipped with the app unless given a file or a release's folder), then press the KVM's key when its LED pulses
 white. The new image runs on trial and the old one comes back by itself if it fails; the AT32F405s are reprogrammed
-automatically when their image changed. A board whose firmware doesn't come up takes the same over PWR/SERVICE: the
-pinhole held while plugging in (or `odkvmctl reboot bootloader`), then *Install* on the page's bootloader card, or
-`odkvmctl update` with no KVM on a PC port; or copy `kvm-rp2354.uf2` onto the drive by hand.
+automatically when their image changed. A board whose firmware doesn't come up takes the same over PC4's port (0.12.0:
+PWR/SERVICE): the pinhole held while plugging in (or `odkvmctl reboot bootloader`), then *Install* on the page's
+bootloader card, or `odkvmctl update` with no KVM on a PC port; or copy `kvm-rp2354.uf2` onto the drive by hand.
 
 The app and the firmware go together: a KVM whose firmware is another version than the app's gets only the update
 (every page says so, the Firmware page installs the firmware that came with the app, and `odkvmctl` refuses every
@@ -93,7 +96,7 @@ command but `update`).
 
 ### Install the host software
 
-`opendyn-kvm` (window and tray icon) and `odkvmctl` (command line) control the KVM from either PC.
+`opendyn-kvm` (window and tray icon) and `odkvmctl` (command line) control the KVM from any PC.
 
 - **Windows:** run `OpenDynKVM-Setup-<version>.exe`. It installs for the current user, without administrator rights,
   to `%LOCALAPPDATA%\Programs\OpenDynKVM` (both programs are there), with a Start menu entry and an uninstaller under
@@ -127,26 +130,27 @@ Windows needs no drivers.
 
 ## Using the KVM
 
-- **Switch PCs:** tap the key on the KVM, double-tap Scroll Lock (the default hotkey, invisible to both PCs), or
-  `odkvmctl switch pc1|pc2|toggle`. Keys held during a switch are released on the old PC and stay hidden on the new one
+- **Switch PCs:** tap the key on the KVM, double-tap Scroll Lock (the default hotkey, invisible to every PC), or
+  `odkvmctl switch pc1|pc2|pc3|pc4|toggle|next|prev` (toggle: back to the PC active before; next / previous: the rear
+  panel's order, PC1, PC3, PC4, PC2). Keys held during a switch are released on the old PC and stay hidden on the new one
   until you let go.
 - **Hotkeys:** a list of up to 16, each an action and its hotkey, on the GUI's Keyboard page (**Add hotkey**, the
   action, the hotkey, **Apply**; × removes one) or with `odkvmctl hotkey`. Out of the box there is one: double-tap
-  Scroll Lock toggles the PC. Actions: toggle PC, next / previous host (PC1, PC2, then the Bluetooth hosts that are
-  connected), select a host (PC1, PC2, Bluetooth host 1–4), next / previous profile, select a profile (0–7), cycle the
-  Aux 2 port's mode. On the command line: `odkvmctl hotkey add select-pc1 ctrl+alt+1`, `odkvmctl hotkey` lists them,
+  Scroll Lock toggles the PC. Actions: toggle PC (back to the one active before), next / previous host (the rear
+  panel's order PC1, PC3, PC4, PC2, then the Bluetooth hosts that are connected), select a host (PC1–PC4, Bluetooth host
+  1–4), next / previous profile, select a profile (0–7), cycle the Aux 2 port's mode. On the command line: `odkvmctl hotkey add select-pc1 ctrl+alt+1`, `odkvmctl hotkey` lists them,
   `odkvmctl hotkey set 2 none`, `odkvmctl hotkey remove 2`. Or press a hotkey instead of typing it: `learn` in place of
   it, or **Learn** on the Keyboard page, then the hotkey on the KVM's keyboard within 10 s. The KVM itself reads the
-  keys, so it learns exactly what it will recognise, and they reach neither PC meanwhile (Alt+F4 closes nothing). It
+  keys, so it learns exactly what it will recognise, and they reach no PC meanwhile (Alt+F4 closes nothing). It
   works from the active PC, with a keyboard in Auto, Normalized or Mirrored mode; one in Passthrough goes straight to
   the PC, so no hotkey works on it.
-- **Profiles:** up to eight. A profile sets every device's mode and where its input goes, all at once: the three
-  front ports' and the paired Bluetooth devices'. A long press (1 s) on the KVM's key selects the next one. The KVM powers up in profile 0, as it loses power only when both PCs are off; `odkvmctl config set
+- **Profiles:** up to eight. A profile sets every device's mode and where its input goes, all at once: the four
+  front ports' and the paired Bluetooth devices'. A long press (1 s) on the KVM's key selects the next one. The KVM powers up in profile 0, as it loses power only when every PC is off; `odkvmctl config set
   remember-profile on` makes it power up in the profile last active. Out of the box, profile 0 *work* runs every port
   in auto (emulated, instant switching) and profile 1 *gaming* runs every port in passthrough (the real devices, about
   1 s per switch). `odkvmctl profile` lists them,
   `odkvmctl profile next|1|gaming` selects one, `odkvmctl profile 1 name games` renames it,
-  `odkvmctl profile 1 mouse mirrored` changes a mode, `odkvmctl profile 1 other passthrough pc2` a mode and where it
+  `odkvmctl profile 1 mouse mirrored` changes a mode, `odkvmctl profile 1 aux2 passthrough pc2` a mode and where it
   goes, and `odkvmctl config set profiles 1-8` sets how many are in use. The GUI has them on the Ports page (a tab per
   profile, a row per device with its mode and where its input goes) and in the sidebar. In passthrough the KVM can't see the keyboard, so the hotkey
   doesn't switch there: use the key or the software.
@@ -187,7 +191,7 @@ Windows needs no drivers.
   companion `kvm-settings.json` next to `settings.json`, and a timestamped copy in its `backups/` folder (the newest ten
   are kept). `odkvmctl restore [<backup>]` reads the backup, shows what it would change, and applies it again — with an
   automatic pre-restore backup first. Bluetooth pairings are never part of this: only the KVM's own configuration.
-- **Software control:** switching and configuration from software can be turned off, from either PC
+- **Software control:** switching and configuration from software can be turned off, from any PC
   (`odkvmctl config set software-switching|software-config off`, or Settings → Software control, after an "are you
   sure"). Turning one back on needs the key on the KVM: ask for it (`… on`, or tick it in the GUI), then tap the key
   within 30 s while its LED pulses white; or hold the key while powering the KVM up, which turns both back on.
@@ -207,7 +211,8 @@ Windows needs no drivers.
 
 The LED colours are described in [design.md §7](design.md).
 
-**Key blinking red:** a part of the KVM doesn't work. The PC LEDs show which side; `odkvmctl status` (or the GUI)
+**Key blinking red:** a part of the KVM doesn't work. The PC LEDs show which side (left: PC1 and PC3, right: PC2 and
+PC4); `odkvmctl status` (or the GUI)
 says what, and `odkvmctl diag` shows the readings behind it. If it says the KVM gave up programming a PC-side chip (it
 stops after 5 failed attempts in a row, so as not to reprogram it at every power-up), try again with `odkvmctl reboot
 at32-retry`, the GUI's "Try again" on the Firmware page, or by holding the key while plugging the KVM in. A Bluetooth
@@ -220,10 +225,10 @@ passes through the KVM.
 
 1. Turn DDC/CI on in each monitor's own menu.
 2. In `opendyn-kvm`, **Displays** lists the monitors that answer, with the input each shows now. For each monitor,
-   choose the input that shows PC1 and the one that shows PC2. "Use current" takes the input the monitor shows now (for
-   this PC); "Show PC1" / "Show PC2" tries one. Inputs the monitor doesn't list can be typed in hex.
-3. Then choose, for each of the KVM's profiles, what the monitor does: **follows the KVM**, **stays on PC1**, **stays on
-   PC2**, or **not switched**. For example: in *work* both monitors follow, in *gaming* the left one stays on the
+   choose the input that shows each PC. "Use current" takes the input the monitor shows now (for this PC); "Show PC1"
+   (and so on) tries one. Inputs the monitor doesn't list can be typed in hex.
+3. Then choose, for each of the KVM's profiles, what the monitor does: **follows the KVM**, **stays on** one PC, or
+   **not switched**. For example: in *work* both monitors follow, in *gaming* the left one stays on the
    gaming PC and the right one is left alone.
    With the Bluetooth module, each paired host can have an input too (optional), for a laptop or tablet wired to the
    monitor as well: a monitor that follows the KVM shows it while that host has the keyboard and mouse. A host without
@@ -233,13 +238,13 @@ passes through the KVM.
    (`~/.config/opendyn-kvm/settings.json`, `%APPDATA%\OpenDynKVM\settings.json`) and works while `opendyn-kvm` runs,
    in the window or the tray. A monitor set up before profiles follows the KVM in every profile.
 
-The KVM tells **both** PCs about every switch and change of profile, so **set each monitor up on one PC** if you can.
-The two PCs don't share these settings: a monitor set up on both gets every command twice (some monitors blank for a
+The KVM tells **every** PC about every switch and change of profile, so **set each monitor up on one PC** if you can.
+The PCs don't share these settings: a monitor set up on two gets every command twice (some monitors blank for a
 moment, or don't answer the second one while they switch), and if the two set-ups differ it follows neither.
 
-One PC is enough when that PC still reaches the monitor while the monitor shows the other PC. Most monitors answer
-DDC/CI on every connected input; some only on the one they show. To tell, use "Show PC1" / "Show PC2" to switch the
-monitor away from this PC and back. If it doesn't come back, set it up the same way on both PCs (each then switches it
+One PC is enough when that PC still reaches the monitor while the monitor shows another PC. Most monitors answer
+DDC/CI on every connected input; some only on the one they show. To tell, use "Show PC…" to switch the monitor away
+from this PC and back. If it doesn't come back, set it up the same way on every PC wired to it (each then switches it
 away from itself), or switch it with the monitor's own button. A monitor connected to only one PC can always be switched
 from that PC.
 
@@ -252,17 +257,17 @@ docks or adapters (USB display adapters, some HDMI adapters) can't be reached; a
 ### Screen hop: one mouse across all the screens
 
 With screen hop the KVM moves the pointer itself, across the screens as they stand on the desk, and switches to another
-computer (keyboard and all) when you push the pointer across an edge onto one of its screens: the other PC, or a host
+computer (keyboard and all) when you push the pointer across an edge onto one of its screens: another PC, or a host
 paired with the Bluetooth module. No software is needed on any of them; the KVM's mouse gets an absolute pointer for
 it.
 
-1. In the GUI's *Screen hop* page, turn on **Absolute pointer** (`odkvmctl config set abs-pointer on`). Both PCs
+1. In the GUI's *Screen hop* page, turn on **Absolute pointer** (`odkvmctl config set abs-pointer on`). The PCs
    reconnect the KVM's devices once.
 2. Arrange the screens: on each PC, *Detect this computer's screens* (`odkvmctl screens detect`) puts its screens in
    with their resolution, scaling and place in its display settings; then drag them where they stand. Or add them by
    hand (`odkvmctl config set arrangement0-screen0 "pc1 2560x1440 at 0,0"`); a paired host's screens always are
    (`host1 2388x1668 200% at 2560,0`).
-   A monitor cabled to both PCs appears for each of them. On the PC that doesn't show it, untick **Screen hop goes
+   A monitor cabled to two PCs appears for each of them. On the PC that doesn't show it, untick **Screen hop goes
    onto it** and lay it on the other PC's screen: the pointer then passes to the other PC there, and its own PC still
    counts it, so the pointer lands in the right place on that PC's other screens. When a PC's display settings
    change, the page says so; detect its screens again (screens already there keep their place).
@@ -289,7 +294,7 @@ there (it tells the KVM where the cursor came to rest). `odkvmctl screens` shows
 - **A keyboard with Vial or VIA of its own** keeps its keymap in the keyboard: set its port to `passthrough`, configure
   it with its app, and set the port back to `auto`. The remapped keys reach the KVM as normal key presses.
 - **Any other keyboard** can be remapped on the KVM:
-  1. `odkvmctl config set vial auto` (or "Vial interface: Auto" in the GUI). Both PCs detect the KVM again, about 1 s.
+  1. `odkvmctl config set vial auto` (or "Vial interface: Auto" in the GUI). The PCs detect the KVM again, about 1 s.
      `auto` shows the interface only while no mirrored device needs its USB endpoint; `on` keeps it always.
   2. Open the [Vial](https://get.vial.today) app (desktop, or vial.rocks in a Chromium browser) and pick "OpenDynKVM".
      Choose ANSI or ISO under Layout (the KVM keeps it), and the language your computer types in under Vial's
@@ -307,16 +312,18 @@ there (it tells the KVM where the cursor came to rest). `odkvmctl screens` shows
 
 ## Known issues
 
-Board faults with a workaround are listed in [hardware/errata.md](hardware/errata.md). The 0.12 board has three:
-- **E1:** D+/D− are crossed between the RP2354B and Hub-0, and the firmware swaps them back. Fixed in copper since the
-  0.15.0 design.
+Board faults with a workaround are listed in [hardware/errata.md](hardware/errata.md). The 0.12.0 board has four, all
+fixed in the 0.21.0 design:
+- **E1:** D+/D− are crossed between the RP2354B and Hub-0, and the firmware swaps them back.
 - **E2:** the `RP2350` drive appears on PWR/SERVICE only with `SVC_SEL` held high by hand (R510 bridged, or replaced
-  by 10k), because R510's 100k loses to the RP2350's pad pull-down. Updates over a PC port don't need it. Fixed in
-  the 0.17.0 design.
-- **E3:** the five side LEDs shine into the board instead of out of the front edge. Fixed in the 0.17.0 design.
+  by 10k), because R510's 100k loses to the RP2350's pad pull-down. Updates over a PC port don't need it.
+- **E3:** the five side LEDs shine into the board instead of out of the front edge.
+- **E4:** a USB-A port whose 5 V is already on, hot-plugged into PC1 or PC2 through an A-to-C cable, can spike the
+  LM66200 power OR past its rating. Prefer USB-C to USB-C cables to the PCs.
 
 Bluetooth works on the first board with an ESP32-C3 board on a front port (pairing, switching, screen hop onto a
-wireless host). Not yet tried on a board: the Bluetooth module on the board, standby with remote wakeup, switching
+wireless host). Not yet tried on a board: anything of 0.21.0 (PC3 / PC4, the power muxes, the Bluetooth module on the
+board, the switch boxes), standby with remote wakeup, switching
 monitor inputs over DDC/CI, and the AT32F405 recovery paths; the full list is in
 [DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status). The Windows installer and the Linux packages are not signed yet.
 

@@ -1393,15 +1393,15 @@ cli-restore-choose = Hvilken?
 cli-update-backup = Innstillingene før oppdateringen: { $file }
 cli-update-no-backup = Ingen kopi av innstillingene før oppdateringen: { $reason }
 backup-title = Sikkerhetskopier av innstillingene til KVM-en
-backup-note = En lesbar kopi av alt KVM-en tar vare på: profiler, hurtigtaster, tastaturoppsett og makroer, skjermhopp, kalibreringen av enhetene. Ta vare på en for å få alt tilbake etter en tilbakestilling eller på et annet kort. Bluetooth-paringer er ikke med. En kopi tas også før hver fastvareoppdatering og hver gjenoppretting.
+backup-note = En kopi av alt KVM-en tar vare på: profiler, hurtigtaster, tastaturoppsett og makroer, skjermhopp, kalibreringen av enhetene. Den henter alt tilbake etter en tilbakestilling, eller på et annet kort. Bluetooth-paringer er ikke med.
 backup-now = Ta sikkerhetskopi nå
-backup-to-folder = Ta sikkerhetskopi til en mappe…
+backup-to-folder = Lagre en kopi et annet sted…
 backup-sim-not-written = Den simulerte KVM-en: ingenting skrevet. Ta sikkerhetskopi til en mappe for å beholde innstillingene.
-backup-written = Skrevet: { $files }
+backup-written = Lagret som { $files }
 backup-not-written = Sikkerhetskopien kunne ikke skrives: { $reason }
-backup-restore = Gjenopprett
-backup-none = Ingen sikkerhetskopier ennå.
-backup-open = Åpne en sikkerhetskopi…
+backup-restore = Gjenopprett en sikkerhetskopi
+backup-none = Ingen sikkerhetskopier ennå: «Ta sikkerhetskopi nå» lager den første.
+backup-open = Gjenopprett fra en fil…
 backup-unreadable = Denne filen er ikke en sikkerhetskopi av innstillingene til KVM-en, eller den er skadet.
 backup-format = Denne sikkerhetskopien har format { $format }, som denne versjonen ikke kan lese. Ingenting ble gjenopprettet.
 backup-no-kvm = Denne sikkerhetskopien sier ikke hvilken KVM den kommer fra. Ingenting ble gjenopprettet.
@@ -1411,7 +1411,7 @@ backup-reason-manual = På forespørsel
 backup-reason-before-restore = Før en gjenoppretting
 backup-reason-before-flash = Før en fastvareoppdatering
 backup-other-kvm = Den kommer fra en annen KVM (serienummer { $serial }): greit etter et kortbytte, men bekreft først.
-backup-confirm = Den er for denne KVM-en
+backup-confirm = Gjenopprett den på denne KVM-en likevel
 backup-nothing = Å gjenopprette den ville ikke endre noe.
 backup-diff = { $count ->
     [one] Å gjenopprette den endrer én ting:
@@ -1437,7 +1437,32 @@ backup-diff-entries = { $count } i bruk
 backup-diff-device = { $axes } kalibrerte akser, { $overrides } overstyrte felt
 backup-diff-other-device = en annen enhet, eller ingen
 backup-locked = Konfigurasjon fra programvare er slått av: slå den på igjen ovenfor for å gjenopprette.
-backup-restore-it = Gjenopprett denne sikkerhetskopien
+backup-restore-it = Gjenopprett
+backup-auto = En sikkerhetskopi tas også av seg selv før hver fastvareoppdatering og hver gjenoppretting.
+backup-done = Sikkerhetskopi tatt.
+backup-col-made = Laget
+backup-col-why = Hvorfor
+backup-col-firmware = Fastvare
+backup-age-now = akkurat nå
+backup-age-minutes = { $count ->
+    [one] for ett minutt siden
+   *[other] for { $count } minutter siden
+}
+backup-age-hours = { $count ->
+    [one] for en time siden
+   *[other] for { $count } timer siden
+}
+backup-age-days = { $count ->
+    [one] for en dag siden
+   *[other] for { $count } dager siden
+}
+backup-age-unknown = ukjent dato
+backup-other-kvm-short = en annen KVM
+backup-unreadable-short = kan ikke leses
+backup-picked = { $why }, { $when }
+backup-picked-made = Laget { $date } på { $computer }, med fastvare { $fw } på maskinvare { $board }.
+backup-restore-first = De nåværende innstillingene sikkerhetskopieres først, så dette kan angres.
+backup-undo = For å angre, gjenopprett den nyeste «{ $why }»-kopien i listen.
 backup-restoring = Gjenoppretter…
 backup-waiting = KVM-en venter på knappen sin: trykk på den for å bekrefte.
 backup-restored = Gjenopprettet: { $count } endret, { $skipped } utelatt.

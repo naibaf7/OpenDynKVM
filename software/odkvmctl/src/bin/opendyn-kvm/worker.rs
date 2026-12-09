@@ -298,6 +298,9 @@ pub struct Finished {
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 const REFRESH: Duration = Duration::from_millis(1000);
+/// In a browser: how long the KVM may take to come back after its firmware was installed.
+#[cfg(target_arch = "wasm32")]
+const RESTART_WAIT: Duration = Duration::from_secs(60);
 /// How often the boot ROMs on USB are looked for while no KVM answers.
 const BOOT_SCAN: Duration = Duration::from_secs(1);
 const RECONNECT: Duration = Duration::from_secs(2);
@@ -1348,6 +1351,9 @@ pub fn spawn_web(shared: Arc<Mutex<Shared>>, rx: Receiver<UiCmd>, wake: Wake) {
     // own frames on top of it overflow the browser's 1 MB stack. While a real KVM is in use it waits, as it was.
     let mut c = Client::connect(true).expect("the simulator is always there");
     connected(&c, &shared);
+    // The page's release, for the Firmware page (`firmware::web`), meanwhile.
+    let fetched = wake.clone();
+    wasm_bindgen_futures::spawn_local(async move { firmware::web::load(|| fetched()).await });
     wasm_bindgen_futures::spawn_local(async move {
         let mut parked: Option<Client> = None;
         // A KVM this page was given before takes the simulator's place once the browser has said so.
@@ -1417,6 +1423,38 @@ pub fn spawn_web(shared: Arc<Mutex<Shared>>, rx: Receiver<UiCmd>, wake: Wake) {
                     Ok(None) => {}
                     Err(()) => lost = true,
                 }
+            }
+            // The KVM restarts after its firmware was installed: it is taken again once it is back (the browser
+            // keeps its permission), so that the module's turn and the end of the update follow as on a computer.
+            let restarting = lost && shared.lock().unwrap().expected.is_some_and(|e| e.restart);
+            if restarting && let Some(sim) = parked.take() {
+                // Meanwhile the simulator holds the place (unseen), the lost KVM closed.
+                drop(std::mem::replace(&mut c, sim));
+                {
+                    let mut s = shared.lock().unwrap();
+                    if let Some(e) = s.expected.as_mut() {
+                        e.restart = false;
+                    }
+                    s.device = None;
+                    s.link = None;
+                    s.snap = None;
+                }
+                wake();
+                let until = Instant::now() + RESTART_WAIT;
+                let mut back = None;
+                while back.is_none() && Instant::now() < until {
+                    odkvmctl::webio::sleep(Duration::from_millis(500)).await;
+                    back = odkvmctl::webio::granted().await;
+                }
+                match back {
+                    Some(t) => parked = Some(std::mem::replace(&mut c, Client::new(t))),
+                    None => shared.lock().unwrap().error = Some(fl!("web-kvm-gone")),
+                }
+                connected(&c, &shared);
+                seen = Seen::default();
+                next_refresh = Instant::now();
+                wake();
+                continue;
             }
             if lost && let Some(sim) = parked.take() {
                 // The KVM went (unplugged, out of range): the simulator again, and a line saying why.

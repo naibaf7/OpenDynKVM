@@ -55,6 +55,8 @@ opt-level = "s"
 # reads it): the controller's ACL buffers are one pool of credits for every connection. Upstream gives each connection
 # the whole count, so with several hosts connected the module could hand the controller more packets than it holds; a
 # connection whose credits then never came back held up the stack's one send queue, and with it every host (three hosts,
-# 2026-11-24).
+# 2026-11-24). And since 0.1.69 (connection.rs, gatt.rs, host.rs): a failed `LE Connection Update Complete` goes to the
+# connection as `ConnectionParamsFailed`, and `Connection::request_connection_params_l2cap` asks over L2CAP alone (an
+# ESP32's 4.2 controller reports a host's refusal only there, after trouble-host's own fallback had its chance).
 [patch.crates-io]
 trouble-host = { path = "trouble-host" }

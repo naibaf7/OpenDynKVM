@@ -502,6 +502,8 @@ pub struct Engine {
     ports: [PortSlot; PORTS],
     presentation: Presentation,
     desc: Vec<u8, { kvm_proto::descset::MAX_LEN }>,
+    /// CRC-32 of `desc`, which the firmware compares with every status of an AT32F405 (ten a second each).
+    desc_crc: u32,
     out: Deque<Output, OUTPUT_QUEUE>,
     power: PowerInfo,
     info: Info,
@@ -659,6 +661,8 @@ impl Engine {
             ports: [const { PortSlot::new() }; PORTS],
             presentation: Presentation::EMPTY,
             desc: Vec::new(),
+            // The CRC-32 of nothing.
+            desc_crc: 0,
             out: Deque::new(),
             power: PowerInfo::NONE,
             info: Info { proto: 0, rp_fw: 0, at_fw: [0; 2], hw: 0, serial: [0; 8], caps: 0, bt_fw: 0 },
@@ -721,7 +725,7 @@ impl Engine {
     }
 
     pub fn descriptor_crc(&self) -> u32 {
-        crc32(&self.desc)
+        self.desc_crc
     }
 
     pub fn presentation(&self) -> &Presentation {
@@ -1392,6 +1396,7 @@ impl Engine {
             let changed = self.desc.as_slice() != &buf[..n];
             self.desc.clear();
             let _ = self.desc.extend_from_slice(&buf[..n]);
+            self.desc_crc = crc32(&self.desc);
             if pres.vial.is_none() {
                 // Without the interface no app can be talking to it: start locked when it comes back.
                 self.vial.lock();
@@ -6700,6 +6705,19 @@ mod tests {
     }
 
     // ── Screen hop (software.md §4.14) ──────────────────────────────────────
+
+    #[test]
+    fn the_descriptor_crc_follows_the_descriptor_set() {
+        assert_eq!(Engine::empty().descriptor_crc(), crc32(&[]));
+        let mut e = engine();
+        assert!(!e.descriptor_set().is_empty());
+        assert_eq!(e.descriptor_crc(), crc32(e.descriptor_set()));
+        // Another presentation: the absolute pointer adds report IDs to the mouse.
+        let before = e.descriptor_crc();
+        e.set_config(ConfigValue::AbsPointer(true), Origin::Software).unwrap();
+        assert_ne!(e.descriptor_crc(), before);
+        assert_eq!(e.descriptor_crc(), crc32(e.descriptor_set()));
+    }
 
     /// Both PCs connected, a normalized mouse, the absolute pointer, screen hop on in the active profile with flat
     /// acceleration and a 50-pixel push, and a 1920×1080 screen of each PC, PC2's to the right.

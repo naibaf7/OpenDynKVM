@@ -26,7 +26,7 @@ X0, Y0, W, H = 100.0, 100.0, 70.0, 64.0
 X1, Y1 = X0 + W, Y0 + H
 EDGE_MIN = 1.0
 GAP = 0.35
-HW_VERSION = '0.1.0'
+HW_VERSION = '0.2.0'
 VERSION_AT = (159.6, 118.0)   # 2026-12-03: 1.5 mm south (was 116.5), off PC C's video ESD row; from (166.5, 116.5) on 2026-12-02 (Type A's PC C HPD FET); free on both boxes
 
 # -- shared south-edge / east-side geometry -------------------------------------------------
@@ -255,6 +255,11 @@ class BoardLib:
                          lcsc='C485916', mpn='TPS2121RUXR')
         cin = [self.C('1uF', 'VBUS_A'), self.C('1uF', 'VBUS_B')]
         # the four divider taps: tap -> (to the input, to GND); defined in this order so the references stay R201 ... R208
+        # PR1 also goes to the AT32's PA3 (ADC1_IN3, AT32_PINS, 2026-12-09): Port A's VBUS for its USB device, which keeps
+        # its D+ pull-up off while the PC gives no 5 V (USB 2.0 7.1.5.1).  Without that the pull-up fed VBUS_A through the
+        # USBLC6's D+ diode (about 2.45 V into these dividers) and drove D+ of a PC that was off.  The tap, not a divider of
+        # its own: no part, and 1.56 V at 5 V against VREF 1.06 V is the margin the TPS2121 had anyway; the pin's leakage
+        # (1 uA) moves it by 7 mV, and an FT pin takes 1.56 V with the AT32 unpowered.
         taps = {'PR1': (self.R('22k', 'VBUS_A', 'PR1'),          # PR1 = VBUS_A x 10/32
                         self.R('10k', 'PR1', 'GND')),
                 'CP2': (self.R('33k', 'VBUS_B', 'CP2'),          # CP2 = VBUS_B x 12/45: >= VREF from 4.12 V
@@ -522,16 +527,17 @@ U601_POS = (158.0, 129.5, 270)      # AT32F405
 #   OTGHS1_R / D- / D+ (25 / 26 / 27)  Port A, a device (2026-12-08: the USB-C Port A straight, no switch)
 #   PA11 / PA12 (32 / 33)  OTGFS1 D- / D+: Port B, the host for the box behind
 #   PA13 / PA14 SWDIO / SWCLK, PA9 USART1_TX = DBG_TX (the log; on the Tag-Connect's pin 6)
+#   PA3 (13)  PR1, the TPS2121's VBUS_A tap (x 10/32) on ADC1_IN3: Port A's VBUS sense (2026-12-09, power_path)
 #   PA1 MUX_EN, PA7 LED_DATA (the LED's bit stream; SPI1_MOSI if wanted)
 #   PB0 / PB1 / PB2 / PF6  MUX1_AB_SEL / MUX1_SB_SEL / MUX2_AB_SEL / MUX2_SB_SEL
 #   PB12 / PB13 FAULT_A / FAULT_B, PC13 BUTTON, PC14 BOARD_ID (10k to GND on Type B, to +3V3 on Type A)
-# Free on both since 2026-12-08: PA2 / PA3 (LINK_TX / RX, the RS-485's USART2) and PB5 (BUS_SEL); PA10, PF7, PC15.  The
+# Free on both since 2026-12-08: PA2 (LINK_TX, the RS-485's USART2) and PB5 (BUS_SEL); PA10, PF7, PC15.  The
 # boards' own roles: Type B PA0 COM_HPD, PA4 RD_PRSNT_N; Type A PA0 MON_HPD, PA4-PA6 the PCs' HPD, PA15 RD_HPD, the
 # I2C pins (PB6/PB7, PB10/PB3, PA8/PB4) for the PCs' DDC and PB8/PB9 for the monitor's.  Every pin but PC14 / PC15 /
 # PF0 / PF1 is 5 V tolerant (FT / FTa / FTf).
 AT32_PINS = {'1': '+3V3', '28': '+3V3', '48': '+3V3', '9': '+3V3', '8': 'GND', '23': 'GND', '47': 'GND',
              '7': 'NRST', '44': 'BOOT0', '2': 'BUTTON', '3': 'BOARD_ID', '5': 'XI', '6': 'XO',
-             '11': 'MUX_EN', '17': 'LED_DATA',
+             '11': 'MUX_EN', '13': 'PR1', '17': 'LED_DATA',
              '18': 'MUX1_AB_SEL', '19': 'MUX1_SB_SEL', '20': 'MUX2_AB_SEL', '35': 'MUX2_SB_SEL',
              '22': 'FAULT_A', '24': 'FAULT_B', '30': 'DBG_TX', '34': 'SWDIO', '37': 'SWCLK',
              '25': 'OTGHS1_R', '26': 'USB_A_DM', '27': 'USB_A_DP', '32': 'USB_B_DM', '33': 'USB_B_DP'}

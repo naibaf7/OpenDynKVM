@@ -9,7 +9,7 @@
 //!   control transfers only. Bulk over EPX, which stops on the device's NAK (`NAK_POLL.STOP_EPX_ON_NAK`), left control
 //!   transfers failing after it on the first dongle (2026-11-14).
 //! - **Low-speed devices behind Hub-0** get the `PRE` preamble (`SIE_CTRL.PREAMBLE_EN`, `ADDR_ENDPn.INTEP_PREAMBLE`).
-//! - **D+/D− polarity** (hardware/errata.md E1): boards 0.8–0.12 cross the pair between the RP2354B and Hub-0, so the
+//! - **D+/D− polarity** (hardware/errata.md E1): the 0.12.0 board crosses the pair between the RP2354B and Hub-0, so the
 //!   PHY swaps it back (`USB_MUXING.SWAP_DPDM`). The root port works out which board it is on: see [`CROSSED_AT_START`].
 //!
 //! Host-mode DPRAM layout: setup packet 0x000, slot n control 0x008 + 8(n−1), EPX buffer control 0x080, slot n buffer
@@ -299,7 +299,7 @@ async fn epx(
     Ok(n)
 }
 
-/// Errata E1 (hardware/errata.md): on boards 0.8–0.12 the service switch U601 crosses D+ and D− between the RP2354B
+/// Errata E1 (hardware/errata.md): on the 0.12.0 board the service switch U601 crosses D+ and D− between the RP2354B
 /// and Hub-0, while its path to the PWR/SERVICE port is straight. So host mode starts with the PHY swapping the pair
 /// (`USB_MUXING.SWAP_DPDM`), and the boot ROM's UF2 mode on the service port, which starts with it cleared, needs
 /// nothing. A board with the crossing fixed is recognised at run time, because the board has no ID to tell: only Hub-0

@@ -57,7 +57,21 @@ impl KeyState {
 
     /// Pressed non-modifier keys, ascending.
     pub fn keys(&self) -> impl Iterator<Item = u8> + '_ {
-        (0..=255u8).filter(|&u| !Self::is_modifier(u) && self.is_pressed(u))
+        // Bit by bit through the set ones only: this runs for every report (the keymap, the boot report).
+        (0..self.bits.len()).flat_map(move |w| {
+            let mut bits = self.bits[w];
+            if w == key::LEFT_CTRL as usize / 32 {
+                // 0xE0–0xE7 are in `modifiers`.
+                bits &= !(0xFF << (key::LEFT_CTRL % 32));
+            }
+            core::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    (w * 32) as u8 + b as u8
+                })
+            })
+        })
     }
 
     pub fn key_count(&self) -> usize {

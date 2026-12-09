@@ -11,6 +11,9 @@
 //!   from the same folder when the path names another file of the release. The Bluetooth module's firmware
 //!   ([`module_for`]) is the release folder's image for the module's chip (`Status.bt_chip`: [`module_bin`]), streamed
 //!   over a PC port after the RP2354B's.
+//! - **On the web** ([`web`]): the page's release (`kvm-rp2354.bin` and the module images) is fetched beside the app
+//!   and kept in memory; it stands in for a folder named [`web::FOLDER`], the bundled firmware there, so the
+//!   functions here read it like files.
 
 use std::path::{Path, PathBuf};
 
@@ -38,15 +41,23 @@ pub struct Chosen {
 }
 
 /// The firmware folder that shipped with these programs, if there is one.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn bundled() -> Option<PathBuf> {
     let env = std::env::var_os("OPENDYN_FIRMWARE").map(PathBuf::from);
     let exe = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());
     env.into_iter().chain(exe.iter().flat_map(|e| bundle_dirs(e))).find(|d| d.join(UPDATE_BIN).is_file())
 }
 
+/// The page's release, once fetched ([`web::load`]).
+#[cfg(target_arch = "wasm32")]
+pub fn bundled() -> Option<PathBuf> {
+    web::loaded().then(|| PathBuf::from(web::FOLDER))
+}
+
 /// Where a release's firmware lies for the executable `exe`: next to it (Windows), in the `share` beside its `bin`
 /// (Linux packages), in the app bundle's `Resources` beside its `MacOS` (macOS), or in a build tree's `dist/`
 /// (`target/<profile>/`, `target/<triple>/<profile>/`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn bundle_dirs(exe: &Path) -> Vec<PathBuf> {
     let Some(dir) = exe.parent() else { return Vec::new() };
     let mut out = vec![dir.join("firmware")];
@@ -63,7 +74,25 @@ fn bundle_dirs(exe: &Path) -> Vec<PathBuf> {
 }
 
 fn read(file: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(file).map_err(|e| fl!("fw-read", file = file.display().to_string(), error = e.to_string()))
+    #[cfg(target_arch = "wasm32")]
+    let r = web::read(file);
+    #[cfg(not(target_arch = "wasm32"))]
+    let r = std::fs::read(file);
+    r.map_err(|e| fl!("fw-read", file = file.display().to_string(), error = e.to_string()))
+}
+
+fn is_file(p: &Path) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return web::read(p).is_ok();
+    #[cfg(not(target_arch = "wasm32"))]
+    return p.is_file();
+}
+
+fn is_dir(p: &Path) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return p == Path::new(web::FOLDER);
+    #[cfg(not(target_arch = "wasm32"))]
+    return p.is_dir();
 }
 
 /// The first of `names` in `dir`.
@@ -71,19 +100,19 @@ fn in_folder(dir: &Path, names: &[&str]) -> Result<PathBuf, String> {
     names
         .iter()
         .map(|n| dir.join(n))
-        .find(|p| p.is_file())
+        .find(|p| is_file(p))
         .ok_or_else(|| fl!("fw-not-in-folder", name = names[0], folder = dir.display().to_string()))
 }
 
 /// Whether `file` is a first-install UF2 (absolute addresses).
 fn is_first(file: &Path) -> bool {
-    std::fs::read(file).is_ok_and(|b| image::uf2_family(&b) == Some(image::UF2_FAMILY_ABSOLUTE))
+    read(file).is_ok_and(|b| image::uf2_family(&b) == Some(image::UF2_FAMILY_ABSOLUTE))
 }
 
 /// The image to send over a PC port: `path` (a `.bin` or an update UF2), or a folder's `kvm-rp2354.bin`. The
 /// caller checks it against the KVM's hardware ([`image::check_hardware`]).
 pub fn for_pc(path: &Path) -> Result<Chosen, String> {
-    let file = if path.is_dir() {
+    let file = if is_dir(path) {
         in_folder(path, &[UPDATE_BIN, UPDATE_UF2])?
     } else if is_first(path) {
         // The first-install UF2 is for the boot ROM; over a PC port its folder's image.
@@ -101,15 +130,15 @@ pub fn for_pc(path: &Path) -> Result<Chosen, String> {
 /// The UF2 for the boot ROM's drive: `first` (a new board): the first-install UF2 (`path`, or its folder's);
 /// otherwise an update UF2 (`path`, its folder's, or made from the `.bin`).
 pub fn for_bootloader(path: &Path, first: bool) -> Result<Chosen, String> {
-    let dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
+    let dir = if is_dir(path) { path } else { path.parent().unwrap_or(Path::new(".")) };
     if first {
-        let file = if !path.is_dir() && is_first(path) { path.to_path_buf() } else { in_folder(dir, &[FIRST_UF2])? };
+        let file = if !is_dir(path) && is_first(path) { path.to_path_buf() } else { in_folder(dir, &[FIRST_UF2])? };
         let data = read(&file)?;
         let (version, hw_major) = image::check_image(&image::first_image(&data)?)?;
         return Ok(Chosen { file, version, hw_major, data });
     }
     let file =
-        if path.is_dir() || is_first(path) { in_folder(dir, &[UPDATE_UF2, UPDATE_BIN])? } else { path.to_path_buf() };
+        if is_dir(path) || is_first(path) { in_folder(dir, &[UPDATE_UF2, UPDATE_BIN])? } else { path.to_path_buf() };
     let bytes = read(&file)?;
     let image = image::update_image(&bytes)?;
     let (version, hw_major) = image::check_image(&image)?;
@@ -137,14 +166,14 @@ pub struct Module {
 /// image named is taken as it is), checked to be one; None if the release has none for that chip.
 pub fn module_for(path: &Path, chip: Chip) -> Result<Option<Module>, String> {
     let name = module_bin(chip);
-    let file = if path.is_dir() {
+    let file = if is_dir(path) {
         path.join(&name)
     } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| MODULE_BINS.contains(&n)) {
         path.to_path_buf()
     } else {
         path.parent().unwrap_or(Path::new(".")).join(&name)
     };
-    if !file.is_file() {
+    if !is_file(&file) {
         return Ok(None);
     }
     let data = read(&file)?;
@@ -155,6 +184,70 @@ pub fn module_for(path: &Path, chip: Chip) -> Result<Option<Module>, String> {
 /// The version and hardware major version of the firmware at `path` (any of the release's files, or its folder).
 pub fn describe(path: &Path) -> Result<(u32, u8), String> {
     for_pc(path).or_else(|e| for_bootloader(path, true).map_err(|_| e)).map(|c| (c.version, c.hw_major))
+}
+
+/// The page's release in a browser (the web build): the files the page names (`OPENDYN_FIRMWARE_URL`, set by the
+/// page; published beside the app's WebAssembly, so that both change together), fetched once as the app starts and
+/// kept here. A page without that address (the simulator's) fetches nothing and has no bundled firmware.
+#[cfg(target_arch = "wasm32")]
+pub mod web {
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    /// The folder the files stand in, as the Firmware page shows it.
+    pub const FOLDER: &str = "firmware";
+
+    static FILES: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+
+    /// Whether the page's release is here.
+    pub fn loaded() -> bool {
+        !FILES.lock().unwrap().is_empty()
+    }
+
+    /// One of the files, by its path in [`FOLDER`].
+    pub(super) fn read(file: &Path) -> std::io::Result<Vec<u8>> {
+        let name = file
+            .strip_prefix(FOLDER)
+            .ok()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        let files = FILES.lock().unwrap();
+        let found = files.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone());
+        found.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+
+    /// Fetches the page's release, if it names one: the RP2354B's image, which must be this app's version (the host
+    /// software and the firmware speak one protocol), and each chip's module image of the same version. `done` runs
+    /// once they are here.
+    pub async fn load(done: impl Fn()) {
+        let fetch = |name: &'static str| async move {
+            match crate::webio::fetch_firmware(name).await {
+                Ok(d) => d,
+                Err(e) => {
+                    crate::webio::console_warn(&format!("firmware {name}: {e}"));
+                    None
+                }
+            }
+        };
+        let Some(rp) = fetch(super::UPDATE_BIN).await else { return };
+        let version = kvm_proto::rpimage::fw_id(&rp).map(|(v, _)| v);
+        if version != Some(crate::sim::FW_VERSION) {
+            crate::webio::console_warn(&format!("firmware {}: not this app's version", super::UPDATE_BIN));
+            return;
+        }
+        let mut files = vec![(super::UPDATE_BIN.to_string(), rp)];
+        for name in super::MODULE_BINS {
+            if let Some(d) = fetch(name).await {
+                if kvm_proto::modimage::check(&d).is_some_and(|h| h.version == crate::sim::FW_VERSION) {
+                    files.push((name.to_string(), d));
+                } else {
+                    crate::webio::console_warn(&format!("firmware {name}: not this app's version"));
+                }
+            }
+        }
+        *FILES.lock().unwrap() = files;
+        done();
+    }
 }
 
 #[cfg(test)]

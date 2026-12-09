@@ -5,8 +5,8 @@ edit the generator scripts in `tools/`, not the schematic or board in eeschema /
 
 | File | Made by |
 |---|---|
-| `KVM.kicad_sym` | `tools/gen_symbols.py` (custom symbols: AT32F405CCT7, TS3USB3031, TPS2121, TPS2553, TPS25947, THVD1406, SK6812SIDE-A, ESP32-MINI-1; for the switch boxes TMUXHS4612, TPS2552, TUSB320LAI, TS3USB221, PI3DPX1203B, PI3HDX12311) |
-| `CustomFootprints.pretty/` | `tools/gen_footprints.py` (TPS2121 RUX, TPS25947 RPW, SK6812SIDE-A and the ESP32-MINI-1 from JLC's EasyEDA land patterns, MX switch in a Kailh hot-swap socket, the OpenDynKVM logo as silkscreen from `../branding/`; for the switch boxes the TMUXHS4612, both video receptacles, both redrivers and the side button from EasyEDA too, and the TUSB320LAI by hand); the HRO USB-C footprint is copied from OpenRower |
+| `KVM.kicad_sym` | `tools/gen_symbols.py` (custom symbols: AT32F405CCT7, TS3USB3031, TS3USB221, TUSB320LAI, TPS2121, TPS2553, TPS259472A, SK6812SIDE-A, ESP32-MINI-1; for the switch boxes TMUXHS4612, TPS2552, PI3DPX1203B, PI3HDX12311; and THVD1406, which no board uses any more) |
+| `CustomFootprints.pretty/` | `tools/gen_footprints.py` (TPS2121 RUX, TPS25947 RPW, SK6812SIDE-A and the ESP32-MINI-1 from JLC's EasyEDA land patterns, MX switch in a Kailh hot-swap socket, the OpenDynKVM logo as silkscreen from `../branding/`; for the switch boxes the TMUXHS4612, both video receptacles, both redrivers and the side button from EasyEDA too, and the TUSB320LAI by hand, which the KVM uses as well); the HRO USB-C footprint is copied from OpenRower |
 | `kvm.kicad_sch` | `tools/gen_schematic.py`: the whole netlist, block by block |
 | `kvm.kicad_pcb` | `tools/gen_pcb.py` (placement), then `tools/route.py` (routing, planes) |
 | `bom/<name>/`, `fab/<name>/`, `<name>_gerbers.zip` | `tools/make_fab.py` |
@@ -65,12 +65,10 @@ and `tools/jlc_stock.py [--boards N]` (JLC stock and part class for every BOM li
 `tools/xtal_report.py` reviews every crystal the same way: its chip and load caps, distance and routed length to the
 chip's pins, vias and layers, foreign copper in its courtyard and foreign tracks running alongside its nets.
 
-Budgets and accepted exceptions (rev 9, 2026-10-26): the intra-pair skew budget is **1.2 mm = 8 ps** at 6.7 ps/mm
-(`check_usb_si.py` `SKEW_MAX`, shared by `check_copper.py` `PAIR_SKEW_MAX`).  That is 0.4 % of a 480 Mb/s bit and about
-six times tighter than the ~50 ps USB 2.0 high-speed app notes allow; it was 0.75 mm (5 ps) before, which the two
-board-spanning pairs cannot meet (SVC 0.88 mm, H2_AT 0.99 mm).  Up to 0.18.0 Hub-0's disabled port 4 (H0_D4,
-strapped) was a documented exception at a 0.1346 mm gap; since 0.19.0 that port is the Aux 1 port's live pair (A1) and
-every pair keeps the strict 0.15 mm gap (`check_copper.py` `WAIVED_PAIRS` is empty).
+Budgets: the intra-pair skew budget is **1.2 mm = 8 ps** at 6.7 ps/mm (`check_usb_si.py` `SKEW_MAX`, shared by
+`check_copper.py` `PAIR_SKEW_MAX`).  That is 0.4 % of a 480 Mb/s bit and about six times tighter than the ~50 ps USB
+2.0 high-speed app notes allow; 0.75 mm (5 ps) is more than the board-spanning pairs can meet.  Every pair keeps the
+strict 0.15 mm gap (`check_copper.py` `WAIVED_PAIRS` is empty).
 
 ## Regenerating
 
@@ -104,9 +102,8 @@ uv run tools/route.py --live                 # USB pairs, planes, power, signals
                                              #   (or all) prints its centre runs and both offset lines as they
                                              #   are laid.  Neither changes a full run.
 kicad-cli pcb drc --schematic-parity kvm.kicad_pcb
-uv run tools/dc_drop.py +5V U402.1,U402.8 U1203=0.5 U1303=0.5 U1702=0.5 U1403=0.5 U403=0.5
-                                             # the +5 V feed (jlcpcb.md §5): a full run can pass every check above
-                                             # with a bad one (0.15.0's three runs: 495, 121 and 96 mV)
+uv run tools/dc_drop.py VBUS_KB U1303.6 J1301=0.5   # DC drop of a track-only power net (jlcpcb.md §5); +5V is
+                                             # the In2.Cu band on 0.21.0, a zone, which dc_drop does not model
 uv run tools/make_fab.py [--board NAME]      # JLC BOM + CPL (corrections applied), gerbers, drill; a
                                              # bom/<name>/ and fab/<name>/ per board (kvm, typeA, typeB);
                                              # kvm also gets jlcpcb_*_nobt.csv without the Bluetooth module
@@ -150,10 +147,10 @@ uv run python -u tools/route.py --live --seed=/tmp/seed.kicad_pcb
 - **What it keeps:** the seed's tracks and vias stay, as fixed copper, for every net whose pads are the same as in the
   seed.
 - **What it routes:** only the changed nets and their pair mates.
-- **A pair whose two lines only trade places at one part** (errata.md E1) keeps the seed's lines and gets a 1.6 mm
-  twist spliced into one of their straight runs, never beyond another part on the line. The site is chosen for the
-  least skew, and the crossing line's S can be drawn taller or flatter than the via hop to trim it (0.14.0: the service
-  pair 0.64 mm, from a plain twist's 1.30 mm). If no site has room, simple signals within 1.5 mm are cut and re-routed.
+- **A pair whose two lines only trade places at one part** keeps the seed's lines and gets a 1.6 mm twist spliced
+  into one of their straight runs, never beyond another part on the line. The site is chosen for the least skew, and
+  the crossing line's S can be drawn taller or flatter than the via hop to trim it (a plain twist's 1.30 mm of skew
+  came down to 0.64 mm that way). If no site has room, simple signals within 1.5 mm are cut and re-routed.
   `ROUTE_SEED_TWIST_DEBUG=1` lists each run's sites, their skew and what blocks them.
 - **What it drops:** seed copper that this board's rule areas forbid, such as a via under the badge, and seed copper
   that touches a pad of a part the seed does not have; a signal that loses copper that way is re-routed.  Plane nets
@@ -163,17 +160,16 @@ uv run python -u tools/route.py --live --seed=/tmp/seed.kicad_pcb
 - **Moved parts:** `--move=REF,REF` lets the parts named sit elsewhere than in the seed; each is taken as a new part.
   Its own signal nets keep their seed copper except where it touches the part's old or new pads, and the router joins
   what is left to the pads where they are now, then trims the dead ends; a plane net loses its tracks to the old pads
-  and the +3V3 vias they led to.  0.17.0's Bluetooth module went from the bottom to the top this way (2026-11-12, 18 s,
-  six nets re-joined; dropping the module's lines entirely and routing them anew left one of the two UART lines
-  unrouted, as did a full run).
+  and the +3V3 vias they led to.  The Bluetooth module once went from the bottom to the top this way (18 s, six nets
+  re-joined; dropping the module's lines entirely and routing them anew left one of the two UART lines unrouted, as did
+  a full run).
 - **What it refuses:** to run if any other footprint with pads moved (logos may move), and to write the board if a net
   stays unrouted.
-- **Where it stops:** 0.16.0 could not be seeded from 0.15.0.  The module's UART pins (RP2354B pins 36/37) sit
-  between the SWD and crystal lines and Hub-0's mouse pair, which 0.15.0 had packed for two unused pins, and every
-  `--reroute` set tried left two to four nets unrouted.  0.16.0 is routed from scratch.  0.18.0 met the same wall: its
-  line to the module's EN found no way out of pin 38 (GPIO30), and re-laying the south row's lines with it left one
-  of them unrouted in all of the eight runs tried.  On GPIO9, on the west side, it routed at the first try, in 6 s
-  (debug/v18-esp-en/).  Where a new line may take any free pin, try the pin with room around it first.
+- **Where it stops:** a new line from pins that the seed packed tightly (two pins between dense rows, nothing planned
+  for them) may find no way out, and re-laying its neighbours with `--reroute` can leave one of them unrouted instead;
+  the board is then routed from scratch.  Where a new line may take any free pin, try the pin with room around it
+  first: the module's EN line failed in all of eight seeded runs from GPIO30 and routed at the first try, in 6 s, from
+  GPIO9 (debug/v18-esp-en/).
 - **Afterwards:** the same checks as after a full run.
 
 ## Conventions
@@ -183,14 +179,14 @@ uv run python -u tools/route.py --live --seed=/tmp/seed.kicad_pcb
 - **Placement:** `gen_pcb.py` places the main parts from its `PLACEMENT` table. Every other part is placed next to
   the IC pin it serves (decoupling capacitors on their own power pin), outside the `KEEP_FREE` corridors that the USB
   pairs need.
-- **USB crossovers (0.15.0):** a link whose two ends have D+ on opposite sides takes `twist_at='run'` in
-  `route.py` `pair_links`: it is routed as if no crossover were needed, and a 1.6 mm twist (one line crosses over, the
-  other hops under it between two vias) goes into a straight stretch of its own new lines, chosen for the least skew;
-  the crossing line's S can be drawn taller or flatter than the hop to trim it.  The RP pair and the service pair cross
-  over this way (errata.md E1).  `ROUTE_TWIST_DEBUG=<P net>` prints the chosen site and the pair's copper.
+- **USB crossovers:** a link whose two ends have D+ on opposite sides takes `twist_at='run'` in `route.py`
+  `pair_links`: it is routed as if no crossover were needed, and a 1.6 mm twist (one line crosses over, the other hops
+  under it between two vias) goes into a straight stretch of its own new lines, chosen for the least skew; the crossing
+  line's S can be drawn taller or flatter than the hop to trim it.  The full-speed links on 0.21.0 (RP, SVC, PC3, PC4,
+  AT2_FS) are set up this way.  `ROUTE_TWIST_DEBUG=<P net>` prints the chosen site and the pair's copper.
 - **Thermal spokes:** other nets keep 0.7 mm from every GND through-hole pad on the outer layers (`THT_SPOKE_ROOM`),
   so the pours reach the connectors' shield and ground pins with all their spokes (KiCad wants two).
-- **Power rails and crystals (rev 12):** `route.py` sizes each rail for the copper of the layer it runs on, read from
+- **Power rails and crystals:** `route.py` sizes each rail for the copper of the layer it runs on, read from
   the board's stack-up (`RAIL_LW`: 2.3 × on the 0.5 oz In2.Cu, capped at `RAIL_W_MAX` = 1.39 mm, the widest track its
   distance fields can check), and +5V for drop too (`RAIL_DROP`).  Crystal lines (`XTAL_NETS`) stay off In2.Cu; every
   other net keeps out of crystal courtyards and `XTAL_GUARD` off crystal lines, except within `XTAL_PIN_ZONE` of the
@@ -207,7 +203,7 @@ uv run python -u tools/route.py --live --seed=/tmp/seed.kicad_pcb
   pad gets a stub to a via in its preferred piece (`attach`: the front switches down to the bottom strip between the
   USB-A bodies, U_M's output and PC3's macro to the finger, PC4's macro and the buck to the top strip); pads left over
   are joined by the ordinary rail routing.  Parts that need vias stay off the band (U_L / U_R at y 108.4).
-- **Stack-up:** JLC04161H-3313, with L1 signals, L2 GND, L3 3V3 and L4 signals. USB HS pairs are 0.15 / 0.15 mm
+- **Stack-up:** JLC04161H-3313, with L1 signals, L2 GND, L3 3V3 (and the +5V band) and L4 signals. USB HS pairs are 0.15 / 0.15 mm
   (≈ 88 Ω differential over L2; confirm with JLC's impedance calculator before ordering).  The board carries it
   (Board Setup → Physical Stackup, ENIG, impedance controlled; the name in the title block) from `gen_pcb.py`
   `STACKUP`; `uv run tools/gen_pcb.py --stackup` rewrites just that on a routed board.
@@ -215,14 +211,15 @@ uv run python -u tools/route.py --live --seed=/tmp/seed.kicad_pcb
   under the chips, the MX key's hot-swap socket and the SK6812MINI-E key LED (decided 2026-10-27: no BOM exclusion).
   `make_fab.py` refuses to write a CPL unless every LCSC part has a correction in `tools/jlc_corrections.json`; the
   bottom rows use the mirrored transform documented in `make_fab.py` `jlc_place` - check the polarized bottom parts
-  (D1501, SW1501) in JLC's placement preview.  Every quote-form setting: [jlcpcb.md](jlcpcb.md).
-- **Version and badge:** `gen_pcb.py` `HW_VERSION` is the board's version (DEVELOPMENT.md "Versions"): bump it for every board
-  that is ordered, and `kvm_proto::HARDWARE_VERSION` with it.  `place_badge` prints the OpenDynKVM logo (14 mm) behind
-  the OTHER port, and KiCad's open source hardware logo with the version at the rear, between PC1 and BOOTSEL (0.16.0:
-  the Bluetooth module took the badge's old corner, bottom right): board-only footprints LOGO1 / LOGO2, outside the BOM
-  and CPL.  Each carries a rule area that keeps vias out, so no drill cuts the print; `route.py` honours it.  The logo's thinnest strokes ("KVM") are thickened to JLC's
-  0.15 mm silkscreen minimum (`gen_footprints.py` `LOGO_GAIN`).  The badge is on the board since 0.13.0; rev 12 as
-  ordered carries the version only in the top-left label, edited as text.
+  (D1601, SW1601) in JLC's placement preview.  Every quote-form setting: [jlcpcb.md](jlcpcb.md).
+- **Version and badge:** `HW_VERSION` in the board's module is the board's version (DEVELOPMENT.md "Versions"): bump
+  it for every board that is ordered, and `kvm_proto::HARDWARE_VERSION` with it.  `place_badge` prints the OpenDynKVM
+  logo (14 mm) in the patch south of U_L, between PC1's and PC3's parts, the version on the rear strip west of PC1's
+  label, and KiCad's open source hardware logo in the board's far corner: board-only footprints LOGO1 / LOGO2, outside
+  the BOM and CPL.  The OSHW logo carries a rule area that keeps vias out, so no drill cuts its print, and `route.py`
+  honours it; the OpenDynKVM logo lies over tented vias (no room for a via-free 14 mm patch).  `gen_pcb.py --badge`
+  re-places them on a routed board.  The logo's thinnest strokes ("KVM") are thickened to JLC's 0.15 mm silkscreen
+  minimum (`gen_footprints.py` `LOGO_GAIN`).  The 0.12.0 board carries no logo, only the version in its top-left label.
 - **Hand assembly:** only the MX switch and keycap, plugged into the socket afterwards.  A part with an MPN but no
   LCSC number would go to `bom/hand_assembly.csv`.
 

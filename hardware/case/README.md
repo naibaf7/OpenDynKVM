@@ -13,10 +13,9 @@ Both use the same hardware: M3 × 20 countersunk screws and the same 10 mm print
 Four M3 screws through the lid, the spacers and the board's four mounting holes hold everything together. It is
 built for board 0.21.0: four USB-A ports at a 26 mm pitch in the front, the six side LEDs on the board's underside
 (their windows are below the board, and the two front corner posts leave them room), and four USB-C receptacles in
-the rear, four PC receptacles (PC1, PC3, PC4 and PC2, in the panel order). Boards 0.12.0 to 0.19.0 need the case
-from their own commit (`git
-show hw-vX.Y.Z:hardware/case/...`, or `board_facts.py` and `gen_case.py` run on that board): 0.20.0 added a rear
-LINK USB-C (J1801, replacing 0.19.0's JST SH extension connector), which board 0.21.0 removed entirely.
+the rear, one per PC (PC1, PC3, PC4 and PC2, in the panel order). The 0.12.0 board (three USB-C at a 45 mm pitch,
+three USB-A at 35 mm, its side LEDs on top) doesn't fit it: run `board_facts.py` and `gen_case.py` on its board file
+for a case of its own.
 
 ![The case, assembled](case.svg)
 
@@ -40,10 +39,9 @@ Size: 127.1 × 85.7 × 21.1 mm, plus the 0.8 mm logo.
 4. Screw down the four corners, gently: the screws cut their own thread in the posts and clamp the board between the
    posts and the spacers.
 
-The small hole beside the logo is over SW501, the bootloader button: a paper clip reaches it ("hold the pinhole
-button while plugging in", [README](../../README.md#first-start-of-a-new-board)). Since 0.20.0 it sits at the rear,
-between the logo and the edge, and the logo moves forward to keep clear of it. On 0.12.0 boards the five side LEDs
-face into the board ([errata E3](../errata.md)), so their windows in the front only glow faintly.
+The small hole beside the logo is over SW601, the bootloader button: a paper clip reaches it ("hold the pinhole
+button while plugging in", [README](../../README.md#first-start-of-a-new-board)). It sits at the rear, between PC3 and
+PC4, between the logo and the edge, and the logo moves forward to keep clear of it.
 
 ## The extension box case
 

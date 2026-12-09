@@ -79,12 +79,30 @@ impl PosSet {
     /// The keyboard part: the keys of `keys` below [`KEYBOARD`], modifiers included.
     pub fn from_keys(keys: &kvm_hid::KeyState) -> PosSet {
         let mut s = PosSet::EMPTY;
-        for k in 0..KEYBOARD as u8 {
-            if keys.is_pressed(k) {
-                s.set(k as u16, true);
+        for k in keys.keys().take_while(|&k| (k as usize) < KEYBOARD) {
+            s.set(k as u16, true);
+        }
+        for i in 0..8 {
+            if keys.modifiers >> i & 1 != 0 {
+                s.set(kvm_hid::usage::key::LEFT_CTRL as u16 + i, true);
             }
         }
         s
+    }
+
+    /// The positions down in `to` and not here (`down`), or down here and not in `to`, ascending.
+    pub fn changes<'a>(&'a self, to: &'a PosSet, down: bool) -> impl Iterator<Item = u16> + 'a {
+        (0..WORDS).flat_map(move |w| {
+            let (was, is) = (self.0[w], to.0[w]);
+            let mut bits = if down { is & !was } else { was & !is };
+            core::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    (w * 32) as u16 + b as u16
+                })
+            })
+        })
     }
 
     /// Adds a mask of `n` controls starting at position `first` (bit i = control i).

@@ -100,6 +100,8 @@ OPENDYN_LANG=de cargo run -p odkvmctl --bin odkvmctl -- --sim       # in German 
 # wasm-bindgen-cli of the wasm-bindgen version in Cargo.lock); serve target/web with a <canvas id="opendyn-kvm"> page:
 cargo build -p odkvmctl --bin opendyn-kvm --release --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --out-dir target/web target/wasm32-unknown-unknown/release/opendyn-kvm.wasm
+# ... with firmware to install: the page sets OPENDYN_FIRMWARE_URL to a folder holding dist/'s kvm-rp2354.bin and
+# kvm-module-*.bin (the product page's `npm run sim` builds and publishes them beside the app)
 ```
 
 `cargo xtask dist` builds the AT32F405 firmware and the Bluetooth module's images, one per chip
@@ -140,16 +142,16 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 
 | What | Now | Where it is set |
 |---|---|---|
-| Hardware | **0.21.0** in design, not ordered yet (0.13.0 to 0.20.0 were designed and never ordered). **0.12.0** is the board ordered as revision 12 | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: the newest board that was ordered, still 0.12.0), or `kvm_proto::HARDWARE_VERSION_AUX1` (0.19.0) on a board where the firmware finds the Aux 1 port |
+| Hardware | **0.21.0** designed and routed, not ordered yet. **0.12.0** is the one board built (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports |
 | Extension boxes (Type A and Type B) | **0.2.0** in design, not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
-| Firmware, RP2354B and both AT32F405s alike | **0.1.68** | `kvm_proto::FIRMWARE_VERSION` |
-| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.68** | `version` in the root `Cargo.toml` |
+| Firmware, RP2354B and both AT32F405s alike | **0.1.76** | `kvm_proto::FIRMWARE_VERSION` |
+| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.76** | `version` in the root `Cargo.toml` |
 
 - **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, 2.0.0 a new design.
   Minor versions are revisions of the same board. When a board is ordered:
   1. Tag the commit that was sent to the fab, `hw-vX.Y.Z` (that tag is the record of what was built).
-  2. Set `kvm_proto::HARDWARE_VERSION` to that version (and `HARDWARE_VERSION_AUX1`, if it is the first ordered board
-     with the Aux 1 port).
+  2. Set `kvm_proto::HARDWARE_VERSION` to that version (or `HARDWARE_VERSION_PCS4`, for a board the firmware tells by
+     its four rear PC ports).
   3. Bump `HW_VERSION` for the next design, which is then changed in place.
 
   A revision of an ordered board is routed from that board, so it differs only where it has to: see "Revising an
@@ -196,8 +198,9 @@ Always route with `--live` and run the checks after every routing run; the route
 
 ## Bring-up status
 
-The first board, a 0.12.0, runs firmware 0.1.17. Faults of the board itself, with their workarounds, are in
-[hardware/errata.md](hardware/errata.md).
+The one board built so far is a 0.12.0 (two PCs, a PWR/SERVICE port, three front ports, no Bluetooth module); it ran
+firmware 0.1.17 at its last check. Faults of the board itself, with their workarounds, are in
+[hardware/errata.md](hardware/errata.md). Nothing of 0.21.0 has run on hardware yet.
 
 **Verified on that board:**
 - Hub-0 enumerates with the errata E1 workaround, and the `RP2350` drive appears on PWR/SERVICE with R510 bridged
@@ -233,11 +236,20 @@ The first board, a 0.12.0, runs firmware 0.1.17. Faults of the board itself, wit
   - DDC/CI (0.1.28): the monitors found and named, their input read and set, the capability string, on Apple silicon
     (over USB-C/DisplayPort and over the HDMI port, which on some models takes chip address 0xB7) and on an Intel Mac
     (the `IOI2CRequest` layout, and AMD's reply wait).
-- **The Bluetooth module** (boards from 0.16.0), the fixes for errata E2 and E3 (from 0.17.0), and the module's EN line (0.18.0).
-- **Board 0.19.0** (firmware 0.1.67): no board yet. To check on the first one: that the firmware finds Aux 1 (the boot
-  log says "Aux 1 port found", the app shows hardware 0.19.0 and four ports), that Aux 1 hosts and powers a device and
-  replugs it by its power, the seven LEDs in order with the side LEDs on the bottom, and the ESP32-MINI-1 module. On
-  the 0.12.0 board, 0.1.67 must still show three ports and six LEDs (checked in the engine and the simulator only).
+- **Board 0.21.0** (firmware 0.1.68): no board yet. To check on the first one:
+  - the board found as 0.21.0 (the app shows hardware 0.21.0 and four PCs), and a board with the TUSB320s silent shown
+    as degraded;
+  - PC3 and PC4 at full speed on the AT32F405s' OTGFS1, their CC roles (Try.SNK at boot, the swap to source for a
+    switch box) and the sink gate;
+  - power from each of the four ports, the preference (`odkvmctl power prefer`) and the hand-over when a source goes;
+    the front ports switched on one after the other;
+  - recovery on PC4: a blank board, the pinhole and `odkvmctl reboot bootloader` all show the `RP2350` drive there;
+  - Aux 1 (hosts and powers a device, replugs it by its power), the seven LEDs in order with the side LEDs on the bottom
+    facing out (errata E3 fixed), Hub-0 without the D+/D− swap (E1: one `swap now false` line in the boot log);
+  - the ESP32-MINI-1 module, its EN line, and a LINK switch box on PC3 / PC4 and on a front port.
+
+  On the 0.12.0 board, 0.1.68 must still show two PCs, three ports and six LEDs (checked in the engine and the simulator
+  only).
 - **The module as an ESP32-C3 board on a front port** works on the first 0.12.0 board (2026-11-14): found, programmed
   over USB from blank and updated, paired, switched to, and used in screen hop; mouse to host 5–10 ms at the host's
   15 ms connection interval (1 ms over USB). Still to see: a host that takes 7.5 ms, and several hosts at once.

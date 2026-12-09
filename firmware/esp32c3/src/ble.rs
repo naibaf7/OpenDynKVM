@@ -624,6 +624,45 @@ fn params(selected: bool) -> RequestedConnParams {
 
 type Conn = GattConnection<'static, 'static, DefaultPacketPool>;
 
+/// How a connection asks its host for other parameters: over the link layer, and over L2CAP once the host's link layer
+/// turned that down. A 4.2 controller (the ESP32's) sends the link layer's request, the command is taken, and only its
+/// `LE Connection Update Complete` says the host didn't know it (`UNSUPPORTED_REMOTE_FEATURE`): trouble-host's own
+/// fallback to L2CAP never ran, and the host stayed on its own interval (a Windows handheld, 2026-12-09: the pointer
+/// stuttered). The ESP32-C3's controller refuses at once, and trouble-host falls back itself.
+struct Asking {
+    l2cap: bool,
+    /// What was asked last, to ask again over L2CAP.
+    last: RequestedConnParams,
+}
+
+impl Asking {
+    fn new() -> Self {
+        Self { l2cap: false, last: params(false) }
+    }
+
+    async fn ask(&mut self, stack: &St, conn: &Conn, selected: bool) {
+        self.last = params(selected);
+        let _ = if self.l2cap {
+            conn.raw().request_connection_params_l2cap(stack, &self.last).await
+        } else {
+            conn.raw().update_connection_params(stack, &self.last).await
+        };
+    }
+}
+
+/// A host's connection interval and latency: into the log and its state (`odkvmctl wireless list`).
+fn note_interval(host: u8, slot: usize, interval: Duration, latency: u16, how: &str) {
+    log::line(format_args!(
+        "host {host}: interval {}.{:02} ms, latency {latency}{how}",
+        interval.as_micros() / 1000,
+        interval.as_micros() % 1000 / 10
+    ));
+    set_flags(slot, |h| {
+        h.interval = (interval.as_micros() / 1250) as u16;
+        h.latency = latency;
+    });
+}
+
 /// The CCCDs of the characteristics that notify, in the order of [`notify`]'s bits.
 fn cccds(server: &Server<'_>) -> [Option<u16>; 6] {
     [
@@ -741,6 +780,11 @@ async fn connection(
         h.addr = conn.raw().peer_address().to_bytes();
     });
     with(|s| s.pairing_peer[slot] = new.then(|| conn.raw().peer_identity()));
+    // The host's own choice, until a request of the module's changes it (before 0.1.69 nothing showed until then:
+    // "0.00 ms" for a host that never took one).
+    let p = conn.raw().params();
+    note_interval(host, slot, p.conn_interval, p.peripheral_latency, " (the host's)");
+    let mut asking = Asking::new();
     while REPORTS[slot].try_receive().is_ok() {}
     while CONTROL_OUT[slot].try_receive().is_ok() {}
     MOTION[slot].lock(|m| *m.borrow_mut() = Motion::new());
@@ -794,15 +838,16 @@ async fn connection(
                     break;
                 }
                 GattConnectionEvent::ConnectionParamsUpdated { conn_interval, peripheral_latency, .. } => {
-                    log::line(format_args!(
-                        "host {host}: interval {}.{:02} ms, latency {peripheral_latency}",
-                        conn_interval.as_micros() / 1000,
-                        conn_interval.as_micros() % 1000 / 10
-                    ));
-                    set_flags(slot, |h| {
-                        h.interval = (conn_interval.as_micros() / 1250) as u16;
-                        h.latency = peripheral_latency;
-                    });
+                    note_interval(host, slot, conn_interval, peripheral_latency, "");
+                }
+                GattConnectionEvent::ConnectionParamsFailed { status } => {
+                    // Once over L2CAP, which every LE central takes; from then on always that way (`Asking`).
+                    if !asking.l2cap {
+                        log::line(format_args!("host {host}: parameters refused ({status:?}), asking over L2CAP"));
+                        asking.l2cap = true;
+                        let last = asking.last.clone();
+                        let _ = conn.raw().request_connection_params_l2cap(stack, &last).await;
+                    }
                 }
                 GattConnectionEvent::PassKeyInput => {
                     waiting_passkey = true;
@@ -840,7 +885,7 @@ async fn connection(
                         drop_unpaired();
                         tidy_keys(stack);
                         let selected = with(|s| in_use(s, slot));
-                        let _ = conn.raw().update_connection_params(stack, &params(selected)).await;
+                        asking.ask(stack, &conn, selected).await;
                     } else if !with(|s| s.hosts[slot].bonded()) {
                         // Paired without a bond (the host didn't ask for one): nothing to reconnect with, so not a host.
                         log::line(format_args!("host {host}: paired without a bond"));
@@ -881,7 +926,7 @@ async fn connection(
                     // so that this task keeps taking the stack's events meanwhile.
                     if with(|s| s.pairing_peer[slot].is_none()) {
                         let selected = with(|s| in_use(s, slot));
-                        let _ = conn.raw().update_connection_params(stack, &params(selected)).await;
+                        asking.ask(stack, &conn, selected).await;
                     }
                 }
                 GattConnectionEvent::Gatt { event: e } => {
@@ -935,7 +980,7 @@ async fn connection(
                         let was_fast = fast_until.is_some() || with(|s| in_use(s, slot));
                         fast_until = Some(Instant::now() + CONTROL_FAST);
                         if !was_fast {
-                            let _ = conn.raw().update_connection_params(stack, &params(true)).await;
+                            asking.ask(stack, &conn, true).await;
                         }
                     }
                 }
@@ -1004,7 +1049,11 @@ async fn connection(
                         report::POINTER => {
                             let mut v = [0u8; report::POINTER_LEN];
                             v[..d.len().min(8)].copy_from_slice(&d[..d.len().min(8)]);
-                            server.hid.pointer.notify(&conn, &v, false).await
+                            let r = server.hid.pointer.notify(&conn, &v, false).await;
+                            // Screen hop's absolute pointer is motion too (before 0.1.69 only the mouse's counted).
+                            let (free, all) = stack.link_credits();
+                            flow_sent(host, slot, all.saturating_sub(free));
+                            r
                         }
                         report::GAMEPAD => {
                             let mut v = [0u8; report::GAMEPAD_LEN];
@@ -1021,7 +1070,7 @@ async fn connection(
             Either4::Third(Ctl::Disconnect) => conn.raw().disconnect(),
             Either4::Third(Ctl::Params) => {
                 let selected = with(|s| in_use(s, slot));
-                let _ = conn.raw().update_connection_params(stack, &params(selected || fast_until.is_some())).await;
+                asking.ask(stack, &conn, selected || fast_until.is_some()).await;
             }
             Either4::Fourth(Either3::Second(())) => {
                 if let Some((bits, _)) = unsaved.take() {
@@ -1032,7 +1081,7 @@ async fn connection(
                 // The host's software went quiet: back to the interval its place says.
                 fast_until = None;
                 if !with(|s| in_use(s, slot)) {
-                    let _ = conn.raw().update_connection_params(stack, &params(false)).await;
+                    asking.ask(stack, &conn, false).await;
                 }
             }
             Either4::Fourth(Either3::First(value)) => {

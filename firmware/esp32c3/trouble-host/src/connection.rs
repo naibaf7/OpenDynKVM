@@ -223,6 +223,14 @@ pub enum ConnectionEvent {
         /// Supervision timeout.
         supervision_timeout: Duration,
     },
+    /// OpenDynKVM: the controller couldn't change the connection parameters: `LE Connection Update Complete` came with
+    /// an error, after the command itself was taken. A peripheral's request over the link layer that the central
+    /// doesn't know (`UNSUPPORTED_REMOTE_FEATURE`) ends here, so [`Connection::update_connection_params`] couldn't fall
+    /// back to L2CAP by itself: [`Connection::request_connection_params_l2cap`] is the way then.
+    ConnectionParamsFailed {
+        /// Why.
+        status: Status,
+    },
     /// The subrating was updated for this connection.
     SubratingParamsUpdated {
         /// Subrate factor: only every `subrate_factor`-th connection event is used.
@@ -922,23 +930,37 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
         }
 
         if self.role() == LeConnRole::Peripheral || cfg!(feature = "connection-params-update") {
-            use crate::types::l2cap::ConnParamUpdateReq;
             // Use L2CAP signaling to update connection parameters
             debug!(
                 "Connection parameters request procedure not supported, use l2cap connection parameter update req instead"
             );
-            let interval_min: bt_hci::param::Duration<1_250> = bt_hci_duration(params.min_connection_interval);
-            let interval_max: bt_hci::param::Duration<1_250> = bt_hci_duration(params.max_connection_interval);
-            let timeout: bt_hci::param::Duration<10_000> = bt_hci_duration(params.supervision_timeout);
-            let param = ConnParamUpdateReq {
-                interval_min: interval_min.as_u16(),
-                interval_max: interval_max.as_u16(),
-                latency: params.max_latency,
-                timeout: timeout.as_u16(),
-            };
-            stack.host().send_conn_param_update_req(handle, &param).await?;
+            self.request_connection_params_l2cap(stack, params).await?;
         }
         Ok(())
+    }
+
+    /// OpenDynKVM: asks the central for other connection parameters with an L2CAP Connection Parameter Update Request
+    /// (which every LE central's host takes), not over the link layer. For a peripheral whose link-layer request failed
+    /// ([`ConnectionEvent::ConnectionParamsFailed`]); the central's answer comes as `ConnectionParamsUpdated`, if any.
+    pub async fn request_connection_params_l2cap<T>(
+        &self,
+        stack: &Stack<'_, T, P>,
+        params: &RequestedConnParams,
+    ) -> Result<(), BleHostError<T::Error>>
+    where
+        T: ControllerCmdAsync<LeConnUpdate> + ControllerCmdSync<LeReadLocalSupportedFeatures>,
+    {
+        use crate::types::l2cap::ConnParamUpdateReq;
+        let interval_min: bt_hci::param::Duration<1_250> = bt_hci_duration(params.min_connection_interval);
+        let interval_max: bt_hci::param::Duration<1_250> = bt_hci_duration(params.max_connection_interval);
+        let timeout: bt_hci::param::Duration<10_000> = bt_hci_duration(params.supervision_timeout);
+        let param = ConnParamUpdateReq {
+            interval_min: interval_min.as_u16(),
+            interval_max: interval_max.as_u16(),
+            latency: params.max_latency,
+            timeout: timeout.as_u16(),
+        };
+        stack.host().send_conn_param_update_req(self.handle(), &param).await
     }
 
     /// Update frame space for this connection.

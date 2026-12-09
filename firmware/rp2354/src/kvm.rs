@@ -43,8 +43,11 @@ pub fn init(config: Config, info: Info, serial: &str, board: Board) {
 }
 
 /// Runs `f` on the engine, then executes every output it produced.
+#[track_caller]
 pub fn with<R>(f: impl FnOnce(&mut Engine) -> R) -> R {
-    ENGINE.lock(|cell| {
+    let at = core::panic::Location::caller();
+    let started = embassy_time::Instant::now();
+    let r = ENGINE.lock(|cell| {
         let mut guard = cell.borrow_mut();
         let e = &mut *guard;
         let r = f(e);
@@ -52,7 +55,125 @@ pub fn with<R>(f: impl FnOnce(&mut Engine) -> R) -> R {
             route(e, o);
         }
         r
-    })
+    });
+    slow_call(at, started.elapsed().as_micros());
+    r
+}
+
+/// Engine calls over 5 s, for [`lag_watch`]: the slowest and where it was called from, and how many took 5 ms or more.
+/// Core 0 runs every task that answers a PC, the front ports and the module: a long call holds them all up (with
+/// screen hop on, the module's link stalled for up to 300 ms, 2026-12-09).
+struct Slow {
+    max_us: u64,
+    at: Option<&'static core::panic::Location<'static>>,
+    over: u32,
+    /// Every call: how many, their time together, and how many took 1 ms or more.
+    calls: u32,
+    total_us: u64,
+    over_ms: u32,
+}
+
+const NO_SLOW: Slow = Slow { max_us: 0, at: None, over: 0, calls: 0, total_us: 0, over_ms: 0 };
+static SLOW: Mutex<ThreadModeRawMutex, RefCell<Slow>> = Mutex::new(RefCell::new(NO_SLOW));
+const SLOW_US: u64 = 5000;
+
+fn slow_call(at: &'static core::panic::Location<'static>, us: u64) {
+    SLOW.lock(|s| {
+        let mut s = s.borrow_mut();
+        s.calls += 1;
+        s.total_us += us;
+        if us >= 1000 {
+            s.over_ms += 1;
+        }
+        if us >= SLOW_US {
+            s.over += 1;
+        }
+        if us > s.max_us {
+            s.max_us = us;
+            s.at = Some(at);
+        }
+    });
+}
+
+/// Watches core 0's executor: how late a 2 ms timer fires (a task that runs long without awaiting holds every other one
+/// up), and the slowest engine call. Into the module's log every 5 s that either reached 5 ms (`odkvmctl device log`).
+#[embassy_executor::task]
+pub async fn lag_watch() -> ! {
+    use core::fmt::Write as _;
+    use embassy_rp::pac;
+    use embassy_time::{Duration, Instant, Timer};
+    let mut since = Instant::now();
+    let (mut late_max, mut late_over) = (0u64, 0u32);
+    loop {
+        let due = Instant::now() + Duration::from_millis(2);
+        Timer::at(due).await;
+        let late = Instant::now().saturating_duration_since(due).as_micros();
+        late_max = late_max.max(late);
+        if late >= SLOW_US {
+            late_over += 1;
+        }
+        if since.elapsed() < Duration::from_secs(5) {
+            continue;
+        }
+        since = Instant::now();
+        let xip = (pac::XIP_CTRL.ctr_hit().read(), pac::XIP_CTRL.ctr_acc().read());
+        pac::XIP_CTRL.ctr_hit().write_value(0);
+        pac::XIP_CTRL.ctr_acc().write_value(0);
+        let slow = SLOW.lock(|s| core::mem::replace(&mut *s.borrow_mut(), NO_SLOW));
+        // Or the engine busy a fifth of the time.
+        if late_max >= SLOW_US || slow.max_us >= SLOW_US || slow.total_us >= 1_000_000 {
+            let now = Instant::now().as_millis() as u32;
+            let mut line: heapless::String<96> = heapless::String::new();
+            let _ = write!(
+                line,
+                "RP2354B: core 0 5 s: a timer {} ms late at most, {late_over} times 5 ms or more",
+                late_max / 1000
+            );
+            with(|e| e.bt_log(&line, now));
+            line.clear();
+            let (file, place) = slow.at.map_or(("?", 0), |l| (l.file().rsplit('/').next().unwrap_or("?"), l.line()));
+            let _ = write!(
+                line,
+                "RP2354B: slowest engine call {} ms, {file}:{place}; {} of 5 ms or more",
+                slow.max_us / 1000,
+                slow.over
+            );
+            with(|e| e.bt_log(&line, now));
+            line.clear();
+            let _ = write!(
+                line,
+                "RP2354B: {} engine calls, {} us each, {} ms busy, {} took 1 ms+",
+                slow.calls,
+                slow.total_us / u64::from(slow.calls.max(1)),
+                slow.total_us / 1000,
+                slow.over_ms
+            );
+            with(|e| e.bt_log(&line, now));
+            // Code runs from flash through the XIP cache (16 KB, both cores): its hit rate over the 5 s, and how the
+            // QMI reads flash (window 0: timing, read format, read command; RP2350 datasheet §12.14).
+            let (hits, acc) = xip;
+            let m = pac::QMI.mem(0);
+            line.clear();
+            let _ = write!(
+                line,
+                "RP2354B: XIP {acc} reads, {}.{:02}% hits",
+                hits as u64 * 100 / acc.max(1) as u64,
+                hits as u64 * 10000 / acc.max(1) as u64 % 100
+            );
+            with(|e| e.bt_log(&line, now));
+            line.clear();
+            let _ = write!(
+                line,
+                "RP2354B: QMI timing {:08x} rfmt {:08x} rcmd {:08x}",
+                m.timing().read().0,
+                m.rfmt().read().0,
+                m.rcmd().read().0
+            );
+            with(|e| e.bt_log(&line, now));
+        }
+        late_max = 0;
+        late_over = 0;
+    }
 }
 
 pub fn with_board<R>(f: impl FnOnce(&mut Board) -> R) -> R {

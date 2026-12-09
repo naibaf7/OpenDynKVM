@@ -1514,6 +1514,11 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                             "[host] error updating connection parameters for {:?}: {:?}",
                                             event.handle, e
                                         );
+                                        // OpenDynKVM: to the connection too, which can ask over L2CAP instead.
+                                        let _ = host.state.connections.post_handle_event(
+                                            event.handle,
+                                            ConnectionEvent::ConnectionParamsFailed { status: event.status },
+                                        );
                                     } else {
                                         let _ = host.state.connections.post_handle_event(
                                             event.handle,

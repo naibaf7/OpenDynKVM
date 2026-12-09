@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-JLC stock and part class for every line of bom/jlcpcb_bom.csv, against what an order of N assembled boards needs.
+JLC stock and part class for every line of bom/kvm/jlcpcb_bom.csv, against what an order of N assembled boards needs.
 The evidence for jlcpcb.md section 7: which parts block the order, which are thin, how many are Extended (each
 Extended line costs a loading fee).  Stock is not reserved until an order is paid - re-run it right before ordering.
 
@@ -18,7 +18,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BOM = os.path.join(HERE, 'bom', 'jlcpcb_bom.csv')
+BOM = os.path.join(HERE, 'bom', 'kvm', 'jlcpcb_bom.csv')
 URL = 'https://jlcpcb.com/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList'
 HDRS = {'Content-Type': 'application/json', 'Accept': 'application/json', 'Origin': 'https://jlcpcb.com',
         'Referer': 'https://jlcpcb.com/parts',

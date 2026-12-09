@@ -316,14 +316,24 @@ fn push(arq: &mut Arq<8>, m: &BtMsg) {
 
 /// Reads one frame within `timeout`: the next [`FRAME_LEN`] bytes that start with the magic and pass the CRC. Bytes
 /// before a magic are skipped, which resynchronises after a lost byte.
-async fn read_frame<L: Line>(line: &mut L, raw: &mut [u8; FRAME_LEN], timeout: Duration) -> bool {
+/// What came back for a frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    Frame,
+    /// Nothing, or not the whole frame, within the time.
+    Missing,
+    /// A whole frame whose CRC failed.
+    Bad,
+}
+
+async fn read_frame<L: Line>(line: &mut L, raw: &mut [u8; FRAME_LEN], timeout: Duration) -> Reply {
     let deadline = Instant::now() + timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut b = [0u8; 1];
     loop {
         match line.read_within(&mut b, left()).await {
             Ok(1) if b[0] == kvm_proto::link::frame::MAGIC => break,
-            Ok(0) | Err(()) => return false,
+            Ok(0) | Err(()) => return Reply::Missing,
             Ok(_) => {}
         }
     }
@@ -331,11 +341,94 @@ async fn read_frame<L: Line>(line: &mut L, raw: &mut [u8; FRAME_LEN], timeout: D
     let mut got = 1;
     while got < FRAME_LEN {
         match line.read_within(&mut raw[got..], left()).await {
-            Ok(0) | Err(()) => return false,
+            Ok(0) | Err(()) => return Reply::Missing,
             Ok(n) => got += n,
         }
     }
-    Frame::decode(raw).is_ok()
+    if Frame::decode(raw).is_ok() { Reply::Frame } else { Reply::Bad }
+}
+
+/// The link's exchanges over [`LINK_WINDOW`], into the module's log (`odkvmctl device log`) when motion went to a
+/// wireless host or an exchange failed: how many, how they failed (each holds every wireless report up for the reply
+/// timeout), and where an exchange's time goes: writing the frame, waiting for the reply, idle between exchanges.
+#[derive(Default)]
+struct LinkWindow {
+    since: Option<Instant>,
+    exchanges: u32,
+    missing: u32,
+    bad: u32,
+    /// A whole, good frame the ARQ didn't take (out of sequence: one before it went missing).
+    refused: u32,
+    /// The replies that came (a missing one always takes the whole timeout).
+    reply_us: u64,
+    reply_max_us: u64,
+    write_us: u64,
+    write_max_us: u64,
+    idle_us: u64,
+    /// Motion messages sent (the motion of the exchanges' time, each put together from the mouse's reports).
+    motion: u32,
+}
+const LINK_WINDOW: Duration = Duration::from_secs(5);
+
+/// Microseconds as milliseconds with one decimal.
+struct Ms(u64);
+
+impl core::fmt::Display for Ms {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.0 / 1000, self.0 % 1000 / 100)
+    }
+}
+
+impl LinkWindow {
+    fn idle(&mut self, took: Duration) {
+        self.idle_us += took.as_micros();
+    }
+
+    fn count(&mut self, reply: Reply, failed: bool, write: Duration, took: Duration) {
+        self.since.get_or_insert_with(Instant::now);
+        self.exchanges += 1;
+        self.write_us += write.as_micros();
+        self.write_max_us = self.write_max_us.max(write.as_micros());
+        if failed {
+            match reply {
+                Reply::Missing => self.missing += 1,
+                Reply::Bad => self.bad += 1,
+                Reply::Frame => self.refused += 1,
+            }
+        } else {
+            self.reply_us += took.as_micros();
+            self.reply_max_us = self.reply_max_us.max(took.as_micros());
+        }
+        if self.since.is_some_and(|t| t.elapsed() >= LINK_WINDOW) {
+            let w = core::mem::take(self);
+            let failed = w.missing + w.bad + w.refused;
+            if failed == 0 && w.motion == 0 {
+                return;
+            }
+            use core::fmt::Write as _;
+            let now = Instant::now().as_millis() as u32;
+            // Two lines: the log keeps 96 characters of each.
+            let mut line: String<96> = String::new();
+            let _ = write!(
+                line,
+                "RP2354B: link 5 s: {} exchanges, {} motion, {failed} failed ({} no reply, {} bad, {} order)",
+                w.exchanges, w.motion, w.missing, w.bad, w.refused
+            );
+            kvm::with(|en| en.bt_log(&line, now));
+            let ok = (w.exchanges - failed).max(1) as u64;
+            line.clear();
+            let _ = write!(
+                line,
+                "RP2354B: link 5 s: write {} max {}, reply {} max {}, idle {} ms",
+                Ms(w.write_us / w.exchanges.max(1) as u64),
+                Ms(w.write_max_us),
+                Ms(w.reply_us / ok),
+                Ms(w.reply_max_us),
+                w.idle_us / 1000
+            );
+            kvm::with(|en| en.bt_log(&line, now));
+        }
+    }
 }
 
 /// Runs the link until it ends. `silent_after`: how long a module may stay without `Hello` (None: as long as it
@@ -354,6 +447,7 @@ async fn link_loop<L: Line>(
     let mut up = false;
     let mut tx = [0u8; FRAME_LEN];
     let mut rx = [0u8; FRAME_LEN];
+    let mut window = LinkWindow::default();
     // The module's boot log and anything from before.
     let mut junk = [0u8; 64];
     while let Ok(n) = line.read_within(&mut junk, Duration::from_millis(5)).await {
@@ -399,11 +493,13 @@ async fn link_loop<L: Line>(
             && let Some((host, id, data)) = take_motion()
         {
             push(&mut arq, &BtMsg::Input { host, id, data: &data });
+            window.motion += 1;
         }
         // The module had something to say last time: it may have more, so ask again at once.
         if !arq.has_pending() && !more {
             let busy = DEVICES_LIVE.load(Ordering::Relaxed) != 0 || control_busy();
             let idle = if busy { KEEPALIVE_DEVICES } else { KEEPALIVE };
+            let waited = Instant::now();
             let woke = select4(
                 TO_BT_HI.ready_to_receive(),
                 TO_BT_LO.ready_to_receive(),
@@ -411,24 +507,34 @@ async fn link_loop<L: Line>(
                 Timer::after(idle),
             )
             .await;
+            window.idle(waited.elapsed());
             if !matches!(woke, Either4::Fourth(())) {
                 continue;
             }
         }
         more = false;
         arq.next_frame().encode(&mut tx);
+        let writing = Instant::now();
         if line.write_all(&tx).await.is_err() {
             // A dongle that has no room (or is going away): try again after a while.
             Timer::after(KEEPALIVE).await;
             continue;
         }
         let errors = arq.stats.errors();
-        let reply = if L::UART { REPLY_TIMEOUT } else { REPLY_TIMEOUT_USB };
-        let got = if read_frame(line, &mut rx, reply).await { arq.receive(&rx) } else { arq.receive(&[0; FRAME_LEN]) };
-        if arq.stats.errors() == errors {
-            last_ok = Instant::now();
-        } else {
+        let timeout = if L::UART { REPLY_TIMEOUT } else { REPLY_TIMEOUT_USB };
+        let asked = Instant::now();
+        let write = asked.duration_since(writing);
+        let reply = read_frame(line, &mut rx, timeout).await;
+        let took = asked.elapsed();
+        let got = if reply == Reply::Frame { arq.receive(&rx) } else { arq.receive(&[0; FRAME_LEN]) };
+        let failed = arq.stats.errors() != errors;
+        if failed {
             LINK_ERRORS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            last_ok = Instant::now();
+        }
+        if up {
+            window.count(reply, failed, write, took);
         }
         if let Some(m) = got {
             more = true;

@@ -3,6 +3,11 @@
 Review of 2026-10-21 against [specs.md](specs.md), [design.md](design.md) (rev 5) and the datasheets in
 [datasheets/](datasheets/).
 
+> **Historical record.**  This is the design review of the board that became 0.12.0, the only board built so far.
+> Its findings and finding numbers are kept because code and other documents cite them; part references, positions
+> and versions are 0.12.0's (or earlier), not 0.21.0's.  The current design is [design.md](design.md); faults found on
+> the built board are in [hardware/errata.md](hardware/errata.md).
+
 ## 1. Scope and method
 
 **Reviewed:**

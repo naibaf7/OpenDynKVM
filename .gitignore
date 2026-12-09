@@ -85,12 +85,12 @@ Thumbs.db
 # Planning notes, not published yet
 hid_mapping.md
 
-# Panel board: optional local tooling, not published (code in tools/ stays tracked)
-hardware/panel.kicad_pcb
-hardware/panel.kicad_dru
-hardware/panel.kicad_pro
-hardware/panel-drc.rpt
-hardware/bom/panel/
+# Panel boards: optional local tooling, not published (code in tools/ stays tracked)
+hardware/panel*.kicad_pcb
+hardware/panel*.kicad_dru
+hardware/panel*.kicad_pro
+hardware/panel*-drc.rpt
+hardware/bom/panel*/
 
 # Scratch (uncommitted notes)
 /scratch/

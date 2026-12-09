@@ -1391,15 +1391,15 @@ cli-restore-choose = Laquelle ?
 cli-update-backup = Les réglages d'avant la mise à jour : { $file }
 cli-update-no-backup = Pas de copie des réglages avant la mise à jour : { $reason }
 backup-title = Sauvegardes des réglages du KVM
-backup-note = Une copie lisible de tout ce que garde le KVM : profils, raccourcis, dispositions et macros, saut d'écran, étalonnages des appareils. Gardez-en une pour tout retrouver après une réinitialisation ou sur une autre carte. Les appairages Bluetooth n'y sont pas. Une copie est aussi faite avant chaque mise à jour du firmware et chaque restauration.
+backup-note = Une copie de tout ce que garde le KVM : profils, raccourcis, dispositions et macros, saut d'écran, étalonnages des appareils. Elle ramène tout après une réinitialisation, ou sur une autre carte. Les appairages Bluetooth n'y sont pas.
 backup-now = Sauvegarder maintenant
-backup-to-folder = Sauvegarder dans un dossier…
+backup-to-folder = Enregistrer une copie ailleurs…
 backup-sim-not-written = Le KVM simulé : rien n'est écrit. Sauvegardez dans un dossier pour garder ses réglages.
-backup-written = Écrit : { $files }
+backup-written = Enregistré sous { $files }
 backup-not-written = La sauvegarde n'a pas pu être écrite : { $reason }
-backup-restore = Restaurer
-backup-none = Pas encore de sauvegarde.
-backup-open = Ouvrir une sauvegarde…
+backup-restore = Restaurer une sauvegarde
+backup-none = Pas encore de sauvegarde : « Sauvegarder maintenant » fait la première.
+backup-open = Restaurer depuis un fichier…
 backup-unreadable = Ce fichier n'est pas une sauvegarde des réglages du KVM, ou il est endommagé.
 backup-format = Cette sauvegarde est au format { $format }, que cette version ne sait pas lire. Rien n'a été restauré.
 backup-no-kvm = Cette sauvegarde ne dit pas de quel KVM elle vient. Rien n'a été restauré.
@@ -1409,7 +1409,7 @@ backup-reason-manual = Sur demande
 backup-reason-before-restore = Avant une restauration
 backup-reason-before-flash = Avant une mise à jour du firmware
 backup-other-kvm = Elle vient d'un autre KVM (numéro de série { $serial }) : c'est normal après un changement de carte, mais confirmez d'abord.
-backup-confirm = Elle est pour ce KVM
+backup-confirm = La restaurer quand même sur ce KVM
 backup-nothing = La restaurer ne changerait rien.
 backup-diff = { $count ->
     [one] La restaurer change une chose :
@@ -1435,7 +1435,32 @@ backup-diff-entries = { $count } utilisées
 backup-diff-device = { $axes } axes étalonnés, { $overrides } champs redéfinis
 backup-diff-other-device = un autre appareil, ou aucun
 backup-locked = La configuration par logiciel est désactivée : réactivez-la plus haut pour restaurer.
-backup-restore-it = Restaurer cette sauvegarde
+backup-restore-it = Restaurer
+backup-auto = Une sauvegarde est aussi faite d'elle-même avant chaque mise à jour du firmware et chaque restauration.
+backup-done = Sauvegardé.
+backup-col-made = Faite
+backup-col-why = Motif
+backup-col-firmware = Firmware
+backup-age-now = à l'instant
+backup-age-minutes = { $count ->
+    [one] il y a une minute
+   *[other] il y a { $count } minutes
+}
+backup-age-hours = { $count ->
+    [one] il y a une heure
+   *[other] il y a { $count } heures
+}
+backup-age-days = { $count ->
+    [one] il y a un jour
+   *[other] il y a { $count } jours
+}
+backup-age-unknown = date inconnue
+backup-other-kvm-short = autre KVM
+backup-unreadable-short = illisible
+backup-picked = { $why }, { $when }
+backup-picked-made = Faite le { $date } sur { $computer }, avec le firmware { $fw } sur le matériel { $board }.
+backup-restore-first = Les réglages actuels sont d'abord sauvegardés : on peut donc revenir en arrière.
+backup-undo = Pour annuler, restaurez la sauvegarde « { $why } » la plus récente de la liste.
 backup-restoring = Restauration…
 backup-waiting = Le KVM attend sa touche : appuyez dessus pour confirmer.
 backup-restored = Restauré : { $count } changé(s), { $skipped } laissé(s) de côté.

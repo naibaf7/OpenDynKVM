@@ -13,6 +13,9 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../at32f405/src/adc.rs"]
+#[allow(dead_code)] // the KVM's port readings
+mod adc;
 mod app;
 mod board;
 mod bootloader;
@@ -25,6 +28,7 @@ mod led;
 mod otg;
 #[path = "../../at32f405/src/time.rs"]
 mod time;
+mod vbus;
 mod video;
 
 use core::sync::atomic::Ordering;
@@ -239,6 +243,8 @@ async fn main(spawner: Spawner) {
     info!("{} box, firmware {=u32:#x}, UID {=[u8]:02x}", board, FW_VERSION, uid);
     if crystal {
         let (dev, reader, writer) = usb_device(board, &uid);
+        let vbus_a = vbus::init();
+        spawner.spawn(unwrap!(vbus::run(vbus_a)));
         spawner.spawn(unwrap!(usb_task(dev)));
         spawner.spawn(unwrap!(chain::upstream(reader, writer, id)));
         spawner.spawn(unwrap!(chain::downstream()));

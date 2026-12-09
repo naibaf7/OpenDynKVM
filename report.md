@@ -3,6 +3,11 @@
 **Date:** 2026-10-23 · **Board:** `hardware/kvm.kicad_pcb` (rev 5, routed and refreshed 2026-10-23)
 · **Firmware:** `firmware/rp2354`, `firmware/at32f405`, `crates/*` · **Datasheets:** `datasheets/` (local)
 
+> **Historical record.**  This is the design review of the board that became 0.12.0, the only board built so far.
+> Its findings and finding numbers are kept because code and other documents cite them; part references, positions
+> and versions are 0.12.0's (or earlier), not 0.21.0's.  The current design is [design.md](design.md); faults found on
+> the built board are in [hardware/errata.md](hardware/errata.md).
+
 This is a verification pass over the finished design. The earlier schematic review
 [`analysis.md`](analysis.md) (rev 5, 2026-10-21) is re-checked here; every one of its 15 findings is marked
 **fixed**, **open** or **doc**, and new findings are at the end.

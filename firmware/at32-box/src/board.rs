@@ -5,6 +5,7 @@
 //! |---|---|---|---|
 //! | PA0 | the monitor's HPD (input) | | |
 //! | PA1 | `MUX_EN` (both muxes) | | |
+//! | PA3 | Port A's VBUS × 10/32 (the TPS2121's PR1 tap; analog, ADC1_IN3: vbus.rs) | | |
 //! | PA4 / PA5 | | PI3DPX1203B `PRSNT#` (high = power-down) / - | PC A / PC B HPD FET gate (low = HPD high, input = HPD low) |
 //! | PA6 | | | PC C HPD FET gate (low = HPD high, input = HPD low) |
 //! | PA7 | the status LED's data | | |
@@ -34,6 +35,7 @@ pub enum Board {
 pub const MODE_INPUT: u32 = 0b00;
 pub const MODE_OUTPUT: u32 = 0b01;
 pub const MODE_MUX: u32 = 0b10;
+pub const MODE_ANALOG: u32 = 0b11;
 pub const PULL_UP: u32 = 0b01;
 const MUX_I2C: u32 = 4;
 
@@ -112,6 +114,11 @@ impl Pin {
     pub fn input(self) {
         self.mode(MODE_INPUT);
     }
+
+    /// For the ADC: the digital input off (it would sit between its thresholds).
+    pub fn analog(self) {
+        self.mode(MODE_ANALOG);
+    }
 }
 
 /// Sets the 2-bit field of pin `p`.
@@ -121,6 +128,8 @@ fn field2(old: u32, p: u32, v: u32) -> u32 {
 
 pub const MON_HPD: Pin = Pin(gpioa, 0);
 pub const MUX_EN: Pin = Pin(gpioa, 1);
+/// Port A's VBUS through the TPS2121's PR1 divider (22k / 10k: 1.56 V at 5 V), ADC1_IN3.
+pub const VBUS_A: Pin = Pin(gpioa, 3);
 /// Type B: the redriver's `PRSNT#`, high = power-down (its 10k pull-down runs it while this chip is in reset).
 pub const RD_PRSNT_N: Pin = Pin(gpioa, 4);
 /// Type A: the gates of the 2N7002s that pull the PCs' HPD low (2026-12-02). Each gate has 100k up to its PC's own
@@ -161,6 +170,7 @@ pub fn init() -> Board {
         p.input();
     }
     BUTTON.pull_up(); // the boards have no pull-up of their own on PC13: this chip's
+    VBUS_A.analog();
     MUX_EN.output(true);
     for p in [MUX1_AB, MUX1_SB, MUX2_AB, MUX2_SB] {
         p.output(false);

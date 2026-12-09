@@ -314,7 +314,7 @@ def build():
     return dict(PARTS=PARTS, LAYOUT=LAYOUT, BLOCK_TITLES=BLOCK_TITLES, NOTES=NOTES, FLAGS=['GND', '+3V3', 'MON_5V', 'PORT_A_5V', 'PORT_B_5V', 'PORT_C_5V', 'VBUS_PWR', 'CC_VDD_A', 'CC_VDD_B'],   # nets with no power output pin: the bucks' outputs leave through inductors, MON_5V through the PTC, the PCs' 5 V comes from the PCs
                 PROJECT=PROJECT, ROOT_UUID=ROOT_UUID, NS=NS, HERE=HERE, OUT=OUT,
                 SYSLIB=SYSLIB, PRJLIB=PRJLIB, STUB=STUB, GRID=GRID, COLUMN_W=230.0,
-                TITLE='Type A 3:1 Extension Box', DATE='2026-12-01', REV='0.1',
+                TITLE='Type A 3:1 Extension Box', DATE='2026-12-01', REV='0.2',
                 TEXT_PREFIX='Type A 3:1 Extension Box  -  generated schematic (see extensions_plan.md)')
 
 # ══ PCB spec (build_pcb) ════════════════════════════════════════════════════════

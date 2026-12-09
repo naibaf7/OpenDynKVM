@@ -138,12 +138,18 @@ impl Wire {
     }
 }
 
-/// How long the rest of a frame may take once its magic is in. On the UART a frame takes 0.24 ms, and a short wait
-/// resynchronises after noise. On USB a frame is two packets, a millisecond or more apart while the RP2354B is busy,
-/// and USB delivers both: until 0.1.21 the UART's 5 ms dropped frames whose second packet came late, and the RP2354B
-/// waited for a reply that never came (it waits 40 ms on USB).
+/// The UART is behind a board's USB-to-UART bridge (the ESP32 on a front port), not on the KVM's board.
+static BRIDGE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// How long the rest of a frame may take once its magic is in. On the board's UART a frame takes 0.24 ms, and a short
+/// wait resynchronises after noise. Over USB a frame is two packets (64 and 8 bytes), a millisecond or more apart while
+/// the RP2354B is busy, and USB delivers both: the C3's own USB port and a bridge's UART alike. Until 0.1.21 the C3's
+/// USB port, and until 0.1.69 a bridge, had the board's 5 ms: a frame whose second packet came late was dropped, and the
+/// RP2354B waited 40 ms for a reply that never came and sent the frame again, no input meanwhile (the ESP32 on a
+/// bridge, 2026-12-09: thousands of failed exchanges while the mouse went to a wireless host, none while idle).
 fn rest_of_frame(wire: &Wire) -> Duration {
     match wire {
+        Wire::Uart(_) if BRIDGE.load(core::sync::atomic::Ordering::Relaxed) => Duration::from_millis(30),
         Wire::Uart(_) => Duration::from_millis(5),
         #[cfg(target_arch = "riscv32")]
         Wire::Usb(_) => Duration::from_millis(30),
@@ -153,6 +159,11 @@ fn rest_of_frame(wire: &Wire) -> Duration {
 /// Reads one frame: skips to the magic, then reads the rest. A frame whose CRC fails is dropped (the ARQ treats it as
 /// lost), and the next magic resynchronises.
 async fn read_frame(wire: &mut Wire, raw: &mut [u8; FRAME_LEN]) -> bool {
+    read_frame_timed(wire, raw, &mut 0).await
+}
+
+/// [`read_frame`], and how long the rest of the frame took after its magic (`rest_us`).
+async fn read_frame_timed(wire: &mut Wire, raw: &mut [u8; FRAME_LEN], rest_us: &mut u64) -> bool {
     let mut b = [0u8; 1];
     loop {
         match wire.read(&mut b).await {
@@ -164,12 +175,17 @@ async fn read_frame(wire: &mut Wire, raw: &mut [u8; FRAME_LEN]) -> bool {
     raw[0] = MAGIC;
     let mut got = 1;
     let rest = rest_of_frame(wire);
+    let started = embassy_time::Instant::now();
     while got < FRAME_LEN {
         match with_timeout(rest, wire.read(&mut raw[got..])).await {
             Ok(Ok(n)) => got += n,
-            _ => return false,
+            _ => {
+                *rest_us = started.elapsed().as_micros();
+                return false;
+            }
         }
     }
+    *rest_us = started.elapsed().as_micros();
     Frame::decode(raw).is_ok()
 }
 
@@ -257,6 +273,7 @@ async fn open(lines: Lines) -> (Wire, [u8; FRAME_LEN]) {
         if let Ok(first) = with_timeout(Duration::from_millis(250), valid_frame(&mut wire)).await {
             // No log pin on either (the bridge's line is UART0's): only the RP2354B gets the lines.
             log::off();
+            BRIDGE.store(speeds[at] == BRIDGE_BAUD, core::sync::atomic::Ordering::Relaxed);
             let place = if speeds[at] == BAUD { "the KVM's board" } else { "a USB-to-UART bridge" };
             log::line(format_args!("link: UART0 at {} baud ({place})", speeds[at]));
             return (wire, first);
@@ -264,6 +281,35 @@ async fn open(lines: Lines) -> (Wire, [u8; FRAME_LEN]) {
         let Wire::Uart(u) = wire;
         uart = u;
         at = (at + 1) % speeds.len();
+    }
+}
+
+/// This side's exchanges over 5 s, into the log when one was slow: how long the rest of a frame took after its magic
+/// (the RP2354B's second USB packet, on a bridge), how long the answer took, how long the Bluetooth side kept a message
+/// waiting (the next frame waits meanwhile), and the frames dropped.
+#[derive(Default)]
+struct Window {
+    since: Option<embassy_time::Instant>,
+    frames: u32,
+    dropped: u32,
+    rest_max_us: u64,
+    answer_max_us: u64,
+    held_us: u64,
+    held_max_us: u64,
+}
+
+impl Window {
+    fn done(&mut self) {
+        if !self.since.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+            return;
+        }
+        let w = core::mem::take(self);
+        if w.dropped > 0 || w.rest_max_us >= 3000 || w.answer_max_us >= 2000 || w.held_max_us >= 1000 {
+            log::line(format_args!(
+                "link 5 s: {} frames, {} dropped, rest max {} us, answer max {} us, held {} us (max {})",
+                w.frames, w.dropped, w.rest_max_us, w.answer_max_us, w.held_us, w.held_max_us
+            ));
+        }
     }
 }
 
@@ -275,18 +321,26 @@ pub async fn run(lines: Lines) {
     let hello = BtMsg::Hello { proto: PROTOCOL_VERSION, fw_version: crate::FW_VERSION, role: ROLE, flags: HELLO_FLAGS };
     send(&hello);
     let mut pending = Some(first);
+    let mut window = Window::default();
     loop {
         // Only answer: the RP2354B starts every exchange (every 5 ms at least).
         let raw = match pending.take() {
             Some(raw) => raw,
             None => {
                 let mut raw = [0u8; FRAME_LEN];
-                if !read_frame(&mut wire, &mut raw).await {
+                let mut rest_us = 0;
+                let ok = read_frame_timed(&mut wire, &mut raw, &mut rest_us).await;
+                window.since.get_or_insert_with(embassy_time::Instant::now);
+                window.rest_max_us = window.rest_max_us.max(rest_us);
+                if !ok {
+                    window.dropped += 1;
                     continue;
                 }
                 raw
             }
         };
+        let answering = embassy_time::Instant::now();
+        window.frames += 1;
         // The other reports in their order, then the devices' newest whole-state reports: once nothing else waits, or
         // after `LATEST_WAIT` exchanges.
         while arq.free(Prio::High) > 0 {
@@ -313,6 +367,7 @@ pub async fn run(lines: Lines) {
         let got = arq.receive(&raw);
         arq.next_frame().encode(&mut tx);
         wire.write(&tx).await;
+        window.answer_max_us = window.answer_max_us.max(answering.elapsed().as_micros());
         if let Some(m) = got {
             match BtMsg::decode(&m) {
                 Ok(BtMsg::Hello { .. }) => {
@@ -326,12 +381,17 @@ pub async fn run(lines: Lines) {
                     enter_rom();
                 }
                 Ok(_) => {
+                    let held = embassy_time::Instant::now();
                     if let Either::Second(()) = select(FROM_RP.send(m), Timer::after_millis(50)).await {
                         log::line(format_args!("link: Bluetooth side busy, message dropped"));
                     }
+                    let us = held.elapsed().as_micros();
+                    window.held_us += us;
+                    window.held_max_us = window.held_max_us.max(us);
                 }
                 Err(_) => {}
             }
         }
+        window.done();
     }
 }

@@ -1,6 +1,7 @@
 //! ADC1 readings of this PC's USB-C port: VBUS through a 2:1 divider (PA0, IN0), CC1 (PA1, IN1), CC2 (PB0, IN8); and
 //! for the diagnostics the chip's own temperature sensor (IN16) and 1.20 V reference VINTRV (IN17), which give VDDA:
-//! the board's 3.3 V (DS v2.03 §2.15, Tables 53–54).
+//! the board's 3.3 V (DS v2.03 §2.15, Tables 53–54). The extension boxes' firmware uses it too, for Port A's VBUS (PA3,
+//! IN3: firmware/at32-box/src/vbus.rs).
 
 use at32f4xx_pac::at32f405 as pac;
 
@@ -17,7 +18,7 @@ const TS_V25_UV: i32 = 490_000;
 const TS_UV_PER_DECI_C: i32 = 169;
 /// ADCCLK = HCLK / 6 = 24 MHz (max 28 MHz; ADCDIV n divides by n + 2, RM v2.02 §19.5.16).
 const ADCDIV_HCLK_6: u8 = 4;
-/// Longest sample time (CC lines are high-impedance through 5.1 kΩ).
+/// Longest sample time (CC lines are high-impedance through 5.1 kΩ, the boxes' VBUS tap through 6.9 kΩ).
 const SAMPLE_TIME_MAX: u32 = 0b111;
 /// Ordinary-channel trigger: software (`ADC12_ORDINARY_TRIG_SOFTWARE` in Artery's library). On this ADC `OCSWTRG`
 /// starts a conversion only while the trigger is enabled (`OCTEN`) and set to software, as Artery's
@@ -36,9 +37,8 @@ pub fn init() {
     let com = unsafe { &*pac::ADCCOM::ptr() };
     com.cctrl().modify(|_, w| unsafe { w.adcdiv().bits(ADCDIV_HCLK_6) });
     let a = adc();
-    let spt = (SAMPLE_TIME_MAX << (3 * CH_VDET as u32))
-        | (SAMPLE_TIME_MAX << (3 * CH_CC1 as u32))
-        | (SAMPLE_TIME_MAX << (3 * CH_CC2 as u32));
+    // IN0–IN9, three bits each: every pin channel at the longest, whichever of them a board reads
+    let spt = (0..10).fold(0, |spt, ch| spt | SAMPLE_TIME_MAX << (3 * ch));
     a.spt2().write(|w| unsafe { w.bits(spt) });
     // IN16 and IN17 need at least 5.1 µs of sampling (DS Tables 53–54): the longest is 10 µs at 24 MHz.
     let spt1 = (SAMPLE_TIME_MAX << (3 * (CH_TEMP as u32 - 10))) | (SAMPLE_TIME_MAX << (3 * (CH_VINTRV as u32 - 10)));

@@ -60,6 +60,14 @@ pub enum GattConnectionEvent<'stack, 'server, P: PacketPool> {
         /// Supervision timeout.
         supervision_timeout: Duration,
     },
+    /// OpenDynKVM: the controller couldn't change the connection parameters: `LE Connection Update Complete` came with
+    /// an error, after the command itself was taken. A peripheral's request over the link layer that the central
+    /// doesn't know (`UNSUPPORTED_REMOTE_FEATURE`) ends here, so [`crate::connection::Connection::update_connection_params`] couldn't fall
+    /// back to L2CAP by itself: [`crate::connection::Connection::request_connection_params_l2cap`] is the way then.
+    ConnectionParamsFailed {
+        /// Why.
+        status: Status,
+    },
     /// The subrating was updated for this connection.
     SubratingParamsUpdated {
         /// Subrate factor: only every `subrate_factor`-th connection event is used.
@@ -232,6 +240,9 @@ impl<'stack, 'server, P: PacketPool> GattConnection<'stack, 'server, P> {
                     continuation_number,
                     supervision_timeout,
                 },
+                ConnectionEvent::ConnectionParamsFailed { status } => {
+                    GattConnectionEvent::ConnectionParamsFailed { status }
+                }
                 ConnectionEvent::RequestConnectionParams(req) => GattConnectionEvent::RequestConnectionParams(req),
                 ConnectionEvent::PhyUpdated { tx_phy, rx_phy } => GattConnectionEvent::PhyUpdated { tx_phy, rx_phy },
                 ConnectionEvent::DataLengthUpdated {

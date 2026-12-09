@@ -140,6 +140,15 @@ export function link_close(l) {
   end(l, 'closed');
 }
 export function sleep_ms(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+// The firmware the page names (OPENDYN_FIRMWARE_URL: a folder, relative to the page), one file; null without one.
+export async function firmware_fetch(name) {
+  const base = globalThis.OPENDYN_FIRMWARE_URL;
+  if (!base) return null;
+  const r = await fetch(new URL(name, new URL(base, document.baseURI)));
+  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+  return new Uint8Array(await r.arrayBuffer());
+}
 "#)]
 extern "C" {
     fn hid_supported() -> bool;
@@ -161,6 +170,8 @@ extern "C" {
     fn link_name(link: &JsValue) -> String;
     fn link_close(link: &JsValue);
     fn sleep_ms(ms: f64) -> Promise;
+    #[wasm_bindgen(catch)]
+    fn firmware_fetch(name: &str) -> Result<Promise, JsValue>;
 }
 
 /// What a page's promise refused with, as text.
@@ -177,6 +188,17 @@ async fn wait(p: Result<Promise, JsValue>) -> Result<JsValue, String> {
 /// Waits `d`, the page's event loop running meanwhile.
 pub async fn sleep(d: Duration) {
     let _ = JsFuture::from(sleep_ms(d.as_secs_f64() * 1000.0)).await;
+}
+
+/// The firmware file `name` the page names (`firmware::web`); None if the page names none.
+pub async fn fetch_firmware(name: &str) -> Result<Option<Vec<u8>>, String> {
+    let v = wait(firmware_fetch(name)).await?;
+    Ok((!v.is_null() && !v.is_undefined()).then(|| Uint8Array::new(&v).to_vec()))
+}
+
+/// A line in the browser's console.
+pub(crate) fn console_warn(s: &str) {
+    web_sys::console::warn_1(&s.into());
 }
 
 /// The browser offers WebHID: the KVM's control interface on a PC port.

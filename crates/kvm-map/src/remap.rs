@@ -508,12 +508,11 @@ impl Remap {
     pub fn input(&mut self, km: &mut Keymap, phys: &PosSet, now: u32) -> Steps {
         self.now = now;
         self.steps.clear();
+        // Releases first, then presses, each in position order; only what changed (a mouse moving changes nothing).
+        let was = self.phys;
         for down in [false, true] {
-            for pos in 0..POSITIONS as u16 {
-                let (was, is) = (self.phys.has(pos), phys.has(pos));
-                if was != is && is == down {
-                    self.combo_event(km, Ev::key(pos, down, now));
-                }
+            for pos in was.changes(phys, down) {
+                self.combo_event(km, Ev::key(pos, down, now));
             }
         }
         self.phys = *phys;

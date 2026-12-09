@@ -127,6 +127,8 @@ struct App {
     /// confirmed.
     mirror_backup: Option<std::path::PathBuf>,
     mirror_confirmed: bool,
+    /// The backups folder's copies as the card lists them, read again only when its files change.
+    backup_rows: Vec<odkvmctl::mirror::Listed>,
     /// A wireless host's "may control the KVM" just turned on here: the KVM waits for its key until then.
     bt_allow_asked: Option<(u8, odkvmctl::time::Instant)>,
     hotkeys_loaded: bool,
@@ -307,6 +309,7 @@ impl App {
             unlock_note: None,
             mirror_backup: None,
             mirror_confirmed: false,
+            backup_rows: Vec::new(),
             fw: install::Files::new(),
             keymaps: keymaps::Editor::default(),
             diag_asked: None,
@@ -916,6 +919,16 @@ mod tests {
         Some(egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32))
     }
 
+    /// The centre of the backup list's row whose label (when, why, firmware) has `part` as one of its parts.
+    fn row_at(out: &egui::FullOutput, part: &str) -> Option<egui::Pos2> {
+        let nodes = &out.platform_output.accesskit_update.as_ref()?.nodes;
+        let (_, n) = nodes.iter().find(|(_, n)| {
+            n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.split(", ").any(|p| p == part))
+        })?;
+        let r = n.bounds()?;
+        Some(egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32))
+    }
+
     /// The backup card (Settings): a backup picked shows what restoring it changes and the restore button, and the
     /// button stays put for the frames after the worker has answered.
     #[test]
@@ -932,7 +945,9 @@ mod tests {
                     .unwrap();
             odkvmctl::mirror::save_backup(&env, None).unwrap()
         };
-        let name = backup_path.file_name().unwrap().to_string_lossy().into_owned();
+        // Its row in the list: "just now, On request, <firmware>".
+        let name = odkvmctl::mirror::Reason::Manual.text();
+        assert!(backup_path.exists());
         // The live simulator now differs from the backup, so the diff is not empty.
         let (ctx, mut app, shared) = simulated();
         app.page = Page::Settings;
@@ -961,7 +976,7 @@ mod tests {
             out
         };
         // Pick the backup from the list.
-        let at = button_at(&run(&mut app, vec![]), &name).unwrap_or_else(|| panic!("no backup label {name:?}"));
+        let at = row_at(&run(&mut app, vec![]), &name).unwrap_or_else(|| panic!("no backup label {name:?}"));
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,
@@ -1631,22 +1646,39 @@ mod tests {
         odkvmctl::i18n::init(Some("en"));
         let backup_path = {
             let mut c = odkvmctl::Client::new(Box::new(odkvmctl::sim::SimTransport::new()));
-            let env =
+            let mut env =
                 odkvmctl::mirror::capture(&mut c, odkvmctl::mirror::Source::Cli, odkvmctl::mirror::Reason::Manual)
                     .unwrap();
-            odkvmctl::mirror::save_backup(&env, None).unwrap()
+            let path = odkvmctl::mirror::save_backup(&env, None).unwrap();
+            // Older copies of every kind, one from another KVM, and a damaged one.
+            let folder = odkvmctl::mirror::backups_dir().unwrap();
+            let now = odkvmctl::mirror::now_secs();
+            for (prefix, ago) in
+                [("before-flash", 3 * 3600), ("before-restore", 26 * 3600), ("before-flash", 4 * 86_400)]
+            {
+                let name = format!("{prefix}-{}.json", odkvmctl::mirror::timestamp(now - ago));
+                odkvmctl::mirror::save_to(&folder.join(name), &env).unwrap();
+            }
+            env.kvm.serial = "1234ABCD".into();
+            let name = format!("kvm-settings-{}.json", odkvmctl::mirror::timestamp(now - 9 * 86_400));
+            odkvmctl::mirror::save_to(&folder.join(name), &env).unwrap();
+            let name = format!("kvm-settings-{}.json", odkvmctl::mirror::timestamp(now - 20 * 86_400));
+            std::fs::write(folder.join(name), b"damaged").unwrap();
+            path
         };
-        let name = backup_path.file_name().unwrap().to_string_lossy().into_owned();
+        // The one from another KVM: its row says "9 days ago".
+        let name = fl!("backup-age-days", count = 9);
+        assert!(backup_path.exists());
         let (ctx, mut app, shared) = simulated();
         app.page = Page::Settings;
         app.send(UiCmd::Config(ConfigValue::LedBrightness(200)));
         ctx.enable_accesskit();
         let mut frame = eframe::Frame::_new_kittest();
         let mut time = 0.0;
-        let (w, h) = (900, 1500);
+        let (w, h) = (900, 2300);
         let mut canvas = Canvas::new(w, h);
         let mut run = |app: &mut App, events: Vec<egui::Event>| {
-            time += 1.0;
+            time += 0.05;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))),
                 time: Some(time),
@@ -1658,19 +1690,9 @@ mod tests {
         };
         let at = {
             let mut o = run(&mut app, vec![]);
-            if let Some(u) = o.platform_output.accesskit_update.as_ref() {
-                for (_, n) in u.nodes.iter() {
-                    if let Some(l) = n.label() {
-                        if l.contains("json") {
-                            println!("label {l:?} role {:?} bounds {:?}", n.role(), n.bounds());
-                        }
-                    }
-                }
-            }
-            let at = button_at(&o, &name).expect("no backup label");
-            println!("label {name:?} at {at:?}");
+            canvas.textures(&o.textures_delta);
             o.textures_delta.clear();
-            at
+            row_at(&o, &name).expect("no backup row")
         };
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
@@ -1679,11 +1701,11 @@ mod tests {
             modifiers: Default::default(),
         };
         let mut o = run(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+        canvas.textures(&o.textures_delta);
         o.textures_delta.clear();
         let mut o = run(&mut app, vec![button(false)]);
+        canvas.textures(&o.textures_delta);
         o.textures_delta.clear();
-        println!("mirror_backup: {:?}", app.mirror_backup);
-        println!("backups: {:?}", odkvmctl::mirror::list_backups());
         let deadline = odkvmctl::time::Instant::now() + odkvmctl::time::Duration::from_secs(10);
         loop {
             if shared.lock().unwrap().mirror_info.as_ref().is_some_and(|r| r.is_ok()) {

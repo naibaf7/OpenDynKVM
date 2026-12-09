@@ -400,4 +400,5 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(system::ticker()));
     spawner.spawn(unwrap!(system::reboots()));
     spawner.spawn(unwrap!(diag::run()));
+    spawner.spawn(unwrap!(kvm::lag_watch()));
 }

@@ -500,8 +500,8 @@ for n, at_port in ((1, 4), (2, 1)):
 # ══ 11-12. AT32F405 #1 / #2: the HS devices each PC sees ═══════════════════════
 for n in (1, 2):
     block(11 + n - 1)
-    # OTGFS1: PA11/PA12 (pins 32/33), D- / D+ to the middle port.  NC today (design.md section 12); the board 0.21.0
-    # gives it a home (scratch/4USB.md section 3.7).  AT1: AT32 #1 drives PC3 directly (no switch); AT2: S_PC's 2D.
+    # OTGFS1: PA11/PA12 (pins 32/33), D- / D+ to a middle port (scratch/4USB.md section 3.7): AT32 #1 drives PC3
+    # directly (no switch), AT32 #2 PC4 through S_PC's 2D.
     # SINK_OFF: PB5 (pin 41), the port's sink gate - the AT32 drives the middle port's sink gate (section 3.2).
     fs_dm = f'PC{n + 2}_DM' if n == 1 else 'AT2_FS_DM'
     fs_dp = f'PC{n + 2}_DP' if n == 1 else 'AT2_FS_DP'
@@ -702,35 +702,33 @@ GAP = 0.35              # minimum courtyard gap for auto-placed parts: room for 
 USB_C_Y = Y0 + 3.65                 # receptacle face flush with the rear edge (OpenRower geometry)
 USB_A_Y = Y1 - 13.2                 # pad row; receptacle face flush with the front edge
 REAR_X = {'J101': 115.0, 'J301': 145.0, 'J401': 175.0, 'J201': 205.0}  # USB-C centres, 30 mm pitch (4USB.md section 2.1)
-# USB-A centres (0.19.0): four ports at a 26 mm pitch, symmetric about the board's centre line, so each outer port's
-# courtyard is 12.37 mm from its side edge.  Aux 1 (block 18, no router) sits between Mouse and Aux 2 (block 15, the
-# Other port up to 0.18.0).  Up to
-# 0.18.0: three ports at a 35 mm pitch (125 / 160 / 195), each macro's parts west of its connector and its LED at the
-# front edge beside it; four did not fit that way.
+# USB-A centres: four ports at a 26 mm pitch, symmetric about the board's centre line, so each outer port's courtyard
+# is 12.37 mm from its side edge.  Aux 1 (block 18, no router) sits between Mouse and Aux 2 (block 15).  0.12.0 had
+# three ports at a 35 mm pitch (125 / 160 / 195), each macro's parts west of its connector; four did not fit that way.
 PORT_C = {'KB': 121.0, 'MS': 147.0, 'A1': 173.0, 'A2': 199.0}
 PORT_BLOCK = {'KB': 13, 'MS': 14, 'A2': 15, 'A1': 18}
 PORT_X = {p: c - 3.5 for p, c in PORT_C.items()}           # USB-A pin 1 (VBUS); D-/D+ at +2.5/+4.5
-# Side LEDs at 0 degrees: the lens (the footprint's +Y side, away from its pads) faces the front edge, 0.5 mm from it.
-# Up to 0.16.0 they sat at 180 degrees, pads 0.5 mm from the edge, and shone into the board (errata E3).  The
-# courtyard keeps the same span (body 1.36 mm and courtyard 1.6 mm south of the origin, 0.85 mm north of it).
-# 0.19.0: the four port LEDs are on the bottom, centred under their USB-A (0 degrees, flipped left-right, so the lens
-# still faces the front edge); PC1 / PC2 stay on top at the two front corners.
+# Side LEDs at 0 degrees: the lens (the footprint's +Y side, away from its pads) faces the front edge, 0.5 mm from it
+# (0.12.0 had them at 180 degrees, pads at the edge, shining into the board: errata E3).  All six are on the bottom:
+# the four port LEDs centred under their USB-A, the two PC LEDs inboard of the front mounting holes (flipped
+# left-right, so the lens still faces the front edge).
 LED_Y = Y1 - 0.5 - 1.36
 
-KEY = (160.0, 153.5)                # MX key, centred left-right, right behind the middle USB-A port
+KEY = (160.0, 153.5)                # MX key, centred left-right, behind the gap between the Mouse and Aux 1 ports
 KEY_CLEAR = 11.25                   # no parts within the 18 mm keycap + 2.25 mm
 
 # Floor plan, rows from the rear edge:
-#  1. three identical input macros (IN_MACRO): USB-C, ESD, USB2514B (ports south, upstream + crystal west), under
-#     PC1 (Hub-1), PWR/SERVICE (Hub-0) and PC2 (Hub-2)
+#  1. the rear strip: four USB-C (PC1, PC3, PC4, PC2); the input macros (IN_MACRO: USB-C, ESD, USB2514B, ports
+#     south, upstream + crystal west) under PC1 (Hub-1) and PC2 (Hub-2), the middle-port macros under PC3 / PC4 and the
+#     power path between them (the 0.21.0 floor plan below)
 #  2. AT32F405 #1 | RP2354B | AT32F405 #2, mirrored about the centre line: each AT32's SPI side faces the RP
 #     (AT32 #2 is AT32 #1 turned 180 degrees, so its OTGHS faces south); the RP's crystal sits beside it
-#  3. the MX key, centred, right behind the middle USB-A port
+#  3. the MX key, centred, with Hub-0 east of it
 #  4. four output macros (OUT_MACRO, all hand-placed): USB-A at the front edge; behind it a column with the ESD right
 #     behind the D-/D+ pins and the 1:3 router north of it, the VBUS switch and its resistors west of the ESD; the
 #     220 uF bulk in the gap west of the connector; the port LED on the bottom under the connector
 #  The auto-placed passives of the first input macro are copied into the others (MACRO_TWINS).  Then the rest: power
-#  path and service switch between the input macros, LED buffer by the key.
+#  path and the service switches (S_RP, S_PC), the LED buffer by the key.
 IN_MACRO = {   # {p} = USB-C block, {h} = hub block: (dx from the USB-C centre, y, rotation)
     'J{p}01': (0.0, USB_C_Y, 180), 'U{p}01': (0.0, 113.0, 270),      # ESD: D-/D+ run straight through it.  rev 9 puts
     #                            all three at 113.0 (1.0 mm north of the old spot): the service ESD had to go there

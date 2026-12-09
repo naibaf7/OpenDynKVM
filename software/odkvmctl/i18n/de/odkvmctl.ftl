@@ -1385,15 +1385,15 @@ cli-restore-choose = Welche?
 cli-update-backup = Die Einstellungen vor dem Update: { $file }
 cli-update-no-backup = Keine Kopie der Einstellungen vor dem Update: { $reason }
 backup-title = Sicherungen der Einstellungen des KVM
-backup-note = Eine lesbare Kopie von allem, was der KVM speichert: Profile, Hotkeys, Belegungen und Makros, Bildschirmwechsel, die Kalibrierung der Geräte. Bewahren Sie eine auf, um nach einem Zurücksetzen oder auf einer anderen Platine alles zurückzuholen. Bluetooth-Kopplungen sind nicht darin. Vor jedem Firmware-Update und jeder Wiederherstellung wird ebenfalls eine Kopie gemacht.
+backup-note = Eine Kopie von allem, was der KVM speichert: Profile, Hotkeys, Belegungen und Makros, Bildschirmwechsel, die Kalibrierung der Geräte. Damit kommt alles nach einem Zurücksetzen oder auf einer anderen Platine zurück. Bluetooth-Kopplungen sind nicht darin.
 backup-now = Jetzt sichern
-backup-to-folder = In einen Ordner sichern…
+backup-to-folder = Kopie anderswo speichern…
 backup-sim-not-written = Der simulierte KVM: nichts geschrieben. In einen Ordner sichern, um seine Einstellungen zu behalten.
-backup-written = Geschrieben: { $files }
+backup-written = Gespeichert als { $files }
 backup-not-written = Die Sicherung konnte nicht geschrieben werden: { $reason }
-backup-restore = Wiederherstellen
-backup-none = Noch keine Sicherungen.
-backup-open = Sicherung öffnen…
+backup-restore = Eine Sicherung wiederherstellen
+backup-none = Noch keine Sicherungen: „Jetzt sichern“ macht die erste.
+backup-open = Aus einer Datei wiederherstellen…
 backup-unreadable = Diese Datei ist keine Sicherung der Einstellungen des KVM, oder sie ist beschädigt.
 backup-format = Diese Sicherung hat das Format { $format }, das diese Version nicht lesen kann. Nichts wurde wiederhergestellt.
 backup-no-kvm = Diese Sicherung sagt nicht, von welchem KVM sie stammt. Nichts wurde wiederhergestellt.
@@ -1403,7 +1403,7 @@ backup-reason-manual = Auf Wunsch
 backup-reason-before-restore = Vor einer Wiederherstellung
 backup-reason-before-flash = Vor einem Firmware-Update
 backup-other-kvm = Sie stammt von einem anderen KVM (Seriennummer { $serial }): nach einem Platinenwechsel in Ordnung, aber erst bestätigen.
-backup-confirm = Sie ist für diesen KVM
+backup-confirm = Trotzdem auf diesem KVM wiederherstellen
 backup-nothing = Sie wiederherzustellen würde nichts ändern.
 backup-diff = { $count ->
     [one] Die Wiederherstellung ändert eine Sache:
@@ -1429,7 +1429,32 @@ backup-diff-entries = { $count } belegt
 backup-diff-device = { $axes } kalibrierte Achsen, { $overrides } umdefinierte Felder
 backup-diff-other-device = ein anderes Gerät oder keines
 backup-locked = Die Konfiguration per Software ist aus: oben wieder einschalten, um wiederherzustellen.
-backup-restore-it = Diese Sicherung wiederherstellen
+backup-restore-it = Wiederherstellen
+backup-auto = Vor jedem Firmware-Update und jeder Wiederherstellung wird außerdem von selbst eine Sicherung gemacht.
+backup-done = Gesichert.
+backup-col-made = Erstellt
+backup-col-why = Anlass
+backup-col-firmware = Firmware
+backup-age-now = gerade eben
+backup-age-minutes = { $count ->
+    [one] vor einer Minute
+   *[other] vor { $count } Minuten
+}
+backup-age-hours = { $count ->
+    [one] vor einer Stunde
+   *[other] vor { $count } Stunden
+}
+backup-age-days = { $count ->
+    [one] vor einem Tag
+   *[other] vor { $count } Tagen
+}
+backup-age-unknown = Datum unbekannt
+backup-other-kvm-short = anderer KVM
+backup-unreadable-short = nicht lesbar
+backup-picked = { $why }, { $when }
+backup-picked-made = Erstellt { $date } auf { $computer }, mit Firmware { $fw } auf Hardware { $board }.
+backup-restore-first = Die aktuellen Einstellungen werden zuerst gesichert, das lässt sich also rückgängig machen.
+backup-undo = Zum Rückgängigmachen die neueste Sicherung „{ $why }“ in der Liste wiederherstellen.
 backup-restoring = Wird wiederhergestellt…
 backup-waiting = Der KVM wartet auf seine Taste: zum Bestätigen drücken.
 backup-restored = Wiederhergestellt: { $count } geändert, { $skipped } ausgelassen.

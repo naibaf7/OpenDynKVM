@@ -1387,15 +1387,15 @@ cli-restore-choose = Which one?
 cli-update-backup = The settings before the update: { $file }
 cli-update-no-backup = No copy of the settings before the update: { $reason }
 backup-title = Backups of the KVM's settings
-backup-note = A readable copy of everything the KVM keeps: profiles, hotkeys, keymaps and macros, screen hop, the devices' calibrations. Keep one to bring it all back after a reset or onto another board. Bluetooth pairings are not in it. A copy is also made before every firmware update and every restore.
+backup-note = A copy of everything the KVM keeps: profiles, hotkeys, keymaps and macros, screen hop, the devices' calibrations. It brings it all back after a reset, or onto another board. Bluetooth pairings are not in it.
 backup-now = Back up now
-backup-to-folder = Back up to a folder…
+backup-to-folder = Save a copy elsewhere…
 backup-sim-not-written = The simulated KVM: nothing written. Back up to a folder to keep its settings.
-backup-written = Written: { $files }
+backup-written = Saved as { $files }
 backup-not-written = The backup couldn't be written: { $reason }
-backup-restore = Restore
-backup-none = No backups yet.
-backup-open = Open a backup…
+backup-restore = Restore a backup
+backup-none = No backups yet: “Back up now” makes the first one.
+backup-open = Restore from a file…
 backup-unreadable = This file is not a backup of the KVM's settings, or it is damaged.
 backup-format = This backup is in format { $format }, which this version can't read. Nothing was restored.
 backup-no-kvm = This backup doesn't say which KVM it was made from. Nothing was restored.
@@ -1405,7 +1405,7 @@ backup-reason-manual = On request
 backup-reason-before-restore = Before a restore
 backup-reason-before-flash = Before a firmware update
 backup-other-kvm = It comes from another KVM (serial number { $serial }): fine after a board change, but confirm first.
-backup-confirm = It's for this KVM
+backup-confirm = Restore it onto this KVM anyway
 backup-nothing = Restoring it would change nothing.
 backup-diff = { $count ->
     [one] Restoring it changes one thing:
@@ -1431,7 +1431,32 @@ backup-diff-entries = { $count } in use
 backup-diff-device = { $axes } calibrated axes, { $overrides } field overrides
 backup-diff-other-device = another device, or none
 backup-locked = Configuration from software is off: turn it back on above to restore.
-backup-restore-it = Restore this backup
+backup-restore-it = Restore
+backup-auto = A backup is also made on its own before every firmware update and every restore.
+backup-done = Backed up.
+backup-col-made = Made
+backup-col-why = Why
+backup-col-firmware = Firmware
+backup-age-now = just now
+backup-age-minutes = { $count ->
+    [one] a minute ago
+   *[other] { $count } minutes ago
+}
+backup-age-hours = { $count ->
+    [one] an hour ago
+   *[other] { $count } hours ago
+}
+backup-age-days = { $count ->
+    [one] a day ago
+   *[other] { $count } days ago
+}
+backup-age-unknown = date unknown
+backup-other-kvm-short = another KVM
+backup-unreadable-short = can't be read
+backup-picked = { $why }, { $when }
+backup-picked-made = Made { $date } on { $computer }, with firmware { $fw } on hardware { $board }.
+backup-restore-first = The current settings are backed up first, so this can be undone.
+backup-undo = To undo it, restore the newest “{ $why }” backup in the list.
 backup-restoring = Restoring…
 backup-waiting = The KVM waits for its key: tap it to confirm.
 backup-restored = Restored: { $count } changed, { $skipped } left out.

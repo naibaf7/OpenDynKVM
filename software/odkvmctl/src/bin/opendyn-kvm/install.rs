@@ -41,6 +41,21 @@ impl Files {
         Files { path, bundled, described: None, for_boot: Vec::new(), module: None, finished: None }
     }
 
+    /// In a browser the page's release arrives after the window opened (`firmware::web`): then it is the file, as the
+    /// bundled one is on a computer.
+    fn arrived(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if self.bundled.is_none()
+            && let Some(b) = firmware::bundled()
+        {
+            if self.path.trim().is_empty() {
+                self.path = b.display().to_string();
+            }
+            self.bundled = Some(b);
+            self.forget();
+        }
+    }
+
     /// Reads the files anew when next asked (a release folder may have been rebuilt meanwhile).
     fn forget(&mut self) {
         self.described = None;
@@ -55,6 +70,7 @@ impl Files {
     /// Whether the release has the module firmware a KVM with firmware `rp_fw` takes (its own release's), for the
     /// module's `chip`.
     pub(crate) fn module(&mut self, rp_fw: u32, chip: Chip) -> Result<(), String> {
+        self.arrived();
         let key = self.path.trim().to_string();
         let cached = format!("{key}\n{}", chip.name());
         if self.module.as_ref().is_none_or(|(p, _)| *p != cached) {
@@ -75,6 +91,7 @@ impl Files {
     }
 
     fn described(&mut self) -> Described {
+        self.arrived();
         let key = self.path.trim().to_string();
         if self.described.as_ref().is_none_or(|(p, _)| *p != key) {
             let d = if key.is_empty() { Err(String::new()) } else { firmware::describe(Path::new(&key)) };
@@ -370,8 +387,8 @@ impl App {
         });
     }
 
-    /// The desktop's file dialog, on a thread of its own so that the window keeps drawing. (Not in a browser: the web
-    /// build has no files to install.)
+    /// The desktop's file dialog, on a thread of its own so that the window keeps drawing. (Not in a browser: there
+    /// the page's own release is the firmware, `firmware::web`.)
     #[cfg(not(target_arch = "wasm32"))]
     fn browse(&mut self) {
         let start = {

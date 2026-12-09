@@ -443,6 +443,11 @@ async fn run_device(index: usize, handle: &Handle, info: &EnumerationInfo) {
                 let data = &bufs[slot][..n.min(64)];
                 let now = Instant::now().as_millis() as u32;
                 kvm::with(|e| e.device_report(port, iface, data, now));
+                // A read that is already complete doesn't yield: when a report takes longer than the device's poll
+                // interval, the next one is always waiting, and this task would hold every other task on core 0 off
+                // for as long as the mouse moves (the module's link among them: a Bluetooth host stuttered, 0.1.72).
+                // The device keeps what it has meanwhile (a mouse adds up its motion).
+                embassy_futures::yield_now().await;
             }
             Event::Report(_, Err(PipeError::Disconnected), _) => return,
             Event::Report(iface, Err(e), _) => {

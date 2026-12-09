@@ -139,7 +139,9 @@ def main():
                 mx, my = mirror(ex, ey)
                 wx, wy = rot(rot_cpl, mx, my)
                 wx, wy = wx + qx, wy + qy
-                same = [(cx, cy) for cn, cx, cy in copper if cn == n]
+                # geometry-only parts are matched by position alone: their numbers can collide with different
+                # pads (EasyEDA's '2' on the BOOTSEL button is our second '1')
+                same = [] if geometry_only else [(cx, cy) for cn, cx, cy in copper if cn == n]
                 if same:
                     d = min(math.hypot(wx - cx, wy - cy) for cx, cy in same)
                 elif geometry_only:

@@ -40,8 +40,8 @@ pub async fn reboots() -> ! {
                 // RP2350 ROM reboot (datasheet §5.4.8.24): REBOOT_TYPE_BOOTSEL, both interfaces enabled.
                 const REBOOT_TYPE_BOOTSEL: u32 = 0x0002;
                 // The UF2 drive appears on the recovery port. 0.12.0: the PWR/SERVICE port, SVC_SEL high (the service
-                // connector is on the switch's USB2 channel); in the bootloader only its pull-up holds it, which needs
-                // 0.17.0's 10k (hardware/errata.md E2). 0.21.0: PC4, SVC_SEL and PC4_SEL both low, where their 10k
+                // connector is on the switch's USB2 channel); in the bootloader only its 100k pull-up holds it, which
+                // loses to the pad's pull-down (hardware/errata.md E2). 0.21.0: PC4, SVC_SEL and PC4_SEL both low, where their 10k
                 // pull-downs hold them in the ROM too. PC4_SEL belongs to the link loop on core 1 (`At32Lines`): its
                 // SIO bit is cleared directly, as nothing runs after this.
                 let rear4 = kvm::with_board(|b| {

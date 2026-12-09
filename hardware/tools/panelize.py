@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the one-order production panel (KVM + Type A + Type B) for JLCPCB (scratch/panelization.md).
+"""Build a production panel from a spec for JLCPCB (scratch/panelization.md).
 
 Mouse-bite panel: every board sits in a routed gap inside a frame of our own (two conveyor rails, two side bars,
 fillers), held by tabs with mouse bites.  The layout comes from hardware/panel.toml:
@@ -20,7 +20,7 @@ fillers), held by tabs with mouse bites.  The layout comes from hardware/panel.t
 
 How the boards get in: each board is loaded with pcbnew, rotated and moved with pcbnew's own Rotate/Move (pads, texts,
 arcs and zone fills included; zones are not refilled), its outer Edge.Cuts rectangle removed (internal cut-outs stay),
-saved, and its items merged into one file under kvm.kicad_pcb's header (the three stack-ups must match).  Nets get the
+saved, and its items merged into one file under the first board's header (the stack-ups must match).  Nets get the
 board name as prefix (kvm/GND), UUIDs are renewed per board.  Designators stay as on the boards (identical silkscreen);
 the panel BOM/CPL suffix them (refs in panel.toml) and use tools/make_fab.py's jlc_place, so the JLC corrections apply
 to each footprint's panel orientation.
@@ -30,7 +30,7 @@ on two opposite sides or without any tab to the frame, a body past the panel's b
 writing, the panel is reloaded and compared per board with its source: footprints, tracks, vias, copper area per zone
 layer.
 
-Run from hardware/:   uv run tools/panelize.py [--dry-run] [--skip-fab] [--render]
+Run from hardware/:   uv run tools/panelize.py [--spec spec.toml] [--dry-run] [--skip-fab] [--render]
 Outputs: panel.kicad_pcb (+ .kicad_pro / .kicad_dru with the boards' net classes and rules), bom/panel/jlcpcb_{bom,cpl}{,_nobt}.csv, fab/panel/, panel_gerbers.zip, render/panel-*.png
 """
 import argparse
@@ -56,7 +56,7 @@ import make_fab  # noqa: E402  (jlc_place, on_bottom, natural, CORR)
 from sexpr import board_stackup  # noqa: E402
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SPEC = os.path.join(HERE, 'panel.toml')
+
 BUILD = os.path.join(HERE, 'tools', 'build', 'panel')
 MODELS = json.load(open(os.path.join(HERE, 'tools', 'models_3d.json')))
 ORIGIN = (50.0, 30.0)          # panel top-left in the .kicad_pcb (mm)
@@ -251,11 +251,13 @@ def clash(a, b, gap, clear):
 
 
 def layout(spec, sources):
-    """Pack the rows: each piece as far left / each row as far up as the gap rules allow."""
+    """Pack the rows: each piece as far left / each row as far up as the gap rules allow.  Rows listed in
+    spec['center_rows'] are shifted horizontally to centre on the panel once the width is known."""
     rails, sides, gap = spec['frame']['rails'], spec['frame']['sides'], spec['gap']
     clear = spec['clearance']
-    placed, y0 = [], rails + gap
-    for row in spec['rows']:
+    center_rows = set(spec.get('center_rows', []))
+    placed, row_of, y0 = [], {}, rails + gap
+    for ri, row in enumerate(spec['rows']):
         pieces = [Placed(sources[n], d, spec) for n, d in row]
         y = y0
         while True:
@@ -271,7 +273,21 @@ def layout(spec, sources):
             if y > y0 + 50:
                 raise SystemExit('layout: a row finds no place within 50 mm')
         placed += pieces
+        for p in pieces:
+            row_of[p] = ri
         y0 = max(p.y + p.h for p in placed) + gap
+    W = math.ceil((max(p.x + p.w for p in placed) + gap + sides) * 10) / 10
+    # centred rows: shift the row's pieces (the overhang included) into the middle of the panel's span
+    for ri in center_rows:
+        row_pieces = [p for p in placed if row_of[p] == ri]
+        x0 = min(p.solid().bounds[0] for p in row_pieces)
+        right = max(p.solid().bounds[2] for p in row_pieces)
+        span = (W - sides - gap) - (sides + gap)
+        shift = (span - (right - x0)) / 2 - (x0 - sides - gap)
+        if abs(shift) < 1e-6:
+            continue
+        for p in row_pieces:
+            p.at(p.x + shift, p.y)
     W = math.ceil((max(p.x + p.w for p in placed) + gap + sides) * 10) / 10
     H = math.ceil((max(p.y + p.h for p in placed) + gap + rails) * 10) / 10
     return placed, W, H
@@ -535,7 +551,7 @@ def place_labels(spec, frame, placed, W, H, taken):
 
     xs = [W * k / 40 for k in range(4, 37)]
     xs.sort(key=lambda x: abs(x - W / 2))
-    taken = put(f'OpenDynKVM panel  {date.today().isoformat()}', [(x, rails / 2) for x in xs], 1.2)
+    taken = put(f'{spec.get('title', 'Panel')}  {date.today().isoformat()}', [(x, rails / 2) for x in xs], 1.2)
     names = spec.get('labels', {})
     for p in placed:
         text = names.get(p.src.name, p.src.name.upper())
@@ -792,8 +808,8 @@ def write_bom_cpl(spec, board, placed, H):
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
-def load_spec():
-    spec = tomllib.load(open(SPEC, 'rb'))
+def load_spec(path):
+    spec = tomllib.load(open(path, 'rb'))
     rows = []
     for row in spec['rows']:
         rows.append([(w.split('@')[0], float(w.split('@')[1]) if '@' in w else 0.0) for w in row])
@@ -804,11 +820,12 @@ def load_spec():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    ap.add_argument('--spec', default=os.path.join(HERE, 'panel.toml'), help='layout spec (default: panel.toml)')
     ap.add_argument('--dry-run', action='store_true', help='layout and checks only, write nothing')
     ap.add_argument('--skip-fab', action='store_true', help='no gerbers / drill / BOM / CPL')
     ap.add_argument('--render', action='store_true', help='also render render/panel-{top,bottom}.png')
     args = ap.parse_args()
-    spec = load_spec()
+    spec = load_spec(args.spec)
     names = sorted({n for row in spec['rows'] for n, _ in row})
     sources = {n: Source(n) for n in names}
 
@@ -864,7 +881,7 @@ def main():
     items = []
     for p in placed:
         children, its = transformed_items(p, BUILD)
-        if p.src.name == 'kvm' or header is None:
+        if header is None:
             header = [b for t, b in children if t in HEADER]
             tail = [b for t, b in children if t in TAIL]
         items += its
@@ -891,7 +908,7 @@ def main():
     ds.SetAuxOrigin(vec(ORIGIN[0], ORIGIN[1] + H))
     ds.SetGridOrigin(vec(ORIGIN[0], ORIGIN[1] + H))
     tb = board.GetTitleBlock()
-    tb.SetTitle('OpenDynKVM panel: ' + ', '.join(p.src.name for p in placed))
+    tb.SetTitle(f'{spec.get('title', 'Panel')}: ' + ', '.join(p.src.name for p in placed))
     tb.SetDate(date.today().isoformat())
     out = os.path.join(HERE, f'{spec["name"]}.kicad_pcb')
     pcbnew.SaveBoard(out, board)

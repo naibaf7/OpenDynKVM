@@ -1,4 +1,4 @@
-# OpenDynKVM: firmware and host software (rev 2)
+# OpenDynKVM: firmware and host software
 
 Implements the behaviour in [design.md](design.md) on the rev-5 board in [hardware/](hardware/). Everything here is Rust.
 C/C++ is the fallback for two specific parts, each with a decision gate (§11).
@@ -9,8 +9,8 @@ C/C++ is the fallback for two specific parts, each with a decision gate (§11).
 |---|---|---|---|
 | [`firmware/rp2354`](firmware/rp2354) | RP2354B | Rust, `embassy-rp` 0.10, `embassy-usb-host` 0.1 | Own driver for the RP2350's **native** USB host controller (§4.2). |
 | [`firmware/at32f405`](firmware/at32f405) | 2 × AT32F405 | Rust, `at32f4xx-pac` 0.4, `embassy-executor`, `embassy-usb-synopsys-otg` 0.4 | The OTGHS core is a dwc2; the AT32-specific parts are clocks, PHY power-up and the SPI slave. |
-| [`firmware/esp32c3`](firmware/esp32c3) | ESP32-C3-MINI-1 (boards 0.16.0 on, when fitted) | Rust, `esp-hal` 1.2, `esp-rtos` 0.4, `esp-radio` 1.0 (beta), `trouble-host` 0.8 | Bluetooth LE keyboard and mouse towards up to four hosts (§4.13). |
-| [`firmware/esp32`](firmware/esp32) | an original ESP32 (an ESP32 board on a front port; a module on a board to come) | Rust (Xtensa toolchain), the ESP32-C3 firmware's modules, `kvm-classic`, a patched `esp-radio` | The same, dual mode: Bluetooth Classic gamepads too (§4.13, "The ESP32 module"). |
+| [`firmware/esp32c3`](firmware/esp32c3) | an ESP32-C3 board on a front port (a dongle, §4.13) | Rust, `esp-hal` 1.2, `esp-rtos` 0.4, `esp-radio` 1.0 (beta), `trouble-host` 0.8 | Bluetooth LE keyboard and mouse towards up to four hosts (§4.13). |
+| [`firmware/esp32`](firmware/esp32) | the ESP32-MINI-1 module on 0.21.0 (when fitted), or an ESP32 board on a front port | Rust (Xtensa toolchain), the ESP32-C3 firmware's modules, `kvm-classic`, a patched `esp-radio` | The same, dual mode: Bluetooth Classic gamepads too (§4.13, "The ESP32 module"). |
 | [`software/odkvmctl`](software/odkvmctl) | Windows, Linux | Rust, `hidapi`, `clap`, `egui`/`eframe`, `tray-icon` (Windows), `ksni` (Linux) | One crate, two binaries: `odkvmctl` (CLI) and `opendyn-kvm` (window + tray icon). |
 | [`crates/`](crates) | all of the above | Rust, `no_std` | Protocols, HID parsing, switching logic, USB device core. Tested on the PC with `cargo test`. |
 
@@ -93,7 +93,7 @@ fixed-size frame. Variable-length frames (§6.1) would win back about 15 µs if 
 | 0 | `host::port_task` ×3 | Read the descriptors, let the engine pick the mode (§4.3), run the interrupt pipes, execute the engine's device requests |
 | 0 | `link::dispatch` ×2, `link::uploader` ×2 | Link messages → engine; descriptor sets → AT32F405s |
 | 0 | `ui::run` | The MX key (debounced: press / long press), the six or seven LEDs through PIO (WS2812 timing), 100 Hz |
-| 0 | `power::monitor`, `power::port_power` ×3 | ADC: PWR VBUS, CC1/CC2, `PWR_ST`; front-port faults, enables and power cycles |
+| 0 | `power::monitor`, `power::port_power` ×4 | ADC: the +5V rail, the mux preference (0.12.0: PWR VBUS, CC1/CC2, `PWR_ST`); front-port faults, enables and power cycles |
 | 0 | `storage::run`, `system::ticker`, `system::reboots` | Changed config and keymap items to flash (§4.8); engine timers and link error counts; reboots |
 | 0 | `update::run` | The A/B update writer and the `explicit_buy` of a new image (§4.9) |
 | 0 | `selftest::run` | The boot-time self-test (§4.10) |
@@ -154,19 +154,16 @@ in host mode (RP2350 datasheet §12.7).
 
 ### 4.3 Port manager
 
-One task per front port. Hub-0 ports 1/2/3 are Keyboard/Mouse/Aux 2 (schematic block 7; Aux 2 was named Other up to
-board 0.18.0). Board 0.19.0 adds **Aux 1** on Hub-0's port 4 (strapped off before), between Mouse and Aux 2 on the
-front, without a router: it runs every mode but Passthrough (`Port::has_router`).
+One task per front port. Hub-0 ports 1/2/3 are Keyboard/Mouse/Aux 2 through their routers, port 4 is **Aux 1**,
+between Mouse and Aux 2 on the front, without a router: it runs every mode but Passthrough (`Port::has_router`).
+0.12.0 has no Aux 1 (its Hub-0 port 4 is strapped off) and calls Aux 2 "Other" on its silkscreen.
 
-**Which board** (0.1.67): one image serves every board. At boot, before any port is powered, `board::has_aux1` reads
-Aux 1's FAULT line (GPIO10) against the pad's pull-down: its 10 kΩ pull-up on 0.19.0 reads high, the unconnected pin
-of a board before reads low. With Aux 1 found, `Info` says hardware 0.19.0 and `caps::AUX1`, the port's task and
-power task run, and the LED chain has seven LEDs; without it, hardware 0.12.0, three ports and six LEDs as before.
-The engine (`Engine::has_port`) and the host software (`Snapshot::has_port`) leave Aux 1 out of the diagnostics, the
-lists of ports and devices, and `odkvmctl port aux1` on a board without it. A FAULT line stuck low on a 0.19.0 board
-would make it look like an older one (three ports, its Aux 1 unused).
+**Which board:** one image serves 0.21.0 and 0.12.0; `board.rs` has the pin table of both.  0.12.0 is recognised by
+its straps (below): `Info` says hardware 0.12.0, three front ports, two PCs, six LEDs.  The engine
+(`Engine::has_port`, `Engine::has_pc`) and the host software (`Snapshot::has_port`, `Snapshot::has_pc`) leave what a
+board doesn't have out of the diagnostics, the lists of ports, devices and PCs, and the CLI.
 
-**Board 0.21.0** (0.1.68): four rear PCs in the panel order PC1, PC3, PC4, PC2 (`Pc::PANEL`), PC3 and PC4 on the two
+**Board 0.21.0:** four rear PCs in the panel order PC1, PC3, PC4, PC2 (`Pc::PANEL`), PC3 and PC4 on the two
 AT32F405s' OTGFS1 at full speed, each behind a TUSB320 CC controller on I2C0, and no PWR/SERVICE port (`board.rs` has
 the pin table of both boards). The pins that differ keep their reset state until the board is known, and that
 reset state is the recovery path the boot ROM needs: both USB switches on their 10 kΩ pull-downs connect PC4's port to
@@ -175,7 +172,9 @@ the RP2354B, whatever the firmware does or doesn't do. `board::straps` reads, be
   pull-down (0.12.0 pulls it up; disagreeing reads mean a floating pin, taken as 0.12.0).
 - **S1:** GPIO4 and GPIO5 with the pad's pull-down. High only against 0.21.0's I2C pull-ups.
 - **S2** (only when S0 and S1 say 0.21.0): the TUSB320s are asked for their ID, PC3's at 0x67 and PC4's at 0x47.
-- **S3:** Aux 1's FAULT line, as above.
+- **S3** (on a board with two rear PCs): Aux 1's FAULT line (GPIO10) against the pad's pull-down, which reads low on
+  0.12.0.  A 10 kΩ pull-up there (a two-PC board with Aux 1, designed but never built) would read high and report
+  hardware 0.19.0 with `caps::AUX1`.
 
 S0 low decides 0.21.0 (`Kind::Rear4`), and a middle port runs only if its TUSB320 answered. Neither answering is a
 **degraded** 0.21.0: PC1, PC2 and the four front ports run, PC3 and PC4 are off (GPIO1 is never driven, so PC4's
@@ -274,7 +273,7 @@ On a switch from PC A to PC B:
 3. Devices pinned to A or B change ways (§4.3); each keyboard gets its target's stored **output report**
    (Num/Caps/Scroll LEDs).
 4. Passthrough ports that follow the active PC flip their router, with an optional VBUS power cycle.
-5. LEDs update, and both PCs' control interfaces get an `EvSwitched` event.
+5. LEDs update, and every PC's control interface gets an `EvSwitched` event.
 
 ### 4.5 Hotkeys (`kvm-core::hotkey`)
 
@@ -316,7 +315,7 @@ hotkeys also work on a mirrored keyboard.
     starts over.
   - **The result:** `HotkeyLearned`, sent only to the PC that asked: learned, timed out, or cancelled (by
     `LearnHotkey(false)` or a switch). It changes no setting. The host shows it and sets it with `SetConfig` once the
-    user agrees, so locks, checks, saving and `ConfigChanged` to both PCs stay on the one existing path.
+    user agrees, so locks, checks, saving and `ConfigChanged` to every PC stay on the one existing path.
   - **Passthrough:** the KVM never sees a keyboard in passthrough, so nothing is learned from it, just as no hotkey
     works on it.
 
@@ -338,24 +337,32 @@ hotkeys also work on a mirrored keyboard.
   locked, but only arms the key: the answer is `NeedsKeyPress`, and a tap within 30 s (`engine::UNLOCK_WAIT_MS`) turns
   it on, as a change made at the device. Turning it off again meanwhile withdraws the request. The key held at
   power-up turns both on (`Engine::allow_software`, called from `main` along with the AT32F405 retry).
-- **LEDs** (`LED_DATA`, GPIO15, through the 74AHCT1G125): chain order PC1, Keyboard, Mouse, Aux 1 (0.19.0 on), Aux 2,
-  PC2 (the side-emitting front LEDs, left to right), then the key LED (SK6812MINI-E) last, so a missing or damaged
-  hand-fitted key LED leaves the others working (analysis.md finding 8; `kvm-core::leds::chain`). `leds::render` always
-  gives seven colours: on a board without Aux 1 it closes the gap, so the key is the sixth and the seventh colour goes
-  nowhere. A new profile is counted on the front LEDs as before, five white then cyan, on either board. PIO program
+- **LEDs** (`LED_DATA`, GPIO15, through the 74AHCT1G125): chain order PC1 / PC3, Keyboard, Mouse, Aux 1, Aux 2,
+  PC2 / PC4 (the side-emitting front LEDs, left to right), then the key LED (SK6812MINI-E) last, so a missing or
+  damaged hand-fitted key LED leaves the others working (analysis.md finding 8; `kvm-core::leds::chain`).  PC3 shares
+  the left PC LED with PC1, PC4 the right one with PC2 (`Pc::led`): it shows the one of the two that is active, or else
+  the one whose link is further up.  `leds::render` always gives seven colours; on 0.12.0 (no Aux 1, no PC3 / PC4) it
+  closes the gap, so the key is the sixth and the seventh colour goes nowhere.  A new profile is counted on the front
+  LEDs, five white then cyan, on either board. PIO program
   with WS2812/SK6812 timing, 100 Hz refresh for breathing effects. The meaning of each colour is in design.md §7.
-- **Brightness** defaults to 32/255: at full brightness the six LEDs draw up to 0.22 A of a PC port's budget, the
-  seven of 0.19.0 up to 0.26 A (analysis.md finding 6). `odkvmctl config set led-brightness` changes it.
+- **Brightness** defaults to 32/255: at full brightness the seven LEDs draw up to 0.26 A of a PC port's budget
+  (0.12.0's six: 0.22 A) (analysis.md finding 6). `odkvmctl config set led-brightness` changes it.
 
 ### 4.7 Power and faults
 
-- `VSNS_PWR` (GPIO40, ADC0, divider 47k/147k), `RP_CC1`/`RP_CC2` (GPIO41/42, behind 10 kΩ series resistors because
-  these pins are not 5 V tolerant): the PWR port's advertised current.
-  The PC ports' CC and VBUS are measured by the AT32F405s and arrive in their status messages.
-- `PWR_ST` (GPIO1): high = the PWR port is powering the board (TPS2121 IN1), low = PC bus (IN2).
+- **0.21.0:** `VSNS_5V` (GPIO40, ADC0, divider 47k/147k) reads the +5V rail behind the muxes, whatever feeds it.
+  `PMUX_L` / `PMUX_R` / `PMUX_M` (GPIO30 / 31 / 41, three-state into each TPS2121's CP2 through 1 kΩ: high = IN2, low =
+  IN1, released = automatic) carry the preferred port (`power-prefer`, config 0x0022; `power::apply_preference`);
+  `ST_M` (GPIO42, U_M's ST, 10 kΩ up) says which half feeds the rail.  The source shown is worked out from those, the
+  PC hubs' VBUS and the middle ports' states (`power::source_rear4`).  PC3's and PC4's advertised current comes from
+  their TUSB320LAI over I²C0 (GPIO4/5, INT_N on GPIO7; `middle.rs`), PC1's and PC2's CC and VBUS from the AT32F405s'
+  status messages.
+- **0.12.0:** `VSNS_PWR` (GPIO40) and `RP_CC1`/`RP_CC2` (GPIO41/42, behind 10 kΩ series resistors because these pins
+  are not 5 V tolerant) read the PWR port's VBUS and advertised current; `PWR_ST` (GPIO1): high = the PWR port is
+  powering the board (TPS2121 IN1), low = PC bus (IN2).
 - **Front ports** (TPS2553 + TS3USB3031 each): Keyboard GPIO20–23 and Mouse GPIO24–27, in the order SEL0, SEL1, EN,
   FAULT; Aux 2 SEL0 GPIO34, SEL1 GPIO37, EN GPIO32, FAULT GPIO33 (the RP2354B's south-east corner, facing that port);
-  Aux 1 (0.19.0, TPS2553 only) EN GPIO8, FAULT GPIO10. FAULT is active low with a 10 kΩ pull-up. A fault switches the
+  Aux 1 (TPS2553 only; not on 0.12.0) EN GPIO8, FAULT GPIO10. FAULT is active low with a 10 kΩ pull-up. A fault switches the
   port off for 1 s, then retries.
 - **Replugging** a device (re-detect, a failed probe, taking it back from passthrough) takes the router off Hub-0 for
   250 ms with VBUS on. Aux 1 has no router: it is replugged by its power, off for 1 s.
@@ -363,12 +370,13 @@ hotkeys also work on a mirrored keyboard.
   > 1.23 V 3.0 A.
 - **Supply, measured** (`kvm-core::supply`, firmware 0.1.28): the board measures no current, and a PC
   port's limit can't be known without going over it; what shows whether a source keeps up is its 5 V under the real
-  load. The KVM judges the source it runs from: the PWR port's VBUS (every 200 ms), or on PC power the higher of the
-  PCs' (the ideal diodes feed the board from it), each AT32F405 sending its reading every 100 ms and the lowest of
-  its 1 ms samples in between (`Status.vbus_min_mv`).
+  load. The KVM judges the rail it runs from: on 0.21.0 the +5V rail itself (`VSNS_5V`, every 200 ms); on 0.12.0 the
+  PWR port's VBUS while it is the source, or on PC power the higher of the PCs' (the ideal diodes feed the board from
+  it), each AT32F405 sending its reading every 100 ms and the lowest of its 1 ms samples in between
+  (`Status.vbus_min_mv`).
   - *Good* at 4.5 V and more, whatever the devices declare: many PC ports give far more than the 500 mA they
     advertise and hold their 5 V. *Sags* under 4.5 V for 2 s: the PC LEDs amber, and the window and `odkvmctl status`
-    suggest the PWR port. *Low* under 4.4 V (the least USB devices must work at) for 0.5 s: in red, devices may drop
+    suggest the PWR port (the texts are still 0.12.0's; on 0.21.0 a charger on any rear port is the remedy). *Low* under 4.4 V (the least USB devices must work at) for 0.5 s: in red, devices may drop
     out. Back to good after 5 s at 4.6 V or more.
   - The readings are good to about ±3 % (each AT32F405 takes its 3.3 V as the ADC reference), well clear of the 4.75 V
     and more of a healthy port.
@@ -377,7 +385,7 @@ hotkeys also work on a mirrored keyboard.
     from here). Many ports hold 5.0 V right up to an electronic current limit and then cut out: for those a dropout is
     the first sign there is.
   - The estimate stays as information: advertised current − 0.2 A for the electronics (`SELF_CURRENT_MA`: the first
-    board took under 1 W from the PWR port in every state, front devices included, 2026-11-17), shown next to what the
+    board, a 0.12.0, took under 1 W from the PWR port in every state, front devices included, 2026-11-17), shown next to what the
     front devices declare (`bMaxPower`). Until 0.1.27 the LEDs turned amber and the window warned whenever the
     declared sum was more than that estimate, which on ports that coped well was most of the time.
 
@@ -476,10 +484,11 @@ items in a **log-structured key-value store**
 - Without the expected partition table (a board flashed by a debug probe), `Info.caps` leaves out `FW_UPDATE` and the
   engine refuses `FwBegin`.
 
-**Service port** (`odkvmctl::bootsel`, `odkvmctl::firmware`): installing on a new board, or on one whose firmware
-doesn't come up on the PC ports, from a computer on PWR/SERVICE. The firmware routes the RP2354B's USB to Hub-0
-(`SVC_SEL` low), so that port shows the KVM only while the RP2354B is in the boot ROM's bootloader: blank, the pinhole
-held while plugging in, or `odkvmctl reboot bootloader`. The ROM then shows its `RP2350` drive and its PICOBOOT
+**Recovery port** (`odkvmctl::bootsel`, `odkvmctl::firmware`): installing on a new board, or on one whose firmware
+doesn't come up on the PC ports, from a computer on PC4 (0.12.0: on PWR/SERVICE).  While the firmware runs, it routes
+the RP2354B's USB to Hub-0 and PC4 to AT32F405 #2 (`SVC_SEL`, `PC4_SEL` high; 0.12.0: `SVC_SEL` low), so the port
+shows the RP2354B only while it is in the boot ROM's bootloader: blank, BOOTSEL held while plugging in, or `odkvmctl
+reboot bootloader`, where both selects fall back to their pull-downs (0.12.0: hardware/errata.md E2). The ROM then shows its `RP2350` drive and its PICOBOOT
 interface (2e8a:000f; RP2350 datasheet §5.5–5.6).
 - **Which board:** PICOBOOT's GET_INFO `UF2_TARGET_PARTITION` (rp2350-arm-s) says where an image would go. The KVM's
   A (sectors 2–225) or B (226–449), from `kvm_proto::rpimage::layout`: a KVM, whose other partition holds the firmware
@@ -559,19 +568,21 @@ The self-test (`selftest.rs`, design.md §10 step 1.5) runs at every boot and re
 | `AT32_XTAL1`, `AT32_XTAL2` | the AT32F405's 12 MHz crystal doesn't run: it works on its internal oscillator, without USB to its PC |
 | `BT_FW` | the Bluetooth module (when fitted, or a dongle, §4.13) doesn't run this firmware's version and waits for the host software to send it; not shown on the key |
 | `HUB1`, `HUB2` | a PC supplies VBUS, but its hub never resets the AT32F405 (judged 8 s after boot, cleared when it does) |
-| `PORT_KB/MS/OT` | a TPS2553 FAULT is low while switched off, or within 100 ms of the first switch-on |
-| `POWER` | 1 s after boot: PWR-port VBUS outside 4.4–5.6 V while `PWR_ST` says it powers the board (or above 4.8 V while it doesn't), or CC above 2.3 V |
+| `PORT_KB/MS/A1/A2` | a TPS2553 FAULT is low while switched off, or within 100 ms of the first switch-on |
+| `POWER` | 1 s after boot: the +5V rail outside 4.4–5.6 V (0.12.0: PWR-port VBUS outside 4.4–5.6 V while `PWR_ST` says it powers the board, or above 4.8 V while it doesn't, or CC above 2.3 V) |
+| `MIDDLE3`, `MIDDLE4` | 0.21.0: PC3's / PC4's TUSB320LAI didn't answer at boot; that port is off |
+| `BOARD` | 0.21.0 by its straps, but neither TUSB320LAI answered: PC3 and PC4 are off |
 
 - It finishes when everything has passed (about 8 s, the hub grace time) or after 12 s.
 - **LED code:** while it runs, one white LED walks along the chain. For 5 s after it ends, each LED shows its part of
   the result, green for passed and blinking red for failed:
-  - PC1 / PC2: that PC's link, hub and AT32F405 firmware;
-  - Keyboard / Mouse / Aux 2: the port's power switch;
-  - key: Hub-0, the PWR-port readings and the Bluetooth module's firmware.
+  - left / right PC LED: that AT32F405's link, its PC hub and its firmware;
+  - Keyboard / Mouse / Aux 1 / Aux 2: the port's power switch;
+  - key: Hub-0, the power readings, the middle ports' CC controllers and the Bluetooth module's firmware.
 - **The red key:** after the self-test, while any fault in `selftest::ON_KEY` remains, the key LED blinks red,
-  alternating with the active PC's colour, and in standby too (red and dark): Hub-0 missing, the PWR-port readings,
-  for either PC its link, its hub, a failed or given-up programming and a missing crystal, and a Bluetooth module that
-  doesn't run its firmware. These bits stay current
+  alternating with the active PC's colour, and in standby too (red and dark): Hub-0 missing, the power readings, for
+  either AT32F405 its link, its PC hub, a failed or given-up programming and a missing crystal, a middle port's CC
+  controller missing (`MIDDLE3/4`, `BOARD`), and a Bluetooth module that doesn't run its firmware. These bits stay current
   after the self-test (a link that drops, a programming that ends after the 12 s, a hub that comes up). A front port's
   power-switch fault is left to that port's LED: it clears when the device is removed. A firmware update waiting
   for the key still pulses white.
@@ -616,7 +627,7 @@ only serve the interfaces. Since 0.1.51; before, the keymap was the keyboard's o
   to buttons holds a direction past the threshold (absolute) or taps it for each report that moves it (relative).
   Several inputs on one gamepad axis: the last one moved wins.
 - **Virtual gamepad** (setting `gamepad`: `off` (default; a controller nobody uses confuses games), `hid`, `xinput`;
-  changing it re-enumerates both PCs): what the keymaps send to a gamepad, and the gamepads of the short path, reach
+  changing it re-enumerates every PC): what the keymaps send to a gamepad, and the gamepads of the short path, reach
   the active PC as one gamepad. `hid`: report ID 4 on the NKRO interface (§7.1): 32 buttons, a hat and 8 axes of
   16 bits, so no endpoint leaves the mirrors. `xinput`: a vendor interface of its own on EP6 IN and OUT with the
   compatible ID `XUSB10`, its buttons in the standard gamepad's order (W3C: 1 A, 2 B, 3 X, 4 Y, 5 LB, 6 RB, 7 LT, 8 RT,
@@ -711,7 +722,7 @@ The keyboard part, and the Vial app's view of it:
   SET_REPORT on a `LOCAL_HID` interface, which the AT32F405 already forwards, so its firmware is unchanged. The serial
   number gets Vial's marker `vial:f64c2b3c` (also in identity mode, appended to the cloned serial).
 - **Setting** `vial` (§8.3): `off` (default), `on` (it keeps EP7 IN, so mirrors get one IN endpoint less), `auto`
-  (shown only while an IN endpoint is spare, so mirrors always come first). Changing it re-enumerates both PCs once, as a
+  (shown only while an IN endpoint is spare, so mirrors always come first). Changing it re-enumerates every PC once, as a
   mirror attaching does anyway. Vial edits the keyboard part (positions 0–231) of the active profile's keymap, or of
   keymap 0 while the profile uses none; the other positions and the axis rules only the host software sets
   (`odkvmctl keymap`, the Keymaps page, §9). The setting `keymap` of before 0.1.51 (apply the one keymap) is gone:
@@ -734,14 +745,15 @@ saved: after a power loss the KVM finds the running PC again from the PCs' state
     Bluetooth device it couldn't remove, never took up its hub again after the AT32F405s were reprogrammed. The
     self-test's `HUB1`/`HUB2` check still looks for `Powered` only, so it doesn't count such a PC, which may as well be
     shut down with standby power.
-- **Auto-select** (`auto-select`, default on): the other PC becomes active (event `Switched`, source `Power`, so the
+- **Auto-select** (`auto-select`, default on): another PC becomes active (event `Switched`, source `Power`, so the
   monitors follow too, §9) when
   - the active PC gives no 5 V for 3 s (a reboot may drop it for less), or has not given any since the KVM started,
-    which is the case when the KVM came up with the other PC; and the other PC gives 5 V;
+    which is the case when the KVM came up with another PC; and another PC gives 5 V;
   - or the active PC has no host, or sleeps without allowing a wakeup, for 30 s (shut down with standby power; a
-    reboot's POST is shorter), and the other PC is up.
-  It never moves away from a PC that a key press can wake. With both PCs on, the active one stays (PC1 after a
-  power-up).
+    reboot's POST is shorter), and another PC is up.
+  Of several, the first after the active one in the rear panel's order (PC1, PC3, PC4, PC2, round;
+  `standby::Tracker::auto_target`). It never moves away from a PC that a key press can wake. With the PCs on, the
+  active one stays (PC1 after a power-up).
 - **Standby** after 10 s without any PC up (and nothing on the LEDs: identify, an update, the self-test result):
   - *Wake standby* (`standby-wake`, default on) while the active PC sleeps and allows remote wakeup: the front ports
     with a keyboard or mouse, and the empty ones, stay powered (chosen when standby starts), the others switch off;
@@ -765,34 +777,30 @@ saved: after a power loss the KVM finds the running PC again from the PCs' state
 - `Output::Power(PowerPlan)` carries the plan to the firmware (`firmware/rp2354/src/power.rs`); the LEDs read it through
   `led_inputs`. Tested in `standby.rs` and the engine tests (auto-select, standby and the key, wakeup).
 
-### 4.13 Bluetooth hosts and devices (boards 0.16.0 on, `bt.rs`, `espisp.rs`, `kvm-core::bt`, `firmware/esp32c3`, `firmware/esp32`)
+### 4.13 Bluetooth hosts and devices (`bt.rs`, `espisp.rs`, `kvm-core::bt`, `firmware/esp32`, `firmware/esp32c3`)
 
-Up to four extra hosts (PCs, tablets, phones) connect over Bluetooth LE to an ESP32-C3-MINI-1 on the board, which the
-RP2354B treats as a third, lesser target: the hosts get the KVM's own keyboard, mouse and media reports (and screen
-hop's absolute pointer, §4.14), never a
-mirrored device's descriptor, and the front ports in passthrough stay with the PC that was active before (the *home*
-PC). Everything below is off on a board without the module, and on boards before 0.16.0: the control protocol then
-reports no `BLUETOOTH` capability and the window shows the two PCs only (design.md §16).
+Up to four extra hosts (PCs, tablets, phones) connect over Bluetooth to the ESP32-MINI-1 module on the board (U1701,
+`firmware/esp32`), which the RP2354B treats as a third, lesser target: the hosts get the KVM's own keyboard, mouse and
+media reports (and screen hop's absolute pointer, §4.14), never a mirrored device's descriptor, and the front ports in
+passthrough stay with the PC that was active before (the *home* PC).  A board without the module (the `_nobt`
+variant, or 0.12.0) can take an ESP32 board on a front port instead (a *dongle*, below; an ESP32-C3 board runs
+`firmware/esp32c3`).  Everything below is off with neither: the control protocol then reports no `BLUETOOTH`
+capability and the window shows the PCs only (design.md §16).
 
-**Wiring and presence** (hardware/tools/gen_schematic.py block 16). Two wires, and a third from 0.18.0:
-- **UART:** UART0 TX (GPIO28) into the module's RXD0, its TXD0 into UART0 RX (GPIO29), both on the module's ROM
-  bootloader's own pins. The module's BOOT strap (IO9) is on the same net as its RXD0, with a 5.1 kΩ pull-up
-  (10 kΩ until 0.18.0).
-- **EN:** Espressif's 10 kΩ / 1 µF power-on delay. From 0.18.0 also the RP2354B's GPIO9 through 1 kΩ (R1605), open
-  drain: driven low to reset the module (EN at 0.3 V), released otherwise. GPIO9 is unconnected on older boards,
-  where pulling it does nothing.
+**Wiring and presence** (hardware/kvm/board.py block 17):
+- **UART:** UART0 TX (GPIO28) into the module's RXD0 (IO3), its TXD0 (IO1) into UART0 RX (GPIO29), both on the
+  module's ROM bootloader's own pins.  The module's download strap IO0 is on the same net as its RXD0, with a 5.1 kΩ
+  pull-up (R1702).
+- **EN:** Espressif's 10 kΩ / 1 µF power-on delay, and the RP2354B's GPIO9 through 1 kΩ (R1703), open drain: driven low
+  to reset the module, released otherwise.  GPIO9 is unconnected on 0.12.0, where pulling it does nothing.
 - **While the RP2354B boots:** its pads come out of reset with a pull-down of 36–113 kΩ. Until `main` turns it off
-  (its first lines release GPIO9 and drive GPIO28 high until the UART takes it), EN sits at 2.60–2.98 V and IO9 at
-  2.93–3.17 V. Both are above the module's 0.75 × VDD (2.48 V), so it boots its firmware even while this chip is
+  (its first lines release GPIO9 and drive GPIO28 high until the UART takes it), EN sits at 2.60–2.98 V (10 kΩ up,
+  1 kΩ to the pad) and IO0 at about 2.9–3.2 V (5.1 kΩ up). Both are above the module's 0.75 × VDD (2.48 V), so it boots its firmware even while this chip is
   in its boot ROM, in BOOTSEL, or held in reset by a debugger. An update of the RP2354B leaves the module running.
 - **Fitted or not:** `main` samples GPIO29 with the pad's pull-down for up to 0.5 s before handing it to the UART:
-  the module's TXD0 idles high, a bare pad (no module, or a board before 0.16.0) stays low. One high sample is enough,
+  the module's TXD0 idles high, a bare pad (no module, or 0.12.0) stays low. One high sample is enough,
   as a module still in reset, or between the restarts of a ROM that finds no firmware, leaves the line low for a
   moment. Without it the Bluetooth task stops at once and nothing is ever sent on GPIO28.
-- **Why these pins:** the four free pins on the RP2354B's south side lie between its SWD pins and its crystal's way
-  east. In the first full routes of 0.16.0 the planned via fan-out of GPIO30/31 sat on Hub-0's Mouse pair while their
-  lines cut the crystal's off (hardware/tools/route.py `FANOUT_SURFACE`). The EN line went to GPIO30 first and found
-  no way out there either (hardware/debug/v18-esp-en/), so it is on GPIO9, on the west side.
 
 **Link** (`kvm-proto::link::bt`). The AT32F405 links' 72-byte frames and go-back-N ARQ, over UART0 at 3 Mbaud
 (0.24 ms a frame), the RP2354B as master: it sends a frame at least every 5 ms and the module answers each with one.
@@ -891,7 +899,7 @@ dropped. Each connection has a task of its own and holds its slot from the momen
     of the module (`NOTIFY_SAVES`). After that the module holds them in RAM (`Bonds::hold`), they reach flash with the
     next save there is anyway (a pairing, a host forgotten), and it tells the RP2354B once per host
     (`EventKind::SettingsHeld`, again after every `RequestState`). The engine raises `FaultKind::BtSettingsHeld` on
-    both PCs (the window's event list and `odkvmctl watch` show it) and the diagnostics an orange
+    every PC (the window's event list and `odkvmctl watch` show it) and the diagnostics an orange
     `BT_SETTINGS_HELD`, until the module restarts.
 - **The stack's keys** are the slots' bonds and those of pairings under way, nothing else (`tidy_keys`, whenever a
   connection ends, a host bonds or one is forgotten). trouble-host stores a pairing's keys as soon as it encrypts,
@@ -913,6 +921,14 @@ dropped. Each connection has a task of its own and holds its slot from the momen
   PC "connected" for a moment and then never again, and the KVM didn't show it). A new pairing also asks for its
   connection parameters only once it is complete, so the connection's task keeps taking events while the keys go
   across.
+- **Connection parameters:** the selected host is asked for 7.5–15 ms, the others for 30–50 ms with latency 4 (`params`).
+  The request goes over the link layer first. The ESP32's 4.2 controller takes the command and only its `LE Connection
+  Update Complete` says that the host's link layer doesn't know the request (`UNSUPPORTED_REMOTE_FEATURE`), after
+  trouble-host has returned: its own fallback to L2CAP never ran, and such a host stayed on its own interval (a
+  Windows handheld, 2026-12-09: the pointer stuttered). The vendored trouble-host passes that event on
+  (`ConnectionParamsFailed`, "OpenDynKVM:"), and the connection asks over L2CAP from then on (`ble::Asking`). Each
+  host's interval goes into the log and its state from the connection on, the host's own choice first ("0.00 ms"
+  before 0.1.69 for a host that never took a request).
 - **The controller's buffers are one pool.** trouble-host sends every connection's packets through one queue, in
   order, each once its connection has a credit for a controller buffer. Upstream 0.8 gives every connection the
   controller's whole buffer count, so with several hosts the module could hand the controller more packets than it
@@ -957,9 +973,9 @@ its ROM gave), and the RP2354B checks the header's chip against the module's ROM
   `EnterRom` first. The app and `odkvmctl update` stream the release's module image after the RP2354B's update,
   once the KVM is back; the Wireless and Firmware pages offer *Update the wireless module* while it waits.
 - **Into the ROM:** a module that isn't listening there is caught: the RP2354B holds TX, the module's BOOT strap, low
-  (a UART break) across a reset: from 0.18.0 one it makes on the module's EN (GPIO9 through 1 kΩ: 20 ms low under a
-  300 ms break, as BOOT held at power-up), else, or if no ROM answers then, a 6 s break across one of the resets such
-  a module makes by itself (a ROM that finds no firmware restarts about every 3 s, by its TG0 watchdog).
+  (a UART break) across a reset: one it makes on the module's EN (GPIO9 through 1 kΩ: 20 ms low under a
+  300 ms break, as BOOT held at power-up), or if no ROM answers then (or on a board without EN wired), a 6 s break
+  across one of the resets such a module makes by itself (a ROM that finds no firmware restarts about every 3 s, by its TG0 watchdog).
 - **Writing:** SYNC, the chip checked (an ESP32-C3: `GET_SECURITY_INFO`'s chip ID, or the magic value at 0x4000_1000
   on older ROMs), 921 600 baud, the RTC watchdog off, all of the image's flash erased (FLASH_BEGIN: FLASH_DEFL_BEGIN
   erases only the sectors the inflated data goes to, so the image's blank gaps kept another firmware's data, and the
@@ -975,7 +991,7 @@ its ROM gave), and the RP2354B checks the header's chip against the module's ROM
   silent module). `FwState` is `Receiving` (bytes so far, which are the bytes written) and then `Writing`, `Done` or
   `Failed`; `Status.bt_progress` is the percentage.
 - A module found in its ROM after an unplanned reset (TX low at that moment) is restarted the same way; one hung in its
-  firmware is restarted by EN (0.18.0 on), and in any case by its own watchdog (TIMG0, 5 s, fed by the main executor,
+  firmware is restarted by EN, and in any case by its own watchdog (TIMG0, 5 s, fed by the main executor,
   where the Bluetooth side runs: esp-hal's start leaves every watchdog off).
 - **No attempt counting:** the RP2354B never programs the module by itself any more, so there is no record in the
   store and nothing to give up on (until 0.1.50: 5 attempts in a row, item 0x0003, `BT_GAVE_UP`, `wireless-retry`).
@@ -987,7 +1003,7 @@ its ROM gave), and the RP2354B checks the header's chip against the module's ROM
   bit follows the module after that.
 - **Power:** the budget counts `BT_CURRENT_MA` whenever the module is fitted, also while it doesn't answer.
 
-**On a front port** (a *dongle*, for a KVM without the module on its board: 0.12–0.15, or 0.16+ built without it).
+**On a front port** (a *dongle*, for a KVM without the module on its board: 0.12.0, or 0.21.0 built without it).
 Any ESP32-C3 board with the chip's own USB port (its USB-Serial-JTAG, 303A:1001, a CDC-ACM port in silicon: most
 small C3 boards) runs the same module firmware, and the RP2354B reaches it on a front port instead of the UART
 (`dongle.rs`, `bt::dongle_task`). Above the line everything is the same: the link, `Hello`, the engine, the hosts.
@@ -1036,10 +1052,13 @@ small C3 boards) runs the same module firmware, and the RP2354B reaches it on a 
   as for a module that stops answering, and the next board may be the module.
 - **Link:** the same 72-byte frames, a full USB packet and a short one each way, one packet per millisecond: about 4 ms
   an exchange, more while either side is busy. USB loses no frame, it only delays one, so the RP2354B waits 40 ms for a
-  reply (`REPLY_TIMEOUT_USB`) and the module 30 ms for a frame's second packet (`link::rest_of_frame`; the UART keeps
-  4 ms and 5 ms). Until 0.1.21 those were 10 ms and 5 ms: with the mouse going to a Bluetooth host about 15 exchanges
-  a second ran over (measured on the first dongle, 2026-11-15; next to none while nothing moved), each one was resent,
-  and the late reply broke the next exchange too, so the pointer stuttered.
+  reply (`REPLY_TIMEOUT_USB`) and the module 30 ms for a frame's second packet (`link::rest_of_frame`; the board's UART
+  keeps 4 ms and 5 ms). Until 0.1.21 those were 10 ms and 5 ms: with the mouse going to a Bluetooth host about 15
+  exchanges a second ran over (measured on the first dongle, 2026-11-15; next to none while nothing moved), each one
+  was resent, and the late reply broke the next exchange too, so the pointer stuttered. An ESP32 board's UART behind its
+  USB-to-UART bridge gets the 30 ms too since 0.1.69 (it had the board's 5 ms: 6,488 failed exchanges in a 6 h day,
+  none while idle, 2026-12-09). The RP2354B writes a line into the module's log every 5 s in which exchanges failed:
+  how many, whether no reply came, a bad one, or one out of order, and the slowest reply that came.
 
 **Bluetooth devices** (0.1.50, `devices.rs`, `kvm-core::bt::Devices`). At the same time as it is a keyboard and mouse
 to its hosts, the module is the central of up to four Bluetooth LE HID devices (HID over GATT: keyboards, mice, other
@@ -1216,7 +1235,7 @@ descriptor through the KVM's HID parser; `kvm-core`: a bridge found as a dongle,
 
 ### 4.14 Screen hop (`kvm-core::hop`)
 
-The KVM moves the pointer itself, across an arrangement of its hosts' screens (both PCs' and the
+The KVM moves the pointer itself, across an arrangement of its hosts' screens (the PCs' and the
 Bluetooth hosts'), and switches to another host when the pointer is pushed across an edge onto one of its screens
 (design.md §4, "Screen hop"). It runs on the RP2354B, in the engine, on the motion of the normalized pointing devices;
 the hosts get an absolute pointer (a Bluetooth host set so: relative motion, below).
@@ -1235,7 +1254,7 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   (the resolution-multiplier feature report with it), ID 2 an absolute pointer, a top-level collection of usage
   Pointer: 16 buttons, X/Y 0–32767, wheel and AC Pan in detents (`normalized::MOUSE_ABS_DESC`). A collection of its
   own and another usage than Mouse, so Linux makes it an input device of its own (an absolute pointer, as a virtual
-  machine's tablet), and Windows a second mouse. Changing the setting re-enumerates both PCs once; a profile change
+  machine's tablet), and Windows a second mouse. Changing the setting re-enumerates every PC once; a profile change
   never does, so a profile without hop (gaming) gets the relative mouse at once. In boot protocol everything is
   relative.
 - **Arrangement:** 8 screen slots (`arrangementN-screen0`–`7`), each a host's (PC1, PC2, or a Bluetooth host slot:
@@ -1688,7 +1707,7 @@ yet); events use request id 0.
 | 0x0040 | software switching allowed; from software only **off**: turning it on answers `NeedsKeyPress` and waits 30 s for a tap on the key (§4.6) |
 | 0x0041 | software configuration allowed (likewise; asking for it back works while it is off) |
 | 0x0050 | Vial interface: off / on / auto (§4.11) |
-| 0x0052 | the virtual gamepad: off (default), HID, XInput (§4.11; changing it re-enumerates both PCs) |
+| 0x0052 | the virtual gamepad: off (default), HID, XInput (§4.11; changing it re-enumerates every PC) |
 | 0x0060 | auto-select: make the running PC active when the active one is switched off (default on, §4.12) |
 | 0x0061 | standby-wake: in standby, keep keyboard and mouse powered so a key press wakes a sleeping PC (default on) |
 | 0x0062 | standby-glow: in standby, the key LED glows instead of all LEDs going dark (default off) |
@@ -1700,7 +1719,7 @@ yet); events use request id 0.
 | 0x0090–0x0093 | name of Bluetooth host slot 1–4 (empty: "BT n") |
 | 0x0098–0x009B | policy of Bluetooth host slot 1–4: stay connected (default), or connect only while selected |
 | 0x009C–0x009F | Bluetooth host slot 1–4 may control the KVM over the module (default off; on only with a tap on the key, §8.1) |
-| 0x00A0 | absolute pointer on the KVM's mouse interface (default off; changing it re-enumerates both PCs, §4.14) |
+| 0x00A0 | absolute pointer on the KVM's mouse interface (default off; changing it re-enumerates every PC, §4.14) |
 | 0x00A1 | screen hop's acceleration: flat, precision (default), adaptive |
 | 0x00A2 | pointer speed, −10–10 (default 0) |
 | 0x00A3 | edge resistance: how far the pointer is pushed against an edge to the other PC before it hops, 0–2000 logical pixels (default 100) |
@@ -1729,7 +1748,7 @@ are there.
 no grade (a count, a setting, or a part that is off). The firmware grades because only it knows the limits and the
 context, and a host that doesn't know an item still shows its grade and number. Ids, names and units are in
 `kvm_proto::ctrl::diag`, the limits and their sources in `kvm_core::diag`. An id's high nibble is its group; the USB
-and Power groups were full, so Aux 1's two items (0.19.0 on, left out on a board without it) are 0x70 and 0x80, and
+and Power groups were full, so Aux 1's two items (left out on 0.12.0) are 0x70 and 0x80, and
 0x6x continues the Bluetooth group. Board 0.21.0 adds `Board` (0x07, System: two PCs, four PCs, or unidentified)
 and, with its middle ports running, one item per middle port (0x81 PC3, 0x82 PC4: what the KVM found there).
 
@@ -1738,7 +1757,7 @@ and, with its middle ports running, one item per middle port (0x81 PC3, 0x82 PC4
 | System | uptime, why the RP2354B last reset (power-on, brown-out, supply glitch, watchdog, software …), its die temperature, the self-test (§4.10), engine outputs dropped, whether firmware updates over USB are on (the partition it runs from), or which check of the partition table turned them off and what it read | POWMAN `CHIP_RESET` at boot, ADC temperature sensor, engine, `update.rs` at boot (boot ROM `get_partition_table_info`, `flash_runtime_to_storage_addr`, `get_sys_info`) |
 | Clocks | crystal, system and USB PLLs, `clk_sys`, `clk_usb`, `clk_peri`, `clk_adc`, ring oscillator; each AT32F405's clock (crystal or internal) | the RP2354B's frequency counter against its crystal, every 2 s (1 ms each, 2 kHz resolution); `Hello` |
 | USB | Hub-0 on the root port (speed, enumerated), the D+/D− swap of errata E1 and whether it was found at run time, Hub-0 status changes the hub class couldn't handle (cleared by `host.rs`), front-port enumerations or probes that failed (retried twice: replugged on the data lines, then with VBUS off for 1 s), each front port's device speed; per PC: USB speed, link state, bus resets, SPI link errors (counted once the AT32F405 has answered) | `usbh.rs`, `host.rs`, engine, AT32F405 `Status` |
-| Power | PWR VBUS and CC, each PC's VBUS and CC, the 3.3 V at each AT32F405, the front-port budget (an estimate), each port's power-switch faults, the lowest 5 V in the last minute (graded as the supply, §4.7), 5 V dips under 4.4 V, each PC's 5 V dropouts | ADCs of both chips |
+| Power | the +5V rail (0.12.0: PWR VBUS and CC), each PC's VBUS and CC, the 3.3 V at each AT32F405, the front-port budget (an estimate), each port's power-switch faults, the lowest 5 V in the last minute (graded as the supply, §4.7), 5 V dips under 4.4 V, each PC's 5 V dropouts | ADCs of both chips |
 | PC-side chips | each AT32F405's die temperature and firmware version | AT32F405 `Status`, `Hello` |
 | Bluetooth | only with the module fitted (§4.13): its state (starting, up, being programmed, failed this boot, gave up), its firmware version, the UART exchanges that failed, the hosts connected, and the hosts whose settings it holds in RAM (its wear guard, only while there are any) | `bt.rs`, the module's `Hello`, engine |
 
@@ -1830,7 +1849,7 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   - `odkvmctl diag`: the diagnostics, graded (§8.4);
   - `odkvmctl identify [<seconds>]`, `odkvmctl update [<file or folder>] [--module]` (default: the firmware shipped
     with the program; over a PC port to the KVM that answers there, the RP2354B's and then, once the KVM is back and
-    its module asks for it, the module's; otherwise onto a board in its bootloader on PWR/SERVICE, §4.9 "Service
+    its module asks for it, the module's; otherwise onto a board in its bootloader on the recovery port, §4.9 "Recovery
     port"; `odkvmctl list` shows those boards too; `--module`: only the module's, whatever it runs, §4.13),
     `odkvmctl reboot [normal|bootloader|at32-dfu1|at32-dfu2|at32-retry]` (`at32-retry`: up to 5 more programming
     attempts for the AT32F405s, §4.9).
@@ -1953,7 +1972,7 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     file dialog (`rfd`: the XDG portal on Linux, no GTK; on a thread of its own). The page says the file's version and
     board, and whether it is newer, the same or older than the KVM's. It also works without a KVM on a PC port: a
     card per board in the boot ROM's bootloader (found every second, `worker::spawn_boot_scan`) says what it is and
-    which UF2 it would get, with *Install* or *Set up* and *Restart without installing* (§4.9 "Service port"); the
+    which UF2 it would get, with *Install* or *Set up* and *Restart without installing* (§4.9 "Recovery port"); the
     other pages point there while one waits. `OPENDYN_SIM_BOOT=kvm|new|other|unknown` shows one with the simulator;
   - *Wireless* (the Bluetooth feature, its user-facing name a translation term; only for a KVM with the module fitted,
     §4.13): pairing a host (with a countdown, and a passkey field while a host waits for one); pairing a device (*Look
@@ -1982,7 +2001,7 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   - the *Keyboard* page shows the next-target hotkey, and the key actions offer `next-target`.
 
   *Displays* and *Settings → This computer* work without a KVM. Closing the window leaves the tray icon. The tray menu
-  has *Switch to PC1/PC2*, then *Switch to* each paired Bluetooth host, *Open* and *Quit*. Its icon is the logo on a
+  has *Switch to* each PC the board has (PC1–PC4 in the panel's order), then *Switch to* each paired Bluetooth host, *Open* and *Quit*. Its icon is the logo on a
   tile in the active target's colour: the active PC's, or violet while a host has the input (grey without a KVM, dark
   ink on a light colour). The tooltip names the active PC or host. On Windows the menu is rebuilt when the paired
   hosts change, with fixed item ids, so the one event handler keeps working. Look: `look.rs`; pages: `pages.rs`,
@@ -2066,8 +2085,9 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     old state and the new one, at most one change behind (newer states replace queued ones); the first state it hears
     of is only noted. So a monitor pinned to a PC isn't sent its input again on every switch. Failures show as events.
   - One PC with the software is enough when the monitor answers DDC/CI on an input it isn't showing, since the KVM
-    sends its events to both PCs. Monitors that answer only on their shown input need the software on both PCs.
-  - The bindings are per computer, and the two PCs don't coordinate: a monitor bound on both is sent every change
+    sends its events to every PC. Monitors that answer only on their shown input need the software on every PC they
+    are cabled to.
+  - The bindings are per computer, and the PCs don't coordinate: a monitor bound on both is sent every change
     twice (a monitor still switching may not answer the second, a few blank on re-selecting the shown input), and
     bindings that differ give a mix of both. So the README and the Displays page recommend setting each monitor up
     on one PC, and on both (the same way) only for a monitor that answers on its shown input alone. A fix would keep
@@ -2127,8 +2147,16 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   small JS snippet keeps each link's reports until they are read and sends one write at a time, which Web Bluetooth
   needs). A banner offers *Connect over USB…* and *Connect over the wireless link…* (the browser's chooser, which needs
   the click), and *Back to the simulator*; a KVM the page was given before is taken again at the start, without
-  asking. A KVM that goes away leaves the simulator in its place, with a line saying so. No files (so no firmware
-  update: the Firmware page says to use the app), tray, single copy or DDC/CI.
+  asking. A KVM that goes away leaves the simulator in its place, with a line saying so. No files, tray, single copy
+  or DDC/CI.
+  - **Firmware** (0.1.76): the page names its release (`OPENDYN_FIRMWARE_URL`, a folder relative to the page:
+    `kvm-rp2354.bin`, `kvm-module-esp32c3.bin`, `kvm-module-esp32.bin`, published beside the app's WebAssembly, so the
+    two always change together). The app fetches it as it starts and keeps it in memory (`firmware::web`), taking only
+    files of its own version; it stands in for a folder named `firmware`, the bundled firmware, so the Firmware page
+    and the module's turn work as on a computer, over USB (WebHID). After the RP2354B's image the worker waits up to
+    60 s for the KVM to come back (the browser keeps its permission: the KVM's USB identity has a serial number) and
+    takes it again, so the module's firmware and the end of the update follow. A page that names no release (the
+    simulator's) fetches nothing.
   - **Async:** WebHID and Web Bluetooth answer only once the page's event loop has run, so a request can't wait in a
     loop as on a computer. The client (`Client`), the transports and the worker's rounds (`run`, `command`, `refresh`,
     `take_events`) are written once with `maybe-async`: blocking on a computer (its `is_sync`), async in a browser,
@@ -2205,7 +2233,7 @@ cargo run -p odkvmctl --bin odkvmctl -- --sim status   # CLI against the simulat
 cargo run -p odkvmctl --bin opendyn-kvm -- --sim       # GUI against the simulator
 cargo build -p odkvmctl --release --target x86_64-pc-windows-gnu
 cargo xtask package --macos                            # on a Mac: OpenDynKVM-<version>.dmg → dist/ (§9)
-(cd firmware/rp2354 && cargo build --release)          # flash: probe-rs (`cargo run`), or picotool over PWR/SERVICE
+(cd firmware/rp2354 && cargo build --release)          # flash: probe-rs (`cargo run`), or picotool over PC4 (0.12.0: PWR/SERVICE)
 (cd firmware/at32f405 && cargo build --release)        # flash: probe-rs over SWD, or DFU (§4.9)
 ```
 
@@ -2214,7 +2242,7 @@ AT32F405's embedded and the module image's SHA-256, and writes to `dist/`:
 
 | File | Use |
 |---|---|
-| `kvm-first.uf2` | blank board, or one with the partition table from before 0.1.51: copy onto the `RP2350` drive (PWR/SERVICE port); partition table + firmware in partition A, B's start erased |
+| `kvm-first.uf2` | blank board, or one with the partition table from before 0.1.51: copy onto the `RP2350` drive (PC4; 0.12.0: PWR/SERVICE); partition table + firmware in partition A, B's start erased |
 | `kvm-rp2354.uf2` | board with the partition table: the ROM writes it into the partition that is not running |
 | `kvm-rp2354.bin` | `odkvmctl update` |
 | `kvm-module-esp32c3.bin`, `kvm-module-esp32.bin` | the Bluetooth module's firmware for each chip as the host software streams it (`kvm_proto::modimage`); `odkvmctl update` sends the module's after `kvm-rp2354.bin` |
@@ -2274,7 +2302,7 @@ Needed from outside:
 - **Artery ISP protocol** (SPI framing of the ROM bootloader): §4.9 implements ST's AN4286 framing on that
   assumption; Artery's note would confirm it before M1 instead of during.
 - **USB PID:** request one from pid.codes (open-source hardware) to replace the test PID `1209:0001`.
-- **Measured power budget** (design.md §12 item 5): the whole board under 1 W from the PWR port (2026-11-17), so
+- **Measured power budget** (design.md §12 item 5): the whole 0.12.0 board under 1 W from the PWR port (2026-11-17), so
   `SELF_CURRENT_MA` is 200 mA; a reading with the front ports empty would narrow it. The warning itself is measured
   (§4.7).
 - **WebHID page** (design.md §8) reuses `kvm-proto::ctrl` compiled to WebAssembly; after M4.

@@ -7,7 +7,7 @@ its master or to the device before it, its downstream port to the next one. The 
 `crates/kvm-proto/src/ext/` (`usb.rs` for the reports, `device.rs` for a device's side); the switch boxes' firmware is
 `firmware/at32-box/`.
 
-Status (2026-12-08): protocol version 1. The crate is implemented and tested on the host. The box firmware speaks
+Status (2026-12-08): protocol version 2. The crate is implemented and tested on the host. The box firmware speaks
 the device side and forwards down the chain; the KVM's AT32F405 firmware passes a box's reports between its middle
 rear port and the RP2354B. The master (`kvm_proto::ext::master`, the switching in `kvm_core::boxes`) runs on the
 RP2354B for chains on a middle rear port or a front port, and in the KVM software for a chain on a PC's own USB

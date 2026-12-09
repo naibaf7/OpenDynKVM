@@ -378,7 +378,7 @@ def build():
     return dict(PARTS=PARTS, LAYOUT=LAYOUT, BLOCK_TITLES=BLOCK_TITLES, NOTES=NOTES, FLAGS=['GND', '+3V3', 'VBUS_PWR', 'CC_VDD_A', 'CC_VDD_B'],   # nets with no chip-side power output: +3V3 leaves the buck through its inductor, VBUS_PWR comes from the power jack
                 PROJECT=PROJECT, ROOT_UUID=ROOT_UUID, NS=NS, HERE=HERE, OUT=OUT,
                 SYSLIB=SYSLIB, PRJLIB=PRJLIB, STUB=STUB, GRID=GRID, COLUMN_W=230.0,
-                TITLE='Type B 3:1 Extension Box', DATE='2026-11-29', REV='0.1',
+                TITLE='Type B 3:1 Extension Box', DATE='2026-11-29', REV='0.2',
                 TEXT_PREFIX='Type B 3:1 Extension Box  -  generated schematic (see extensions_plan.md)')
 
 # ══ PCB spec (build_pcb) ════════════════════════════════════════════════════════

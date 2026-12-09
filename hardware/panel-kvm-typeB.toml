@@ -1,0 +1,30 @@
+# Panel layout spec: KVM + Type B in one JLCPCB order.
+# All distances in mm.  y increases downward, matching the boards' own coordinate system.
+name = "panel-kvm-typeB"
+title = "OpenDynKVM panel"
+
+# Routed gap between a board and its frame / neighbour; widened where facing overhangs + clearance need more.
+gap = 2.0
+clearance = 0.5             # left free beyond a part's courtyard / body
+frame = { rails = 6.0, sides = 5.0 }   # rails = top/bottom (conveyor), sides = left/right bars
+
+# Top to bottom; pieces left to right ("name@deg" turns a board); leftover space becomes frame filler.
+# The boxes face each other with their E edges: both side buttons (6.4 mm past the edge, at different heights) stay
+# inside the panel, in the gap between the boxes, clear of tooling and the conveyor; the clean W edges face the side bars.
+rows = [
+  ["kvm"],
+  ["typeB@180"],
+]
+labels = { kvm = "KVM", typeB = "TYPE B" }
+sliver = 1.0                # frame strips narrower than this are removed (a notch then opens to the outside)
+
+# Tabs mirror about each edge's midpoint, the same pattern on opposite edges where both allow it.  A board-to-board
+# bridge widens up to max_holes (JLC: 5-8 per set).
+# Mouse bites (JLC): 5 x 0.6 mm holes, 0.4 mm hole edge to hole edge, a third of each hole inside the board edge.
+tabs = { width = 5.0, holes = 5, drill = 0.6, pitch = 1.0, inset = 0.2, keep = 0.75, every = 30.0, max_len = 8.0, max_holes = 8 }
+fiducials = { copper = 1.0, mask = 3.0, edge = 3.85, offset = 5.0 }
+tooling = { drill = 2.0, offset = 5.0, inset = 4.0 }
+# Tabs beyond the symmetric pattern: [board, the board's own edge, mm from that edge's W end (N/S) or N end (E/W)].
+extra_tabs = []
+refs = { kvm = "_K", typeB = "_B" }   # designator suffixes in the panel BOM/CPL
+center_rows = [1]         # the Type B row centres on the panel (it is narrower than KVM's row)
