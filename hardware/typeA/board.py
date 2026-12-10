@@ -518,6 +518,11 @@ LOGOS = [('LOGO1', 'CustomFootprints:OpenDynKVM_Logo_14mm_SilkScreen', (123.0, 1
 HS_NETS = r'(PORT_[ABC]|MUX2_COM|COM|MON)_(D[0-2]|CK)_[PN]$'
 # check_spacing.py --board typeA: parts that sit flush with an edge on purpose (receptacles, the side LED and button)
 EDGE_PARTS = {'J101', 'J801', 'J901', 'J401', 'J402', 'J403', 'J404', 'D701', 'SW701'}
+# The GND plane cut out under the receptacles' lane pads (gen_pcb PLANE_VOIDS, 2026-12-09, as Type B's): 0.30 x 2.65 mm
+# pads 0.2 mm apart solve to a 67 ohm pair over In1.Cu, 113 ohm over In2.Cu (tools/zsolve.py) - -17 -> -27 dB
+# reflected at 4.05 GHz, on both ends of every path; and no In2.Cu track under them (0.5 mm round each pad)
+PLANE_VOIDS = {'In1.Cu': [(rec, r'_(D[0-2]|CK)_[PN]$') for rec in ('J401', 'J402', 'J403', 'J404')]}
+PLANE_VOID_GUARD = ('In2.Cu', 0.5)
 
 
 def build_pcb():
@@ -530,7 +535,8 @@ def build_pcb():
                 PIN_FIRST=PIN_FIRST, ESCAPE_RING=ESCAPE_RING, SPREAD=SPREAD, POWER_NETS=POWER_NETS,
                 ANCHOR_REF=ANCHOR_REF, EP_KEEPOUT=EP_KEEPOUT, MACRO_TWINS=MACRO_TWINS,
                 HORIZONTAL_FIRST=HORIZONTAL_FIRST, FAB_REF_PREFIX=FAB_REF_PREFIX,
-                DRC_RULES=DRC_RULES, STACKUP_NAME=STACKUP_NAME, STACKUP=STACKUP,
+                DRC_RULES=DRC_RULES, STACKUP_NAME=STACKUP_NAME, STACKUP=STACKUP, PLANE_VOIDS=PLANE_VOIDS,
+                PLANE_VOID_GUARD=PLANE_VOID_GUARD,
                 SILK_TEXT=SILK_TEXT, LOGOS=LOGOS, HW_VERSION=HW_VERSION, VERSION_AT=VERSION_AT, DNP=set(RD_STRAP_PADS),
                 TITLE_NAME=TITLE_NAME, TITLE_COMMENT=TITLE_COMMENT,
                 SCH=os.path.join(HERE, 'typeA.kicad_sch'),
@@ -887,6 +893,7 @@ def route_spec():
                'PC B': ['PORT_B', 'MUX2_COM', 'COM', 'MON'],
                'PC C': ['PORT_C', 'MUX2_COM', 'COM', 'MON']},
         pair_room=0.0,              # 0.8 mm-spaced channels at the muxes: the bare 2*W+S envelope, as on Type B
+        **EB.LANE_RULES,            # 0.5 mm between pairs priced away from their pins, no via holes under them
         pair_order=[r'MUX2_COM', r'PORT_A', r'PORT_B', r'PORT_C'],
         # each lane group's start part (route.py box_links): the direction the passing runs of 2026-12-02 routed
         # them in - the board file's order, which gen_pcb shuffles, used to decide it

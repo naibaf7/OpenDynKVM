@@ -651,6 +651,12 @@ def at32_placement(ac, mux_pulls):
 # same way: the USB-C fan-outs, the TPS2121 court's GND stub, the tie vias of the shared chips' B.Cu caps, the muxes'
 # sideband / control escapes and the bundle between the two muxes.
 LANE_PITCH = 1.0     # planned lane rows, centre to centre (a pair is 0.46 mm wide: 0.54 mm between two)
+# The video lanes' room (tools/route.py lane_rules, 2026-12-09): 0.5 mm (20 mil, the PI3DPX1203B guide's 4x the
+# dielectric; 3 W is 0.39) of laminate between two pairs, and a lane's edge off other nets' via holes, are a *cost* in
+# the lane search (not within 1.5 mm of the lane's own pads nor along its own plan, where the pins and the planned rows
+# set the pitch; a group no order routes with it is routed without it); no other net's via (GND's aside) may put its
+# plane hole under a lane - a ban: its centre 0.55 mm from the lane's copper (VIA_D / 2 + PLANE_CLR 0.2 + 0.05)
+LANE_RULES = dict(lane_gap=0.5, lane_gap_pad_r=1.5, via_lane_keep=0.55)
 # how far past MUX 2's south escape points its common lanes run before the first one turns west: 1.2 mm (was 0.4), so
 # the strip under MUX 2's control pins 1-3 (west of the lanes) holds their three vias (mux_escapes, 2026-12-01)
 MUX2_TURN = 1.2

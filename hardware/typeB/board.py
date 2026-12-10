@@ -62,9 +62,11 @@ HIGH-SPEED RULES (Type B main link, TMUXHS4612, extensions_plan.md §2) -- bindi
   - Inter-pair spacing: 3x the trace width between lane-pair envelopes (TUSB1044 §7.5.1) or >= 20 mil
     (PI3DPX1203B §7.2, 4x the dielectric thickness) -- the 2x trace-width rule in TMUXHS4612 §8.4 is the
     minimum.  [Documented deviation: the 0.8 mm lane channels leave a 0.34 mm gap between the two fat
-    envelopes (2*W + S = 0.46 mm), so the 3x / 20 mil figure is not yet met; the pair_room knob stays 0.0
-    until the channels are widened or the envelope is narrowed.  Do not silently raise it past the
-    geometry.]
+    envelopes (2*W + S = 0.46 mm), so the 3x / 20 mil figure is not met at the pins; the pair_room knob stays
+    0.0 until the channels are widened or the envelope is narrowed.  Do not silently raise it past the
+    geometry.  Since 2026-12-09 the router prices 20 mil between pairs (EB.LANE_RULES, a cost, not a ban):
+    the planned rows are 1.0 mm apart (0.54 mm of laminate), what stays under 0.39 mm is the pins' fan-outs
+    at the receptacles / ESDs and the muxes (measured: 122 mm of lane copper, was 139).]
   - Layout (TMUXHS4612 §8.4 + KVM practice): high-speed lanes run on F.Cu with a solid In1.Cu GND plane
     adjacent; trace-to-trace spacing >= 3x the trace width (crosstalk, see above); corners of at least
     135 degrees only (i.e. 45-degree direction changes, no right-angle bends, TMUXHS4612 §8.4); pair legs
@@ -301,7 +303,10 @@ for lane in range(4):
 # (tools/zsolve.py); with In1.Cu cut out the size of each pad they see In2.Cu 1.38 mm down: 123 ohm bare, -29 ... -32
 # dB, less with the cap body's own capacitance.  Kept 0402 (X7R 16 V): a 0201 (59 ohm, -21 ... -23 dB) is X5R at
 # 100 nF, under DP's 75 nF at the outputs' ~3 V bias
-PLANE_VOIDS = {'In1.Cu': [AC_OUT[k] for k in sorted(AC_OUT)]}
+# The receptacles' lane pads the same way (2026-12-09): 0.28 x 2.40 mm pads 0.22 mm apart solve to a 70.5 ohm pair over
+# In1.Cu, 119 ohm over In2.Cu (tools/zsolve.py) - -17 -> -27 dB reflected at 4.05 GHz, on both ends of every path
+PLANE_VOIDS = {'In1.Cu': [AC_OUT[k] for k in sorted(AC_OUT)]
+               + [(rec, r'_ML[0-3]_[PN]$') for rec in ('J401', 'J402', 'J403', 'J404')]}
 PLANE_VOID_GUARD = ('In2.Cu', 0.5)    # ... and no In2.Cu track under them (0.5 mm round each pad)
 # the straps (east end at rot 270, EQ3 north ... FG0 south), then the west end's
 RD_STRAPS = [lib.R('4.7k', 'RD_EQ3', 'GND'), lib.R('4.7k', 'RD_EQ2', '+3V3'), lib.R('4.7k', 'RD_EQ1', '+3V3'),
@@ -803,6 +808,7 @@ def route_spec():
                'PC B': ['PORT_B', 'MUX2_COM', 'COM', 'RD_OUT', 'MON'],
                'PC C': ['PORT_C', 'MUX2_COM', 'COM', 'RD_OUT', 'MON']},
         pair_room=0.0,              # 0.8 mm-spaced channels: a lane-to-copper CLR of 0.25 mm (pair_room 0.1) is physically impossible, use the bare 2*W+S envelope
+        **EB.LANE_RULES,            # 0.5 mm between pairs priced away from their pins, no via holes under them
         pair_order=[r'MUX2_COM', r'PORT_A', r'PORT_B', r'PORT_C', r'COM', r'RD_OUT', r'MON'],
         # each lane group's start part (route.py box_links): the direction the passing runs of 2026-12-02 routed
         # them in - the board file's order, which gen_pcb shuffles, used to decide it

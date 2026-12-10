@@ -102,8 +102,8 @@ uv run tools/route.py --live                 # USB pairs, planes, power, signals
                                              #   (or all) prints its centre runs and both offset lines as they
                                              #   are laid.  Neither changes a full run.
 kicad-cli pcb drc --schematic-parity kvm.kicad_pcb
-uv run tools/dc_drop.py VBUS_KB U1303.6 J1301=0.5   # DC drop of a track-only power net (jlcpcb.md §5); +5V is
-                                             # the In2.Cu band on 0.21.0, a zone, which dc_drop does not model
+uv run tools/dc_drop.py VBUS_KB U1303.6 J1301=0.5   # DC drop of a power net (jlcpcb.md §5); a zone (+5V's
+                                             # In2.Cu band) is solved as a sheet, --png maps its voltage
 uv run tools/make_fab.py [--board NAME]      # JLC BOM + CPL (corrections applied), gerbers, drill; a
                                              # bom/<name>/ and fab/<name>/ per board (kvm, typeA, typeB);
                                              # kvm also gets jlcpcb_*_nobt.csv without the Bluetooth module
@@ -196,13 +196,16 @@ uv run python -u tools/route.py --live --seed=/tmp/seed.kicad_pcb
   SW1601, D1601), whether it follows its lane or falls back to a free search; other nets keep the plain 0.25 mm hole /
   0.5 mm edge clearance.  The pairs that pass the key do so north of it (Hub-2's Mouse lane) or south of the LED
   (Hub-0's Keyboard and Mouse lanes), none between its holes.
-- **5 V band (0.21.0):** +5V is a C-shaped plane on In2.Cu (`PERIMETER_5V` in `tools/route.py`): 1.5 mm strips along
-  the top, left and bottom edges plus a finger from the top strip down to the 220 µF bulk (x 159-161, to y 117.8),
-  cut out of the 3V3 plane.  It runs round the mounting holes and the rear USB-C shield legs (cut-out + a ring of its
-  own width, `band_geometry()`), and no foreign via or In2.Cu track comes within `BAND_CLR` = 0.2 mm of it.  Each +5V
-  pad gets a stub to a via in its preferred piece (`attach`: the front switches down to the bottom strip between the
-  USB-A bodies, U_M's output and PC3's macro to the finger, PC4's macro and the buck to the top strip); pads left over
-  are joined by the ordinary rail routing.  Parts that need vias stay off the band (U_L / U_R at y 108.4).
+- **5 V band (0.21.0):** +5V is an I-shaped plane on In2.Cu (`PERIMETER_5V` in `tools/route.py`), cut out of the 3V3
+  plane: a 1.5 mm strip along the top edge, a 2.0 mm strip along the bottom edge and a 3.5 mm spine between them,
+  down x 160 past BOOTSEL, east above U_M's dividers to x 165.5, south past the key's east holes and back to x 160
+  between the Mouse and Aux 1 USB-A shells.  It runs round the mounting holes, the rear USB-C shield legs and the key's
+  holes (cut-out + a 1.5 mm ring, `band_geometry()`), and no foreign via or In2.Cu track comes within `BAND_CLR` =
+  0.2 mm of it.  Each +5V pad gets a stub to a via in its preferred piece (`attach`: the front switches down to the
+  bottom strip between the USB-A bodies, U_M's output, PC3's macro and the key LED to the spine, PC4's macro and the
+  buck to the top strip); pads left over are joined by the ordinary rail routing.  The spine splits the 3V3 plane in
+  two; `PLANE_BRIDGES` joins the two halves at both ends of it, each with two 0.6 mm B.Cu tracks and four vias:
+  under BOOTSEL (y 104.9 / 106.1) and between the Mouse and Aux 1 USB-A shells (y 174.0 / 175.2).  Parts that need vias stay off the band (U_L / U_R at y 108.4).
 - **Stack-up:** JLC04161H-3313, with L1 signals, L2 GND, L3 3V3 (and the +5V band) and L4 signals. USB HS pairs are 0.15 / 0.15 mm
   (≈ 88 Ω differential over L2; confirm with JLC's impedance calculator before ordering).  The board carries it
   (Board Setup → Physical Stackup, ENIG, impedance controlled; the name in the title block) from `gen_pcb.py`

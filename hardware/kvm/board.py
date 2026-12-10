@@ -1039,20 +1039,23 @@ PLACEMENT.update({
 # Relative to ESP_AT: (x0, y0, x1, y1).
 ANT_KEEPOUT = (6.6, -6.6 - 15.0, 220.0 - ESP_AT[0], 166.4 - ESP_AT[1])
 
-# ── the 5 V perimeter plane (split from the 3V3 plane, In2.Cu) ─────────────────
-# C-shaped: top, left and bottom edges only, never the right side (the antenna keep-out, 213.9..220 x 134.4..166.4,
-# and the deliberate absence of a ring).  The band runs 0.85 mm inside the board edge (vias must sit >= 0.8 mm from
-# the edge) and is as wide as the 2.24 A rail needs on In2.Cu - rail_width(2.24, 0.0152, drop=1.0) = 1.38 mm, plus room for the 5 V vias to keep fill on each side (0.2 mm min): 1.5 mm.  The band
-# is kept intact: no foreign via on any layer and no track on In2.Cu may cross it (route.py: keep_via / keep_trk[2]);
-# F.Cu / B.Cu tracks may cross the band's region (a track above an inner plane is normal and does not cut it).  The
-# 5 V pads reach it with a short stub and a via in the band; the 3V3 plane fills everything but the band.
-# x_stop stops 0.5 mm short of the antenna keep-out.  route.py's PERIMETER_5V is the one the router uses: it adds the
-# middle finger, the keep-outs around the mounting holes and USB-C legs, and each 5 V pad's preferred piece ('attach').
+# ── the 5 V band (split from the 3V3 plane, In2.Cu) ─────────────────────────────
+# An I (2026-12-09, the user): a top strip and a bottom strip 0.85 mm inside the board edge (vias must sit >= 0.8 mm
+# from the edge), stopping 0.5 mm short of the antenna keep-out (x_stop), and a spine down the middle from the top
+# strip past U_M to the bottom strip, between the Mouse and Aux 1 USB-A shells.  The spine carries the ports' whole
+# 2 A straight south (3.5 mm, 0.72 mV/mm on 15.2 um copper), the bottom strip spreads it to the four port switches
+# (2.0 mm), the top strip feeds the buck and PC4's eFuse (1.5 mm).  It replaces 0.21.0's first C (with a left strip and
+# a finger instead of the spine), which lost 253-352 mV to the port switches (tools/dc_drop.py).  The band is kept
+# intact: no foreign via on any layer and no track on In2.Cu may cross it (route.py: keep_via / keep_trk[2]); F.Cu /
+# B.Cu tracks may cross its region.  The 3V3 plane is two pieces, west and east of the spine, joined over it by
+# route.py's PLANE_BRIDGES.  route.py's PERIMETER_5V is the one the router uses (the spine's path, the keep-outs round
+# the holes, each 5 V pad's preferred piece); this is its summary.
 PERIMETER_5V = {
     'net': '+5V',
-    'width': 1.5,                  # mm, as wide as the 2.24 A rail needs on In2.Cu (rail_width(2.24, 0.0152, drop=1.0), 20 C rise and 1 mV/mm)
-    'inset': 0.85,                # mm from the board edge to the band's outer side (vias must sit >= 0.8 mm from the edge)
-    'x_stop': 213.4,             # mm, x where the top/bottom bands stop (antenna keep-out starts at 213.9)
+    'strips': {'top': 1.5, 'bottom': 2.0},   # mm
+    'spine': {'width': 3.5},                 # mm; its path in route.py
+    'inset': 0.85,                # mm from the board edge to the strips' outer side
+    'x_stop': 213.4,             # mm, x where the strips stop (antenna keep-out starts at 213.9)
 }
 
 # no auto-placed parts here: the key, the planned USB pair corridors (see tools/route.py) and their via sites

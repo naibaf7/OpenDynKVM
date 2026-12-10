@@ -48,7 +48,7 @@ From `uv run tools/fab_facts.py`:
 | Item | Value |
 |---|---|
 | Outline | 120 x 80 mm; one internal cut-out, the key LED D1601's, 3.63 x 3.23 mm overall |
-| Copper | L1 signals + GND pour, L2 GND plane, L3 +3V3 plane with a 1.5 mm +5 V band round the top, left and bottom edges (§5), L4 signals + GND pour |
+| Copper | L1 signals + GND pour, L2 GND plane, L3 +3V3 plane with an I-shaped +5 V band split off: top and bottom edge strips and a 3.5 mm spine down the middle (§5), L4 signals + GND pour |
 | Tracks | 4065 segments, 0.15-1.39 mm wide |
 | Rules | clearance >= 0.15 mm, copper to board edge >= 0.5 mm, except D1601's pads: 0.2 mm from their own cut-out (custom rule in `kvm.kicad_dru`) |
 | Vias | 1089, all through, 0.6 mm pad / 0.3 mm drill, tented both sides in the gerbers; 36 of them sit in the exposed pads of U601, U801, U901 and U1001 (§6) |
@@ -70,7 +70,7 @@ From `uv run tools/fab_facts.py`:
 | Colour / silkscreen | any / white | colour has no technical effect here |
 | Material type | FR4 TG135, or TG155 | TG135 is fine; TG155 adds margin for two lead-free reflow passes (the quote shows any surcharge).  Any FR-4 keeps the pairs in spec (§4) |
 | Surface finish | **ENIG**, 1 U" | flat pads for the 0.4 mm pitch QFN-80 (RP2354B) and WQFN-12 (TS3USB3031); HASL is uneven at that pitch.  2 U" buys nothing here |
-| Outer / inner copper | **1 oz / 0.5 oz** (standard) | what JLC04161H-3313 is built with; 1 oz inner is the fallback for the +5 V band (§5) |
+| Outer / inner copper | **1 oz / 0.5 oz** (standard) | what JLC04161H-3313 is built with; 1 oz inner would take only about 25 mV off the +5 V band (§5): not needed |
 | Specify layer sequence | **Yes** | L1 `kvm-F_Cu.gtl`, L2 `kvm-In1_Cu.g1` (GND), L3 `kvm-In2_Cu.g2` (+3V3, +5 V band), L4 `kvm-B_Cu.gbl` |
 | Specify stackup | **Yes: JLC04161H-3313** | the USB impedance depends on it (§4) |
 | Impedance control (+$30) | No | the stack-up keeps the pairs in spec without it; it would only narrow the spread (§4) |
@@ -141,43 +141,56 @@ copper of the layer it runs on (`route.py` `RAIL_LW`, from the board's stack-up)
 2.3 x its outer width, capped at 1.39 mm.
 
 **The power path** is three TPS2121 in a cascade: U501 picks PC1 or PC3 (`5V_L`), U502 picks PC2 or PC4 (`5V_R`),
-U503 picks `5V_L` or `5V_R` onto `+5V`.  From `+5V` the 1.5 mm In2.Cu band (`route.py` `PERIMETER_5V`) carries the
-current up the finger from U503 to the top strip, west, down the left edge and east along the bottom strip to the
-four front port switches U1303 / U1403 / U1802 / U1503.  No other copper feeds the ports: the board's middle is the
-RP2354B's and the hubs'.
+U503 picks `5V_L` or `5V_R` onto `+5V`.  From `+5V` an I-shaped In2.Cu band (`route.py` `PERIMETER_5V`) carries the
+current: a 3.5 mm spine down the board's middle (x 158-167) from the top strip past U503 to the bottom strip, a
+1.5 mm strip along the top edge for the loads near the rear connectors (the 3.3 V buck among them) and a 2 mm strip
+along the bottom edge for the four front port switches U1303 / U1403 / U1802 / U1503.  U503's output reaches the spine
+through 0.6 mm of F.Cu, widening to 0.8 mm, and three vias (`route.py`, the planned U503 output lane).
 
-**The band is not modelled.**  `dc_drop.py` refuses a net with a zone ("+5V has a zone; zones are not modelled"), so
-the band's drop is an estimate from its sheet resistance along its centre line: 0.754 mOhm/mm (1.5 mm of 15.2 um
-copper; the finger, 2 mm wide, 0.565 mOhm/mm), about 165 mm from U503 to the Keyboard switch and 75 mm more to Aux 2.
-At the USB-rated load, 4 ports x 0.5 A, that is **about 240 mV to the Keyboard port and 300 mV to Aux 2**; at a
-typical 0.8 A for the ports, about 100 mV.  It is 1.69 mV per mm at the rail's full 2.24 A: the 1 mV/mm rule that
-sizes the tracks (`RAIL_DROP`) would need a 2.53 mm band on 0.5 oz copper.
+The spine splits the In2.Cu +3V3 plane into a west and an east half.  Two B.Cu bridges join them (`route.py`
+`PLANE_BRIDGES`), each a pair of 0.6 mm tracks between four vias: one under the BOOTSEL key (x 155.9-163.5, y
+104.9 / 106.1) and one between the Mouse and Aux 1 USB-A shells (x 156.9-163.1, y 174.0 / 175.2).
 
-**At the ports**, from a 5.00 V adapter at the USB-rated load, with typical on-resistance at 25 C:
+**The drop, modelled.**  `dc_drop.py` treats a layer with a zone of the net as a sheet: the band exactly as KiCad
+filled it (the rings around the holes, the antipads) in 0.1 mm cells of 1.13 mOhm per square (15.2 um), tied to the
+F.Cu / B.Cu stubs through the vias.  Halving the cells changes the result by under 1 %.  At the USB-rated load, the four
+port switches at 0.5 A and the 3.3 V buck U504 at 0.4 A (2.4 A out of U503):
+
+    uv run tools/dc_drop.py +5V U503.1,U503.8 U1303=0.5 U1403=0.5 U1802=0.5 U1503=0.5 U504=0.4 --png 5v.png
+
+| +5 V, U503 -> | Keyboard U1303 | Mouse U1403 | Aux 1 U1802 | Aux 2 U1503 | buck U504 |
+|---|---|---|---|---|---|
+| as built (I band, 0.5 oz inner) | **73 mV** | **65 mV** | **87 mV** | **79 mV** | 12 mV |
+| 1 oz inner (`--inner 30`) | 46 mV | 42 mV | 61 mV | 53 mV | 10 mV |
+| 0.21.0 before, a 1.5 mm C band round the left edge | 253 mV | 309 mV | 347 mV | 352 mV | 53 mV |
+
+The sheet costs 55 mV of the drop and 105 mW of the 151 mW lost; it carries at most 0.73 A per mm of width (99th
+percentile), 1.36 A/mm at the corner where the spine meets the bottom strip.  The hottest copper is U503's 0.6 mm
+neck, 0.9 mm long at 2.4 A (114 A/mm2; 23 K on IPC-2221's external chart, which assumes a long track).  At a typical
+load (Keyboard and Mouse 0.1 A, Aux 1 and Aux 2 0.3 A, buck 0.3 A: 1.1 A) +5 V loses 22-44 mV.
+
+**At the ports**, from a 5.00 V source at the USB-rated load (2.4 A), with typical on-resistance at 25 C:
 
 | Step | Drop |
 |---|---|
-| PC VBUS copper, USB-C -> U501 / U502 (`dc_drop.py VBUS_PC1 J101 U501.7=2.0`, likewise PC2, PC3, PC4) | 30-55 mV (PC1 31, PC3 30, PC4 36, PC2 55) |
-| TPS2121 U501 or U502, 2.0 A x 56 mOhm (tps2121.pdf, RON) | 112 mV |
-| `5V_L` / `5V_R` copper -> U503 (`dc_drop.py 5V_L U501.1,U501.8 U503.7=2.0`) | 68-70 mV |
-| TPS2121 U503, 2.0 A x 56 mOhm | 112 mV |
-| **+5 V band, U503 -> port switch** | **about 240-300 mV (estimate, above)** |
+| PC VBUS copper, USB-C -> U501 / U502 (`dc_drop.py VBUS_PC1 J101 U501.7=2.4`, likewise PC2, PC3, PC4) | 29-47 mV (PC3 29, PC4 39, PC2 45, PC1 47) |
+| TPS2121 U501 or U502, 2.4 A x 56 mOhm (tps2121.pdf, RON) | 134 mV |
+| `5V_L` / `5V_R` copper -> U503 (`dc_drop.py 5V_L U501.1,U501.8 U503.7=2.4`) | 65-95 mV (5V_L 65, 5V_R 95) |
+| TPS2121 U503, 2.4 A x 56 mOhm | 134 mV |
+| **+5 V, U503 -> port switch (the table above)** | **65-87 mV** |
 | TPS2553, 0.5 A x 85 mOhm (tps2553.pdf, rDS(on), DBV) | 43 mV |
-| VBUS copper, port switch -> USB-A (`dc_drop.py VBUS_KB U1303.6 J1301=0.5`) | 4-8 mV |
-| **Port voltage** | **about 4.3-4.4 V** (USB asks for >= 4.75 V; devices work down to about 4.4 V) |
+| VBUS copper, port switch -> USB-A (`dc_drop.py VBUS_KB U1303.6 J1301=0.5`, likewise the others) | 3-23 mV (Keyboard 3, Aux 2 7, Mouse 8, Aux 1 23: a detour) |
+| **Port voltage** | **4.52 V (PC3 -> Mouse) to 4.44 V (PC2 -> Aux 1)** |
 
-Without the band the chain already costs 370-400 mV at 2 A; the band roughly doubles it.  At a typical load the ports
-sit near 4.65 V.  Ways out, best first:
+**Usable, not to spec at the full rated load.**  USB asks for 4.75 V at a port (4.40 V for a low-power port); at
+2.4 A the ports get 4.44-4.52 V, above the low-power limit.  The two TPS2121 stages are 268 mV of the 0.48-0.56 V
+chain and the +5 V net about 15 %, so 1 oz inner copper would gain only about 25 mV (and its 0.092 mm prepreg would
+lower the USB pairs to 87.0 ohm nominal, `zsolve.py --corners --prepreg 0.092`).  At the typical load the ports get
+4.80 V (PC3 -> Mouse) to 4.73 V (PC2 -> Aux 1).  The power path's tracks (PC VBUS, `5V_L` / `5V_R`) are 0.6 mm
+(`route.py` `POWER_CURRENT` 2.24 A): at 2.4 A, one PC feeding every port, 114 A/mm2, about 23 K on IPC-2221's
+external chart.  0.66 mm (2.4 A, 20 K) did not route in the power block (2026-12-10).
 
-- **Feed the ports directly:** a wide +5 V rail from U503 south to the port switches (through the gap at x 155-165 that
-  D1601's stub uses), with the band as the second path.  Needs a re-route.
-- **1 oz inner copper** halves the band's share (about 120-150 mV at full load).  JLC's 3313 build with it has
-  0.092 mm prepreg, 0.03 mm inner copper and a 1.23 mm core (the quote form, 2026-10-28); its thinner prepreg lowers
-  the USB pairs to 87.0 ohm nominal (79.4-95.3 ohm root-sum-square with +-10 % etch, 75.4-100.3 ohm with +-20 %;
-  `zsolve.py --corners --prepreg 0.092`): in spec, with less margin.
-- **A wider band.**  2.53 mm keeps the 1 mV/mm rule; the strips have to give the room.
-
-Whatever is ordered, measure the port voltage under load on the first boards, at the Keyboard and Aux 2 ports.
+Measure the port voltage under load on the first boards, at the Aux 1 port (the lowest) and the Mouse port.
 
 0.12.0 (built) has no band: its +5 V is an ordinary track from one TPS2121 to three port switches, and `dc_drop.py`
 measured 54-85 mV on it at the same load, 4.71-4.74 V at the ports.
@@ -342,8 +355,9 @@ Run from `hardware/`; each tool prints what it measured from the board file, the
 | §2, §6, §9 | `uv run tools/fab_facts.py` | outline and cut-outs, stack-up, zones, track widths, design rules, vias and vias in pads, holes by size and owner, parts at the edges, parts per side, through-hole parts |
 | §1 | `uv run tools/jlc_cpl_check.py --board kvm` | every CPL row against the board's copper pads |
 | §4 | `uv run tools/zsolve.py --corners` (about 3 min) | the pair's differential and common-mode impedance on the board's stack-up, each fab tolerance, their spread, the stacked worst cases and the 7628 build |
-| §5 | `uv run tools/dc_drop.py VBUS_PC1 J101 U501.7=2.0` (PC2: `J201 U502.7`, PC3: `J301 U501.2`, PC4: `J401 U502.2`) | a PC's feed into its side's TPS2121 |
-| §5 | `uv run tools/dc_drop.py 5V_L U501.1,U501.8 U503.7=2.0`, `... 5V_R U502.1,U502.8 U503.2=2.0` | the side muxes into U503 |
+| §5 | `uv run tools/dc_drop.py +5V U503.1,U503.8 U1303=0.5 U1403=0.5 U1802=0.5 U1503=0.5 U504=0.4 --png 5v.png` | the +5 V band to the port switches, with a voltage map |
+| §5 | `uv run tools/dc_drop.py VBUS_PC1 J101 U501.7=2.4` (PC2: `J201 U502.7`, PC3: `J301 U501.2`, PC4: `J401 U502.2`) | a PC's feed into its side's TPS2121 |
+| §5 | `uv run tools/dc_drop.py 5V_L U501.1,U501.8 U503.7=2.4`, `... 5V_R U502.1,U502.8 U503.2=2.4` | the side muxes into U503 |
 | §5 | `uv run tools/dc_drop.py VBUS_KB U1303.6 J1301=0.5` (Aux 1: `VBUS_A1 U1802.6 J1801`) | a port leg |
 | §5 | `uv run tools/zsolve.py --corners --prepreg 0.092` | the pair on JLC's 1 oz-inner 3313 build |
 | §8 | `uv run tools/jlc_stock.py [--boards N]` (network) | stock, part class and need per BOM line; exits 1 if a line blocks the order |

@@ -17,7 +17,7 @@ Order of work:
      macro where the pin order of the two ends requires it); the AT32 SPI, then the full-speed Hub-0 links
   3. a GND / +3V3 via next to every plane pad, before any signal can wall it in
   4. power nets as wide tracks, then every other signal (rip-up and reroute when blocked)
-  5. plane pads that lost their via, stitching vias, zones on all four layers
+  5. intra-pair skew tuning (skew_tune), plane pads that lost their via, stitching vias, zones on all four layers
 
 The A* inner loop is C (tools/astar.c, compiled on demand, loaded with ctypes; ROUTE_PY_SEARCH=1 uses
 the Python reference).  Step 4 plans the next nets on threads (ROUTE_WORKERS, default up to 16) and
@@ -126,6 +126,9 @@ VIA_D, VIA_DRILL = 0.6, 0.3
 EPS = 0.005
 W_SIG, W_GND = 0.15, 0.3
 RMAX = 0.9                     # distance fields are exact up to this radius
+PLANE_CLR = 0.2                # the pours' clearance: a foreign via's hole in the GND planes is VIA_D/2 + this across
+LANE_PLAN_R = 0.5              # either side of a planned lane's plan (ends and waypoints), the lane-gap cost is off
+LANE_AP_MARGIN = 0.05          # a box's video lane keeps this off such a hole (SPEC via_lane_keep, lane_rules)
 PAIR_W, PAIR_S = 0.15, 0.15    # 90 ohm differential on JLC04161H-3313 (L1 over L2)
 PAIR_O = (PAIR_W + PAIR_S) / 2           # offset of each line from the centre line
 PAIR_FAT = 2 * PAIR_W + PAIR_S           # width of the fat centre line
@@ -157,11 +160,16 @@ def rail_width(i, t, rise=20.0, drop=None):
     return round(max(W_SIG, w), 2)
 # each rail's width follows the current it carries between its source and its targets (rail_width, 20 C rise): as
 # wide as the source can drive and the targets draw, and no wider - on each layer for that layer's copper
-POWER_CURRENT = {'+5V': 2.24,                      # TPS2121 output: 3 x 0.5 A port switches + logic and LEDs (2.4 A limit)
+# The power path (PC VBUS -> U_L / U_R -> 5V_L / 5V_R -> U_M -> +5V) carries the whole KVM from one PC, up to the
+# muxes' 2.4 A limit (47 kOhm ILM, kvm/board.py): four ports at 0.5 A plus the logic, the load of jlcpcb.md section 5.
+# Sized at 2.24 A (0.6 mm on F.Cu, ~23 K at 2.4 A by tools/dc_drop.py): until 2026-12-10 VBUS_PCn had 1.96 A (0.5 mm,
+# ~30 K).  At the full 2.4 A (0.66 mm) the power block did not route: 5V_R could not reach U_M's IN2 pin past M_CP2
+# (runs 12 / 12b), VBUS_PC4 not its ESD pin, and of 11 full runs none came out clean (2026-12-10).
+POWER_CURRENT = {'+5V': 2.24,                      # TPS2121 output: 4 x 0.5 A port switches + logic and LEDs (2.4 A limit)
                  'VBUS_KB': 2.24, 'VBUS_MS': 2.24, 'VBUS_A2': 2.24,  # TPS2553 -> USB-A VBUS (0.5 A load + inrush)
                  'VBUS_A1': 2.24,                                    # the Aux 1 port (0.19.0), the same switch and limit
-                 'VBUS_PC1': 1.96, 'VBUS_PC2': 1.96,                 # PC port -> its side's mux (U_L / U_R): the whole KVM
-                 'VBUS_PC3': 1.96, 'VBUS_PC4': 1.96,                 # middle ports: the same in, or 0.71 A out of the eFuse
+                 'VBUS_PC1': 2.24, 'VBUS_PC2': 2.24,                 # PC port -> its side's mux (U_L / U_R): the whole KVM
+                 'VBUS_PC3': 2.24, 'VBUS_PC4': 2.24,                 # middle ports: the same in, or 0.71 A out of the eFuse
                  '5V_L': 2.24, '5V_R': 2.24,                         # U_L / U_R -> U_M (0.21.0): the whole +5V
                  'SW_3V3': 1.96,                                     # TLV62569 switch node
                  '+1V1': 1.67, 'RP_VREG': 1.36}                      # TLV73311 core supply / RP2354B POR, BOD
@@ -188,45 +196,75 @@ LIGHT_LOADS = {'+5V': ('D160', 'C160', 'U1601',
                        'D303', 'D403', 'R303', 'R403', 'Q302', 'Q402'),
                # the TPS2121s' PR1/OV/CP2 divider taps on their input rails draw microamps: thin branches, not rail-wide
                # spurs to a 0402 resistor (0.21.0: U_L on VBUS_PC1 / VBUS_PC3, U_R on VBUS_PC2 / VBUS_PC4, U_M on
-               # 5V_L / 5V_R), and the TUSB320s' 910k VBUS_DET legs
-               'VBUS_PC1': ('R501', 'R505'), 'VBUS_PC3': ('R308', 'R507', 'R301'),
-               'VBUS_PC2': ('R503', 'R509'), 'VBUS_PC4': ('R408', 'R511', 'R401'),
+               # 5V_L / 5V_R), and the TUSB320s' 910k VBUS_DET legs.  The input ESDs' VBUS clamp pins (U101 / U201 / U301
+               # / U401 pin 5) too, 2026-12-10: they carry nothing but a surge, and with the PC VBUS rails at 0.66 mm
+               # (2.4 A) PC4's (U401.5, in the ESD's slot under the pair) was left unrouted in runs 15b and 15c
+               'VBUS_PC1': ('R501', 'R505', 'U101'), 'VBUS_PC3': ('R308', 'R507', 'R301', 'U301'),
+               'VBUS_PC2': ('R503', 'R509', 'U201'), 'VBUS_PC4': ('R408', 'R511', 'R401', 'U401'),
                '5V_L': ('R513', 'R523'), '5V_R': ('R515', 'R525')}
 LIGHT_W = 0.3
-PLANES = {'GND': 'In1.Cu', '+3V3': 'In2.Cu'}   # +5V is NOT a plane here: it stays a rail (planed by the C band in write_board)
-# 5 V perimeter plane (the split of the 3V3 plane, In2.Cu): a C-shaped band on the top, left and bottom edges - never
-# the right side (the antenna keep-out and the deliberate absence of a ring).  As wide as a 1 A rail needs on In2.Cu
-# (rail_width(2.24, 0.0152, drop=1.0) = 1.38 mm + via room), 0.85 mm inside the board edge so a via can sit inside it (>= 0.8 mm from the
-# edge).  The band is intact: no signal track or via on any layer may cross it; the 5 V pads reach it with a stub on
-# the pad's own layer and a via in the band.  The corners share the left band, so the top and bottom strips stop at
-# x_stop, 0.5 mm short of the antenna keep-out (213.9..220 x 134.4..166.4).  Keep in step with PERIMETER_5V in
-# kvm/board.py.
+PLANES = {'GND': 'In1.Cu', '+3V3': 'In2.Cu'}   # +5V is NOT a plane here: it stays a rail (planed by the I band in write_board)
+# The 5 V band (split out of the 3V3 plane, In2.Cu), 2026-12-09 (the user): a top strip, a bottom strip and a spine
+# down the middle of the board between them, an I.  It replaces 0.21.0's first C (top, left and bottom strips and a
+# 2 mm finger down to U_M): modelled (tools/dc_drop.py, jlcpcb.md section 5) the C lost 253-352 mV from U_M to the port
+# switches at 2.4 A, because the current ran round the left edge, ~240 mm of 1.5 mm half-ounce copper.  The spine takes
+# it from U_M straight south to the bottom strip, which spreads it to the four port switches; the top strip keeps the
+# buck, the OV-off FETs and PC4's eFuse.  Never the right side (the antenna keep-out, 213.9..220 x 134.4..166.4): both
+# strips stop at x_stop.
+# Widths (rail_width: 1 mV/mm needs 2.53 mm at 2.24 A on 15.2 um In2.Cu, 1.13 mm at 1 A): the spine carries the ports'
+# whole 2 A, 3.5 mm (0.72 mV/mm); the bottom strip at most 1 A each way from the spine, 2.0 mm; the top strip ~1 A,
+# 1.5 mm.  A zone is not a track: RAIL_W_MAX (the distance fields' limit) does not bound it.
+# The spine (centre line, mitred corners): down x 160 from the top strip between BOOTSEL's pads and over C515's pads
+# to y 115.8, east to x 165.5 just above U_M's divider array (its GND vias at y 119.1, its tap vias at 121.6, which
+# stay 0.5 mm off it), south along x 165.5 - east of U_M and its caps, R615 / C616 / Y601 (x <= 163.3) to the west,
+# U701's west pins (x 168.1) to the east - through the MX key's east holes to y 160.5, south-west back to x 160 and
+# down between the Mouse and Aux 1 USB-A shells (their pegs at x 153.6 / 166.4) over C1802 to the bottom strip.
+# The 3V3 plane is two pieces now, west and east of the spine; the buck feeds the east one, and PLANE_BRIDGES joins
+# the west one to it over the spine.
+# The band is intact: no signal track on In2.Cu and no foreign via on any layer in it (keep_via / keep_trk[2]); F.Cu /
+# B.Cu tracks may cross it.  The 5 V pads reach it with a stub on their own layer and a via in the band.  0.85 mm inside
+# the board edge so a via can sit inside it (>= 0.8 mm from the edge).  Keep in step with PERIMETER_5V in kvm/board.py.
 # 2026-12-08 (the user): the band goes *around* the holes in its way, never through them - the M3 mounting holes (their
-# courtyard, the screw head and washer, plus `hole_keep`) and the drilled legs of the rear USB-C connectors (the shield
-# legs at y 102.6 sit inside the top strip; pad + `pad_keep`): each such hole is cut out with its keep-out and the band
-# gets a ring of its own width around the cut, so it stays whole past it (band_geometry()).  A finger runs down the
-# middle, from the top strip between BOOTSEL's pads to the 220 uF bulk's + pad, stopping short of U_M's divider array
-# (its tap vias at y 121.6, its GND via row at 119.1 would be foreign vias in it); U_M's output and caps attach to the
-# finger's tip.  The finger ends there so the 3V3 plane stays one piece.
+# courtyard, the screw head and washer, plus `hole_keep`) and every drilled pad of another net (pad + `pad_keep`: the
+# rear USB-C shield legs in the top strip, the MX key's holes in the spine): each cut gets a ring `ring` wide round it,
+# so the band stays whole past it (band_geometry()).
 # 'attach' (the user: "a preferential 5V plane attachment direction" per pad): which piece of the band a +5V pad
-# reaches for - 'top', 'left', 'bottom', 'finger' - how far its stub may run and how wide it is.  The front port
-# switches feed from the bottom strip, down between the USB-A connectors.  A pad not listed takes the nearest piece
-# within `reach`; a pad that gets no stub is joined by the ordinary +5V rail routing to the band's copper (terminals()
-# counts every via in the band as one piece of copper).
-PERIMETER_5V = {'net': '+5V', 'width': 1.5, 'inset': 0.85, 'x_stop': 213.4,
-                'finger': (159.0, 117.8, 161.0),     # x0, y_tip, x1: from the top strip down to y_tip, 2 mm wide
-                'hole_keep': 0.25, 'pad_keep': 0.5, 'reach': 6.0,
+# reaches for - 'top', 'spine', 'bottom' - how far its stub may run and how wide it is.  The front port switches feed
+# from the bottom strip, down between the USB-A connectors.  A pad not listed takes the nearest piece within `reach`;
+# a pad that gets no stub is joined by the ordinary +5V rail routing to the band's copper (terminals() counts every
+# via in the band as one piece of copper).
+PERIMETER_5V = {'net': '+5V', 'inset': 0.85, 'x_stop': 213.4,
+                'strips': {'top': 1.5, 'bottom': 2.0},
+                'spine': {'width': 3.5, 'path': [(160.0, Y0), (160.0, 115.8), (165.5, 115.8), (165.5, 160.5),
+                                                 (160.0, 166.0), (160.0, Y1)]},
+                'ring': 1.5, 'hole_keep': 0.25, 'pad_keep': 0.5, 'reach': 6.0,
+                # parts joined to the band by planned copper (U_M's output lane, RAIL_LANES_MORE): no stub of their own -
+                # run 6 laid one west from U_M's pin 8 as well, and 5V_L could no longer reach pin 7 above it
+                'planned': ('U503', 'C508', 'C509'),
                 'attach': [  # (ref prefixes, piece, reach mm, stub width mm)
                     (('U1303', 'U1403', 'U1503', 'U1802', 'C1302', 'C1402', 'C1502', 'C1801'), 'bottom', 26.0, 0.5),
-                    (('D1601',), 'bottom', 24.0, 0.3),       # the key cap's LED: south through the gap at x 155-165,
-                    #                                          not through the RP2354B's court (the user, 2026-12-08)
+                    (('D1601',), 'spine', 8.0, 0.3),         # the key cap's LED, beside the spine
                     (tuple(f'{c}16{n:02d}' for c, ns in (('D', range(2, 8)), ('C', range(4, 10))) for n in ns),
                      'bottom', 12.0, 0.3),       # the status LEDs, on the strip: B.Cu along it to a gap between the USB-A bodies
-                    (('U503', 'C508', 'C509', 'C510', 'R610', 'C515'), 'finger', 14.0, 0.8),   # U_M's output, bulk
-                    (('U303', 'C303', 'R303', 'D303'), 'finger', 12.0, 0.5),         # PC3's output power macro
+                    (('C510', 'R610', 'C515'), 'spine', 10.0, 1.0),  # U_M's bulk (its output: 'planned')
+                    (('U303', 'C303', 'R303', 'D303'), 'spine', 12.0, 0.5),          # PC3's output power macro
                     (('U403', 'C403', 'R403', 'D403'), 'top', 22.0, 0.5),            # PC4's (its own column north)
                     (('U504', 'C516', 'C511', 'Q302', 'Q402'), 'top', 10.0, 0.5),    # the buck, the OV-off FETs
                 ]}
+# The 3V3 plane's two pieces (west and east of the spine) joined over it: (x_west, x_east, y0, y1, layers, width) - a
+# via at each corner, and at each of y0 / y1 a track on each of `layers` from west to east.  Laid as planned copper
+# (RAIL_LANES_MORE).  Under the BOOTSEL switch SW601, between its GND pads (y <= 104.0) and its BOOTSEL pads
+# (y >= 107.0), on B.Cu, where nothing is placed: F.Cu stays free for the switch's own pads.  Two 0.6 mm tracks of 7.6 mm,
+# ~3 mOhm with the vias for the west half's ~0.3 A.  The east vias 0.9 mm off SW601's pads, outside the buck's switch
+# node (L501.1 / U504.3, SW_3V3: x 164.1 was refused, run 2), the west ones clear of Q301 (x <= 154.98).  First tried
+# at y 108.85-109.85 (2026-12-09, run 1): C515's GND fan-out, laid before the planned lanes, took that spot.  Placement it depends on (kvm/board.py): SW601, Q301, U504, R527 / R528 (B.Cu).
+# The south bridge (the user, 2026-12-09: "3V3 stitches south as well, not just in one place"): where the spine runs
+# between the Mouse and Aux 1 USB-A shells, B.Cu again, south of C1802 (its VBUS_A1 pad ends at y 173.0) and north
+# of the bottom strip, clear of the shells' pegs (x <= 155.1 / >= 164.9).  First between C1802's pads (y 168.6 /
+# 169.8, run 6): its east vias took the one way VBUS_A1 has from C1802 to J1801's pin, and VBUS_A1 was left
+# unrouted.  Placement it depends on: J1401, J1801, C1802.  With both, the west half's current has two ways and the plane halves meet at both ends of the spine.
+PLANE_BRIDGES = [('+3V3', (155.9, 163.5, 104.9, 106.1, (1,), 0.6)),
+                 ('+3V3', (156.9, 163.1, 174.0, 175.2, (1,), 0.6))]
 LAYER_COST = (1.0, 1.1, 1.3)   # per-step cost factor F.Cu, B.Cu, In2.Cu (B.Cu nearly as cheap: a full signal layer)
 VIA_COST = 30.0                # in grid steps
 TURN_COST = {1: 3.0, 2: 8.0}   # 45 deg, 90 deg (in grid steps); sharper turns forbidden
@@ -426,6 +464,19 @@ for _u, (_cx, _cy) in _MUX_AT.items():
                                        ('seg', (_cx + _dx, _cy - 2.3, _cx + _dx, _cy - 3.19, 0.15, 1))]
                                 + [('seg', (_cx + x0, _cy + y0, _cx + x1, _cy + y1, 0.15, 0)) for x0, y0, x1, y1 in _lines]))
     RAIL_LANES_MORE.append((_nets[4], [('seg', (_cx - 0.675, _cy + 0.35, _cx + 0.675, _cy + 0.35, 0.4, 0))]))
+# U_M's output into the 5 V spine (2026-12-09).  U_M's OUT pins (8 / 1, y +0.35) sit right under its IN pins (7 / 2,
+# y -0.35), and 5V_R comes in from the east on F.Cu, so left to the router the output went out west and north: runs 3
+# and 5 of the spine band joined it to the spine's corner over 6-8 mm of 0.5 mm copper (137 A/mm2 at 2.4 A, ~32 K,
+# dc_drop).  Planned: 0.9 mm of 0.6 mm F.Cu straight east out of pin 1 (0.2 mm off 5V_R's pin 2 and GND pin 12), then 0.8 mm F.Cu
+# along y +0.8 through C508's and C509's +5V pads, and three vias into the spine at x 164.45 (between C508 / C506's GND
+# pads and C509's, on the spine at x >= 163.75).  Laid before the plane fan-out, so pin 12's GND via goes round it.
+# Placement it depends on (kvm/board.py): U503 (MUXES), C506 / C508 / C509 (U_M's caps), PERIMETER_5V's spine.
+_mx, _my = _MUX_AT['U503']
+RAIL_LANES_MORE.append(('+5V', [('seg', (_mx + 0.675, _my + 0.35, _mx + 1.55, _my + 0.35, 0.6, 0)),
+                                ('seg', (_mx + 1.55, _my + 0.35, _mx + 2.0, _my + 0.8, 0.6, 0)),
+                                ('seg', (_mx + 2.0, _my + 0.8, _mx + 5.6, _my + 0.8, 0.8, 0)),
+                                ('seg', (_mx + 4.45, _my + 0.0, _mx + 4.45, _my + 1.6, 0.8, 0))]
+                        + [('via', (_mx + 4.45, _my + _dy)) for _dy in (0.0, 0.8, 1.6)]))
 # RP_SWCLK (U601.33, south row, between the crystal pins 30/31 and the rest) has one way out: straight south at x 148.95
 # past R602 (the XOUT series resistor), then south-west under the RP to a via at (142.95, 147.8) and on B.Cu to J601.
 # Left to the race, RP_XO_R's crystal guard (R602.2 -> Y601) took the corner at (148.5, 144.3) first in two of three
@@ -448,6 +499,18 @@ RAIL_LANES_MORE.append(('RP_SWCLK', [('seg', (148.95, 141.35, 148.95, 143.85, 0.
 for _p, _v in (((183.53, 115.8), (183.55, 116.55)), ((153.53, 115.8), (153.55, 116.55)),
                ((179.9375, 159.45), (178.9, 159.45))):
     RAIL_LANES_MORE.append(('GND', [('seg', _p + _v + (W_GND, 0)), ('via', _v)]))
+# The 3V3 plane's bridges over the 5 V spine (PLANE_BRIDGES, with the band above).
+for _net, (_xw, _xe, _ya, _yb, _Ls, _w) in PLANE_BRIDGES:
+    RAIL_LANES_MORE.append((_net, [('via', (_x, _y)) for _x in (_xw, _xe) for _y in (_ya, _yb)]
+                            + [('seg', (_xw, _y, _xe, _y, _w, _L)) for _L in _Ls for _y in (_ya, _yb)]))
+# PC2's second VBUS pin pair (J201.A9 / B4, x 202.55) has one way out, south between the GND pin pair (x 201.75) and
+# CC2 (x 203.25), and the CC lines took it in runs 5-7 of the 5 V spine band (2026-12-09: "FAIL VBUS_PC2 ->
+# J201.A9 / B4", VBUS_PC2 unrouted three times).  Laid as run 3 routed it: F.Cu out of the pin, a via, B.Cu 1.2 mm south
+# to a second via, from which the rail goes on (In2.Cu / F.Cu) to the A4 / B9 side and U_R.  Placement it depends on
+# (kvm/board.py): J201 (the PC2 port, rear).
+RAIL_LANES_MORE.append(('VBUS_PC2', [('seg', (202.55, 108.40, 202.55, 109.20, 0.5, 0)), ('via', (202.55, 109.20)),
+                                     ('seg', (202.55, 109.20, 202.55, 110.25, 0.5, 1)),
+                                     ('seg', (202.55, 110.25, 202.40, 110.40, 0.5, 1)), ('via', (202.40, 110.40))]))
 # PC4's ESD VBUS pad (U401.5) escapes through the via in the ESD's slot (PAD_ESCAPE_INWARD) like PC1-PC3's, but PC4's
 # pair leaves the ESD southwards on F.Cu, so the rail cannot go on from that via on In2.Cu (under the pair) and needs a
 # B.Cu hop east under the pair's DM line to C404 - the strip I2C0 / TC_INT_N, heading for U402, take first: U401.5
@@ -762,10 +825,11 @@ def pad_shapes(pad, net):
 
 # ── distance fields: nearest + second-nearest-other-net distance per layer ───
 class Field:
-    def __init__(self):
-        self.d1 = np.full((NL, NY, NX), np.inf, np.float32)
-        self.n1 = np.full((NL, NY, NX), -9, np.int32)
-        self.d2 = np.full((NL, NY, NX), np.inf, np.float32)
+    def __init__(self, nl=None):
+        nl = NL if nl is None else nl      # a field of the outer layers only (Board.lanef) holds F.Cu and B.Cu
+        self.d1 = np.full((nl, NY, NX), np.inf, np.float32)
+        self.n1 = np.full((nl, NY, NX), -9, np.int32)
+        self.d2 = np.full((nl, NY, NX), np.inf, np.float32)
 
     def add(self, sh):
         j0, j1, i0, i1 = sh.window()
@@ -774,6 +838,8 @@ class Field:
         X, Y = np.meshgrid(XS[i0:i1], YS[j0:j1])
         d = sh.dist(X, Y).astype(np.float32)
         for L in sh.layers:
+            if L >= len(self.d1):
+                continue
             d1 = self.d1[L, j0:j1, i0:i1]
             n1 = self.n1[L, j0:j1, i0:i1]
             d2 = self.d2[L, j0:j1, i0:i1]
@@ -881,21 +947,27 @@ class Board:
                 for L, lyr in enumerate(LAYERS):
                     if z.IsOnLayer(lyr):
                         self.keep_trk[L] |= dist <= W_SIG / 2 + EPS
-        # the 5 V C band (PERIMETER_5V): no signal track on In2.Cu and no foreign via anywhere in the band - the 5 V
-        # C stays intact (only the 5 V net's own vias land there; see legal_via).  Signals on In2.Cu may not cross it.
-        # (2026-12-08: the polygon of band_geometry() - round the holes, with the middle finger - instead of three
+        # the 5 V band (PERIMETER_5V): no signal track on In2.Cu and no foreign via anywhere in the band - the 5 V
+        # band stays intact (only the 5 V net's own vias land there; see legal_via).  Signals on In2.Cu may not cross it.
+        # (2026-12-08: the polygon of band_geometry() - round the holes, with the spine (2026-12-09) - instead of three
         # rectangles; self.band / self.band_piece are what perimeter_fanout() and terminals() read)
-        self.band, self.band_piece = None, {}
+        self.band, self.band_piece, self.band_d = None, {}, None
         if PERIMETER_5V and band_geometry(board) is not None:
             masks = band_masks()
             self.band = masks.pop('band')
             self.band_piece = masks
             # with a halo: a foreign via's *copper* (and the 5 V zone's 0.2 mm clearance round it) stays off the band, not
-            # just its centre - GND vias centred on the band's edge (H1_XI's crystal via at x 100.85, the finger's side,
+            # just its centre - GND vias centred on the band's edge (H1_XI's crystal via at x 100.85, the old finger's side,
             # the top strip's outer edge) notched the 5 V copper (2026-12-08, the user)
             out_d = ndimage.distance_transform_edt(~self.band) * G
             self.keep_via |= out_d <= VIA_D / 2 + BAND_CLR + EPS
-            self.keep_trk[2] |= out_d <= W_SIG / 2 + BAND_CLR + EPS
+            # ... and a 3V3 rim along it (BAND_RIM): no In2.Cu signal track within that of the band, so the plane keeps a
+            # continuous strip along both sides of the spine and the strips.  Without it the RP2354B's In2.Cu tracks
+            # ran down beside the spine and cut the 3V3 between its east fan-out and the spine into pockets: C608 /
+            # C609's plane vias were islands in spine runs 7 and 8 (2026-12-09, DRC unconnected).  In2.Cu signals
+            # cannot cross the band anyway, so the rim only keeps them from hugging it.
+            self.keep_trk[2] |= out_d <= W_SIG / 2 + BAND_CLR + BAND_RIM + EPS
+            self.band_d = out_d                      # NetRouter: the USB pairs' B.Cu keep-out over the band
         self.noroute = np.zeros((NL, NY, NX), bool)
         # GND vias may stand under a USB-A body (0.19.0): the port's status LED sits on the bottom right under it, and its
         # GND pad and its cap's had no via spot at all - the router counted on the B.Cu pour, which the LED chain's
@@ -1057,10 +1129,12 @@ class Board:
     def rebuild(self):
         # built aside and swapped in whole: planner threads may be reading the old fields meanwhile
         dyn, drill = Field(), MinField()
+        lanef, apf = (Field(2), MinField()) if lane_rules() else (None, None)
         drill.d[...] = self.drill_static.d
         for name, kind, data in self.tracks + self.reserved + self.escape_items():
-            self._add_dyn(name, kind, data, dyn, drill)
+            self._add_dyn(name, kind, data, dyn, drill, lanef, apf)
         self.dyn, self.drill = dyn, drill
+        self.lanef, self.apf = lanef, apf
         self.xtal_field()
         if WATCH_NETS:
             watch_copper(self)
@@ -1163,16 +1237,25 @@ class Board:
             self.reserved = [r for r in self.reserved if r[0] not in names]
             self.rebuild()
 
-    def _add_dyn(self, name, kind, data, dyn=None, drill=None):
+    def _add_dyn(self, name, kind, data, dyn=None, drill=None, lanef=None, apf=None):
         dyn, drill = dyn or self.dyn, drill or self.drill
+        lanef, apf = lanef or getattr(self, 'lanef', None), apf or getattr(self, 'apf', None)
         net = self.code(name)
+        lk = lane_key(name) if lanef is not None else None
         if kind == 'seg':
             x1, y1, x2, y2, w, L = data
-            dyn.add(Shape('seg', (x1, y1, x2, y2, w / 2), net, (int(L),)))
+            sh = Shape('seg', (x1, y1, x2, y2, w / 2), net, (int(L),))
+            dyn.add(sh)
+            if lk:
+                lanef.add(Shape('seg', (x1, y1, x2, y2, w / 2), self.code(f'lane {lk}'), (int(L),)))
         else:
             x, y = data
             dyn.add(Shape('circle', (x, y, VIA_D / 2), net, tuple(range(NL))))
             drill.add(Shape('circle', (x, y, VIA_DRILL / 2), -1, (0,)))
+            if lk:
+                lanef.add(Shape('circle', (x, y, VIA_D / 2), self.code(f'lane {lk}'), (0, 1)))
+            elif apf is not None and name not in ('GND',) and not name.startswith('__'):
+                apf.add(Shape('circle', (x, y, VIA_D / 2 + PLANE_CLR), -1, (0,)))
 
     def add_track(self, name, kind, data, fixed=False):
         item = (name, kind, tuple(data))
@@ -1280,6 +1363,10 @@ def pad_cells(shapes, layers=None):
 
 # ── A* router (windowed) ──────────────────────────────────────────────────────
 NO_IN2 = r'(.*_D[PM](_PIN)?)$'   # USB stays on the outer layers; SPI lines may cross on In2 (under In1 GND)
+# other nets kept off In2.Cu (layers_of; NO_IN2 itself also names the USB nets for the USB phase's check, so not there).
+# Tried 2026-12-10 with +1V1 (its 1.39 mm In2.Cu rail under the RP2354B cuts the 3V3 plane into pockets its +3V3 vias
+# land in - run 16): the plane came out whole, but each of three runs left 2-3 signal nets unrouted; empty again
+OUTER_ONLY = set()
 XTAL_NETS = r'(.*_X(I|O|IN|OUT|O_R)|XI|XO)$'    # crystal lines (RP_XO_R: between the RP2354B's 1 kOhm and its crystal; XI / XO: the boxes' plain names)
 # A crystal line stays on F.Cu / B.Cu and changes layer only if F.Cu has no way at all (XTAL_VIA_COST); every other
 # net keeps its copper out of a crystal's courtyard and XTAL_GUARD (edge to edge) off a crystal line (Board.xtal_field).
@@ -1303,7 +1390,8 @@ def layers_of(B, name):
     """Routing layers a net may use: pairs, planes, USB, SPI and crystal lines stay on F.Cu / B.Cu.  A box uses the
     inner layers its spec names (INNER_LAYERS: In2.Cu = 2, In1.Cu = 3)."""
     inner = INNER_LAYERS if SPEC else ((2,) if IN2_SIGNALS else ())
-    if not inner or name in PLANES or name in B.pair_of or re.match(NO_IN2, name) or re.match(XTAL_NETS, name):
+    if (not inner or name in PLANES or name in B.pair_of or name in OUTER_ONLY or re.match(NO_IN2, name)
+            or re.match(XTAL_NETS, name)):
         return (0, 1)
     return (0, 1) + tuple(inner)
 
@@ -1322,9 +1410,73 @@ def xtal_guarded(name):
 # hole; and H0_KB's 0.20.0 lane threaded the gap between the centre hole and the pin holes.  Enforced where the crystal
 # guard is (Board.hs_d): the search's free cells and via sites (NetRouter), items_legal() and legal_via().
 HS_NETS = r'.*_D[PM](_PIN)?$'
+BAND_PAIR_KEEP = 0.3   # mm: a USB line on B.Cu keeps this far off the 5 V band's gap (NetRouter), beyond BAND_CLR
+# the high-speed (480 Mb/s) USB lines (design.md section 2): PC1 / PC2 to Hub-1 / Hub-2, every Hub-1 / Hub-2 link (their
+# AT32F405s on OTGHS1 too) and the front ports' own lines.  The rest are full speed (12 Mb/s): Hub-0's tree (its
+# upstream is the RP2354B), the RP2354B's own, SVC, AT2_FS and PC3 / PC4 (the AT32s' OTGFS1)
+HS_PAIR_NETS = r'(PC[12]|H[12]_[A-Z0-9]+|KB|MS|A1|A2)_D[PM]$'
+BAND_PAIR_PAD_R = 1.0  # mm round the pair's own pads where that keep-out does not apply
 HS_HOLE_PARTS = ('SW1601', 'D1601')    # a box names its own in its spec (SPEC['hs_hole_parts'])
 HS_HOLE_KEEP = 4 * HOLE_CLR            # 1.0 mm
 HS_REACH = HS_HOLE_KEEP + max(RAIL_W_MAX / 2, PAIR_VIA_R, VIA_D / 2) + G     # how far Board.hs_d must be exact
+
+
+# ── a box's video lanes: room between pairs, and no via holes in their reference (2026-12-09) ─────────────────────────
+# SPEC['lane_gap']: the laminate a video lane pair should keep from another pair's copper, edge to edge - a cost per
+# step (HUG_COST) closer than that, not a ban - except within SPEC['lane_gap_pad_r'] of its own pads, where the pins set
+# the pitch (the muxes' channels are 0.8 mm apart, the receptacles' and ESDs' pads 0.5 mm), and along its own plan
+# (LANE_PLAN_R).  A group of lanes that no order routes with the cost is routed without it (B.lane_cost_off).  Measured before (both boxes, rev 0.2.0): 135 / 139 mm of lane copper less than
+# 3 W (0.39 mm) from another pair, most of it 0.27 mm - about 0.8 % pair-to-pair near-end crosstalk from each
+# neighbour (tools/zsolve.py: 2.9 % between two single lines 0.27 mm apart), where 0.5 mm makes it 0.25 %.
+# SPEC['via_lane_keep']: a via of any net but GND (the planes' own net leaves no hole in them) keeps its centre this
+# far from lane copper, so its hole in In1.Cu / In2.Cu (VIA_D/2 + PLANE_CLR) stays LANE_AP_MARGIN off the lane's edge;
+# and a lane keeps that margin from the holes already there.  Before: up to 1.35 mm of a lane's edge over another net's
+# via hole.  In the search (NetRouter) the lane's two are a cost, the vias' keep a ban; the skew bumps hold all of
+# them; planned copper is laid as planned.
+_LANE_KEY = {}
+
+
+def lane_rules():
+    return bool(SPEC) and bool(SPEC.get('lane_gap') or SPEC.get('via_lane_keep'))
+
+
+def lane_key(name):
+    """A box's video lane net -> its pair (COM_ML0_P -> COM_ML0); None for every other net."""
+    k = _LANE_KEY.get(name, False)
+    if k is False:
+        k = (re.sub(r'_[PN]$', '', name) if SPEC and SPEC.get('lane_re') and re.search(SPEC['lane_re'], name)
+             and re.search(r'_[PN]$', name) else None)
+        _LANE_KEY[name] = k
+    return k
+
+
+def near_own_pads(B, name, x, y, r):
+    """Whether (x, y) is within r of a pad of `name` (or of its pair mate)."""
+    for n in {name, *B.pair_of.get(name, ())}:
+        for _key, shapes in B.pads.get(n, []):
+            for sh in shapes:
+                bx0, by0, bx1, by1 = sh.bbox()
+                if (bx0 - r <= x <= bx1 + r and by0 - r <= y <= by1 + r
+                        and float(sh.dist(np.array([x]), np.array([y]))[0]) <= r):
+                    return True
+    return False
+
+
+def lane_point_ok(B, name, x, y, L, w, slack=0.0):
+    """A lane net's copper of width w on layer L at (x, y): far enough from other pairs and from via holes."""
+    if L > 1 or getattr(B, 'lanef', None) is None:
+        return True
+    lk = lane_key(name)
+    if not lk:
+        return True
+    i, j = gi(x, X0), gi(y, Y0)
+    gap = SPEC.get('lane_gap') or 0.0
+    code = B.code(f'lane {lk}')
+    d = B.lanef.d2[L, j, i] if B.lanef.n1[L, j, i] == code else B.lanef.d1[L, j, i]
+    bad = d < gap + w / 2 - slack
+    if SPEC.get('via_lane_keep'):
+        bad |= B.apf.d[j, i] < LANE_AP_MARGIN + w / 2 - slack
+    return not bad or near_own_pads(B, name, x, y, SPEC.get('lane_gap_pad_r', 1.5))
 
 
 def hs_guarded(name):
@@ -1371,9 +1523,10 @@ class NetRouter:
         edge = B.edge[sl]
         # the edge strip: no track and no via within EDGE_KEEP of the board edge, except near a pad of this net, so
         # edge-mounted parts keep their escape (own_pad = cells within a radius of one of this net's own pads)
-        def own_pad(r):
+        def own_pad(r, mate=False):
             m = np.zeros((self.ny, self.nx), bool)
-            for key, shapes in B.pads.get(name, []):
+            for key, shapes in [ps for n in ({name, *B.pair_of.get(name, ())} if mate else (name,))
+                                for ps in B.pads.get(n, [])]:
                 for sh in shapes:
                     j0, j1, i0, i1 = sh.window(pad=r)
                     j0, j1, i0, i1 = max(j0, self.j0), min(j1, self.j1), max(i0, self.i0), min(i1, self.i1)
@@ -1412,6 +1565,15 @@ class NetRouter:
         hs = B.hs_d[sl] if hs_guarded(name) else None       # key-hole keep-out (Board.hs_field)
         if hs is not None:
             xok = [xok[L] & (hs >= HS_HOLE_KEEP + self.lw[L] / 2) for L in range(NL)]
+        # no high-speed USB line on B.Cu over the 5 V band (2026-12-10, the user): B.Cu's reference is In2.Cu, and over
+        # the band a line would see +5 V instead of 3V3 and cross the two gaps beside it (H1_A2 3.9 mm, H2_KB 5.0 mm in
+        # spine run 11).  F.Cu refers to the In1.Cu GND plane, which the band does not touch, so a pair crosses the spine
+        # on F.Cu.  Full-speed lines (H0_KB 11.4 mm) may: at 12 Mb/s the reference change does not matter.  Within
+        # BAND_PAIR_PAD_R of the pair's own pads it may (a pad's escape is where it is).
+        if hs is not None and re.match(HS_PAIR_NETS, name) and B.band_d is not None and 1 in layers:
+            bk = B.band_d[sl] < self.lw[1] / 2 + BAND_CLR + BAND_PAIR_KEEP
+            if bk.any():
+                xok[1] = xok[1] & ~(bk & ~own_pad(BAND_PAIR_PAD_R, mate=True))
         plane = name in PLANES
         # a box's per-net keep-outs (SPEC['net_keepout'] = [(regex, [(x0, y0, x1, y1), ...]), ...], 2026-12-02): a net
         # that never needs to go there (Type A: the AT32's video-side lines - DDC, HPD, the mux controls) keeps out of
@@ -1480,6 +1642,38 @@ class NetRouter:
                        & (~(B.noroute[0][sl] | B.noroute[1][sl]) | (B.usba_body[sl] if name == 'GND' else False))
                        & (B.drill.d[sl] >= HOLE_CLR + VIA_DRILL / 2 + (vr - VIA_D / 2))
                        & (B.smd.d[sl] >= vr + 0.05))
+        # a box's video lanes (lane_rules): a lane keeps SPEC lane_gap from the other pairs and stays off other nets'
+        # via holes - as a cost (HUG_COST a step), not a ban: the planned rows and fan-outs leave pins 0.8 mm apart and
+        # run 4 mm before they turn (the muxes), and a ban there failed 2 (Type A) and 11 (Type B) lanes; EDGE_COST a
+        # step ran the lane legs out of expansions (MUX2_COM_D1 / ML2, the middle lane of the bundle, every order).
+        # Every other net's via (not GND's) keeps SPEC via_lane_keep from the lanes - a ban: a via can move.
+        # Near the net's own pads neither holds: the pins set the pitch there, and a pin's escape via goes by the pin;
+        # nor along a planned lane's own plan (B.lane_plan, its ends and waypoints, LANE_PLAN_R either side): the plan
+        # sets the pitch there (with the cost, MUX2_COM_ML0 bent east off MUX 2's pins into PORT_B_HPD's planned way).
+        if getattr(B, 'lanef', None) is not None:
+            lk = lane_key(name)
+            near = None
+            if lk or (name != 'GND' and SPEC.get('via_lane_keep')):
+                near = own_pad(SPEC.get('lane_gap_pad_r', 1.5), mate=bool(lk))
+            if lk and not getattr(B, 'lane_cost_off', False):
+                gap = SPEC.get('lane_gap') or 0.0
+                plan = getattr(B, 'lane_plan', None) or []
+                for (x1, y1), (x2, y2) in zip(plan, plan[1:]):
+                    sh = Shape('seg', (x1, y1, x2, y2, LANE_PLAN_R), -1, (0,))
+                    j0, j1, i0, i1 = sh.window()
+                    j0, j1, i0, i1 = max(j0, self.j0), min(j1, self.j1), max(i0, self.i0), min(i1, self.i1)
+                    if j0 < j1 and i0 < i1:
+                        X, Y = np.meshgrid(XS[i0:i1], YS[j0:j1])
+                        near[j0 - self.j0:j1 - self.j0, i0 - self.i0:i1 - self.i0] |= sh.dist(X, Y) <= 0
+                lf = B.lanef.foreign(B.code(f'lane {lk}'), sl)
+                ap = B.apf.d[sl]
+                for L in range(min(2, NL)):
+                    ok = lf[L] >= gap + self.lw[L] / 2
+                    if SPEC.get('via_lane_keep'):
+                        ok &= ap >= LANE_AP_MARGIN + self.lw[L] / 2
+                    self.hug[L] = self.hug[L] | (free[L] & ~ok & ~near)
+            elif name != 'GND' and SPEC.get('via_lane_keep'):
+                self.via_ok &= (B.lanef.d1[:, sl[0], sl[1]].min(axis=0) >= SPEC['via_lane_keep']) | near
         for vx, vy in own_vias:          # planned, not yet committed vias of this net: same hole clearance
             sh = Shape('circle', (vx, vy, VIA_DRILL / 2), -1, (0,))
             j0, j1, i0, i1 = sh.window()
@@ -2906,7 +3100,8 @@ def reserve_xtal_lanes(B, log, late=False):
         # already laid.  A lane with no such end at all is skipped; one with some free ends (meant to be routed on
         # from) is laid, and the free ends are logged so a stale coordinate shows up in the log, not on the board.
         free_ends, anchored = lane_ends(B, name, items)
-        if not anchored:
+        # a plane net's lane with no loose end (PLANE_BRIDGES: vias at both ends) is anchored by its vias in the plane
+        if not anchored and not (name in PLANES and not free_ends and any(k == 'via' for k, _ in items)):
             log.append(f'{name}: planned lane OUT OF SYNC with the placement - none of its ends is on a {name} pad or '
                        f'copper ({[(round(x, 2), round(y, 2)) for x, y in free_ends]}); not laid')
             print(log[-1], flush=True)
@@ -3354,7 +3549,7 @@ def collapse_hops(B, log, max_hop=1.35):
     return n
 
 
-def items_legal(B, name, items, strict=False, fd=None):
+def items_legal(B, name, items, strict=False, fd=None, lane=False):
     """Clearance check of fixed copper (segments sampled every grid step, vias as circles). strict: the router's own
     free-space threshold (copper it places must pass the same test the search uses), else one grid step of slack.
     fd: B.foreign(name), when the caller checks many candidates against an unchanged board (it is a whole-board array:
@@ -3378,6 +3573,9 @@ def items_legal(B, name, items, strict=False, fd=None):
             if guarded and B.xtal_d[int(L), j, i] < XTAL_GUARD + w / 2 - slack:
                 return False
             if hs and B.hs_d[j, i] < HS_HOLE_KEEP + w / 2 - slack:
+                return False
+            # lane: a video lane's room from other pairs and via holes (lane_rules), for copper the router adds itself
+            if lane and not lane_point_ok(B, name, x, y, int(L), w, slack):
                 return False
     return True
 
@@ -3767,7 +3965,11 @@ def route_pair(B, P, N, termA, termB, log, layers=(0, 1), b_cost=1.6, twist_at='
     e0 = tail[-1] if tail else cB
     e0xy = (X0 + e0[2] * G, Y0 + e0[1] * G)
     if wps:
-        path, why = lane_search(B, P, s0, outA, wps, e0xy, (-outB[0], -outB[1]), layers, lc)
+        B.lane_plan = [tuple(startA[:2])] + [(x, y) for x, y, *_ in wps] + [tuple(endB[:2])]
+        try:
+            path, why = lane_search(B, P, s0, outA, wps, e0xy, (-outB[0], -outB[1]), layers, lc)
+        finally:
+            B.lane_plan = None
     else:
         win = window_of([startA, endB], WINDOW)
         for grow in (0.0, 15.0, 40.0):
@@ -4648,7 +4850,10 @@ def cleanup_dangling_vias(B, log):
     """
     plane_pads = {n: [s for _, sh in B.pads[n] for s in sh] for n in PLANES if n in B.pads}
     gone = stubbed = 0
+    keep = getattr(B, 'return_vias', set())
     for it in [t for t in B.tracks if t[1] == 'via']:
+        if it in keep:                    # a lane via's return path (return_vias): the planes join it
+            continue
         name, _kind, d = it
         x, y = d[0], d[1]
         # a via standing in a pad of its own net is connected by that pad: the QFNs' exposed-pad GND arrays.  They used
@@ -4907,6 +5112,41 @@ def legal_via(B, x, y, name, ignore_smd=False, static_only=False, qfn_ok=False):
     return not why
 
 
+# +3V3 pads whose plane via stays where step 3 put it (fixed copper: lift_plane leaves it): the RP2354B's east-side caps
+# and R615, between its fan-out and AT32 #2's SPI bus.  A signal lifted their vias in run after run, and the repair at
+# the end found no spot left (C608.1 in runs 14 and 19, R615.2 in 19 and 19b, 2026-12-10); a seeded re-via then pushed
+# AT2_NRST / R_CP2 / HUB2_RST out.  With the via fixed from the start the signals plan round it.
+PLANE_VIA_KEEP = ('C608.1', 'C609.1', 'R615.2')
+
+
+def keep_plane_vias(B, log):
+    """Mark the plane fan-out of the PLANE_VIA_KEEP pads (the stub from the pad and the via it ends in) fixed."""
+    n = 0
+    for ref, shapes in B.pads.get('+3V3', []):
+        if ref not in PLANE_VIA_KEEP:
+            continue
+        reach = set(pad_cells(shapes))
+        items = [t for t in B.tracks if t[0] == '+3V3']
+        got, grown = [], True
+        while grown:
+            grown = False
+            for it in items:
+                if it in got:
+                    continue
+                c = track_cells([(it[1], it[2])])
+                if c & reach:
+                    got.append(it)
+                    grown = True
+                    if it[1] == 'seg':
+                        reach |= c
+        if not any(it[1] == 'via' for it in got):
+            log.append(f'  +3V3 {ref}: no plane via to keep')
+            continue
+        B.fixed += [it for it in got if it not in B.fixed]
+        n += 1
+    log.append(f'+3V3 plane vias kept fixed: {n} of {len(PLANE_VIA_KEEP)} pads')
+
+
 def plane_open_pads(B, name):
     """SMD pads of a plane net whose copper (pad + tracks) reaches no via."""
     items = [(k, d) for nm, k, d in B.tracks if nm == name]
@@ -5011,7 +5251,7 @@ def share_gnd_vias(B, log, max_dist=SHARE_GND_DIST):
 
 def plane_fanout(B, name, log, only=None):
     if name == '+5V':
-        return perimeter_fanout(B, log, only)      # the 5 V C band: stub to the nearest legal band via
+        return perimeter_fanout(B, log, only)      # the 5 V band: stub to the nearest legal band via
     n_added = 0
     open_pads = []
     width = W_GND
@@ -5088,31 +5328,33 @@ BAND_GEOM = None      # band_geometry(): {'poly': shapely Polygon, 'pieces': {na
 
 
 BAND_CLR = 0.2        # the 5 V zone's clearance: a foreign via / In2.Cu track keeps this far off the band's copper
+BAND_RIM = 1.5        # mm of 3V3 plane kept free of In2.Cu signal tracks along the band (Board: keep_trk[2])
 
 
 def band_geometry(board):
-    """The 5 V band as one polygon: the C (top, left, bottom strips) plus the middle finger, with every hole in its way
+    """The 5 V band as one polygon: the top and bottom strips and the spine between them, with every hole in its way
     cut out - a mounting hole by its courtyard + hole_keep, any other drilled pad of another net by its copper +
-    pad_keep - and a ring of the band's width round each cut, so the band runs round the hole instead of ending at it.
-    Clipped to the board less the inset and, east, to x_stop.  The piece regions say which part a pad attaches to."""
+    pad_keep - and a ring `ring` wide round each cut that takes copper from it, so the band runs round the hole instead
+    of ending at it.  Clipped to the board less the inset and, east, to x_stop.  The piece regions say which part a
+    pad attaches to."""
     global BAND_GEOM
-    from shapely.geometry import box, Point
+    from shapely.geometry import box, Point, LineString
     from shapely.ops import unary_union
     spec = PERIMETER_5V
     if not spec:
         BAND_GEOM = None
         return None
-    ins, w, xs = spec['inset'], spec['width'], spec['x_stop']
-    top = box(X0 + ins, Y0 + ins, xs, Y0 + ins + w)
-    left = box(X0 + ins, Y0 + ins, X0 + ins + w, Y1 - ins)
-    bottom = box(X0 + ins, Y1 - ins - w, xs, Y1 - ins)
-    pieces = [top, left, bottom]
-    fx0, ftip, fx1 = spec.get('finger') or (None, None, None)
-    finger = box(fx0, Y0 + ins, fx1, ftip) if fx0 is not None else None
-    if finger is not None:
-        pieces.append(finger)
+    ins, xs = spec['inset'], spec['x_stop']
+    wt, wb = spec['strips']['top'], spec['strips']['bottom']
+    top = box(X0 + ins, Y0 + ins, xs, Y0 + ins + wt)
+    bottom = box(X0 + ins, Y1 - ins - wb, xs, Y1 - ins)
+    pieces = [top, bottom]
+    sp = spec.get('spine')
+    spine_line = LineString(sp['path']) if sp else None
+    if sp:
+        pieces.append(spine_line.buffer(sp['width'] / 2, cap_style='flat', join_style='mitre', mitre_limit=3.0))
     base = unary_union(pieces)
-    near = base.buffer(w + 4.5)
+    near = base.buffer(spec['ring'] + 4.5)
     cuts = []
     for fp in board.GetFootprints():
         mount = str(fp.GetFPID().GetLibItemName()).startswith('MountingHole')
@@ -5135,20 +5377,20 @@ def band_geometry(board):
     cut_all = unary_union(cuts) if cuts else None
     poly = base
     if cut_all is not None:
-        rings = unary_union([c.buffer(w, 16).difference(c) for c in cuts if c.buffer(w).intersects(base)])
+        rings = unary_union([c.buffer(spec['ring'], 16).difference(c) for c in cuts if c.intersects(base)])
         poly = unary_union([base, rings]).difference(cut_all)
     poly = poly.intersection(box(X0 + ins, Y0 + ins, min(X1 - ins, xs), Y1 - ins))
     poly = poly.buffer(-0.15).buffer(0.15)                     # no sliver thinner than 0.3 mm
     if poly.geom_type == 'MultiPolygon':                       # the band is one piece: drop stray bits of ring
         poly = max(poly.geoms, key=lambda g: g.area)
     regions = {
-        'finger': box(fx0 - w - 2.0, Y0 + ins + w + 0.01, fx1 + w + 2.0, ftip + 1.0) if finger is not None else None,
-        'top': box(X0, Y0, X1, Y0 + ins + w + 6.0),
-        'bottom': box(X0, Y1 - ins - w - 6.0, X1, Y1),
-        'left': box(X0, Y0 + ins + w + 0.01, X0 + ins + w + 6.0, Y1 - ins - w - 0.01),
+        'spine': (spine_line.buffer(sp['width'] / 2 + 2.0).intersection(
+            box(X0, Y0 + ins + wt + 0.01, X1, Y1 - ins - wb - 0.01)) if sp else None),
+        'top': box(X0, Y0, X1, Y0 + ins + wt + 6.0),
+        'bottom': box(X0, Y1 - ins - wb - 6.0, X1, Y1),
     }
     got = {}
-    for name in ('finger', 'top', 'bottom', 'left'):
+    for name in ('spine', 'top', 'bottom'):
         rg = regions[name]
         if rg is None:
             continue
@@ -5206,13 +5448,19 @@ def perimeter_fanout(B, log, only=None):
     if not PERIMETER_5V or B.band is None:
         return open_pads
     net = PERIMETER_5V['net']
-    trunks = {}                                               # piece -> cells of the stubs laid to it
-    queue = [(ref, shapes) for ref, shapes in B.pads.get(net, []) if only is None or ref in only]
+    trunks = {}                                               # piece -> {cell: width} of the stubs laid to it
+    # The widest stubs first (U_M's output before the light pads round it), and a pad ends only on a trunk at least as
+    # wide as its own stub: run 3 of the spine band (2026-12-09) joined U_M's output, all 2.4 A, to PC3 eFuse's 0.5 mm
+    # trunk 6 mm away instead of the spine 3 mm east of it (dc_drop: 137 A/mm2, ~32 K).
+    queue = sorted(((ref, shapes) for ref, shapes in B.pads.get(net, []) if only is None or ref in only),
+                   key=lambda rs: -band_attach(rs[0])[2])
     first_pass, qi = len(queue), 0
     while qi < len(queue):                # two passes: a pad left open by the first may end on a trunk laid after it
         ref, shapes = queue[qi]           # (R610 on U503's stub)
         retry, qi = qi < first_pass, qi + 1
         if len(shapes[0].layers) > 1:                         # through-hole pad already reaches every layer
+            continue
+        if ref.split('.')[0] in PERIMETER_5V.get('planned', ()):   # joined by planned copper
             continue
         L = shapes[0].layers[0]
         piece, reach, width = band_attach(ref)
@@ -5244,7 +5492,8 @@ def perimeter_fanout(B, log, only=None):
             continue
         # A stub already laid to the same piece is band copper too: a pad may end on it (one trunk for a cluster -
         # C509 joins U503's) instead of needing a site of its own.  It carries no via of its own then.
-        trunk = {c: None for c in trunks.get(piece, ()) if math.hypot(X0 + c[2] * G - cx, Y0 + c[1] * G - cy) <= reach}
+        trunk = {c: None for c, tw in trunks.get(piece, {}).items()
+                 if tw >= width and math.hypot(X0 + c[2] * G - cx, Y0 + c[1] * G - cy) <= reach}
         far = max(math.hypot(x - cx, y - cy) for x, y in targets.values())
         win = (cx - far - 2.0, cy - far - 2.0, cx + far + 2.0, cy + far + 2.0)
         R = NetRouter(B, net, width, win, layers=(0, 1), neck=width > W_GND)
@@ -5272,7 +5521,10 @@ def perimeter_fanout(B, log, only=None):
         if ends[path[-1]] is not None:
             B.add_track(net, 'via', ends[path[-1]], fixed=True)
         if piece:
-            trunks.setdefault(piece, set()).update(c for c in path if c[0] in (0, 1))
+            tw = trunks.setdefault(piece, {})
+            for c in path:
+                if c[0] in (0, 1):
+                    tw[c] = max(tw.get(c, 0.0), width)
         n_added += 1
     log.append(f'+5V fanout vias: {n_added}, pads without a via: {len(open_pads)}')
     for ref in open_pads:
@@ -5337,17 +5589,40 @@ def plane_fix(B, name, open_pads, log):
     return still
 
 
+def in2_plane_regions(B, clearance=0.2, min_w=0.2):
+    """The +3V3 plane on In2.Cu as KiCad will fill it: (labels, n, main) with `main` the set of labels that make up the
+    plane proper - the largest region and every region a PLANE_BRIDGES bridge joins to it.  The 5 V band is In2.Cu
+    copper too (a zone, not in the foreign-copper field): with its clearance it is no plane.  Without that, a pocket
+    between the RP2354B's In2.Cu tracks and the 5 V spine counted as joined to the plane *through* the spine, and its
+    +3V3 vias were left in an island (2026-12-09, spine runs 7 and 8: C608 / C609 unconnected in the DRC)."""
+    fd = B.foreign('+3V3')[2]
+    free = (fd >= clearance + min_w / 2) & (B.edge >= 0.5 + min_w / 2)
+    if getattr(B, 'band', None) is not None:
+        free &= ndimage.distance_transform_edt(~B.band) * G > BAND_CLR + min_w / 2
+    lab, n = ndimage.label(free)
+    if n == 0:
+        return lab, 0, set()
+    sizes = np.bincount(lab.ravel())
+    sizes[0] = 0
+    main = {int(np.argmax(sizes))}
+    groups = [{int(lab[gi(y, Y0), gi(x, X0)]) for x in (xw, xe) for y in (ya, yb)} - {0}
+              for net, (xw, xe, ya, yb, *_rest) in (PLANE_BRIDGES if not SPEC else []) if net == '+3V3']
+    grew = True
+    while grew:                                       # bridges chain regions together
+        grew = False
+        for g in groups:
+            if g & main and not g <= main:
+                main |= g
+                grew = True
+    return lab, n, main
+
+
 def in2_islands(B, log, clearance=0.2, min_w=0.2):
     """In2.Cu tracks must not cut the +3V3 plane into pieces: report +3V3 vias / pins that land outside the
     plane's main region (KiCad removes islands, which would leave them unconnected)."""
-    fd = B.foreign('+3V3')[2]
-    free = (fd >= clearance + min_w / 2) & (B.edge >= 0.5 + min_w / 2)
-    lab, n = ndimage.label(free)
+    lab, n, main = in2_plane_regions(B, clearance, min_w)
     if n == 0:
         return []
-    sizes = np.bincount(lab.ravel())
-    sizes[0] = 0
-    main = int(np.argmax(sizes))
     pts = [(d[0], d[1], 'via') for nm, k, d in B.tracks if nm == '+3V3' and k == 'via']
     for ref, shapes in B.pads['+3V3']:
         if 2 in shapes[0].layers:
@@ -5359,7 +5634,7 @@ def in2_islands(B, log, clearance=0.2, min_w=0.2):
     # outer-layer bridges): follow the net's tracks end to end from it
     segs = [d for nm, k, d in B.tracks if nm == '+3V3' and k == 'seg']
     on_main = {(round(d[0], 3), round(d[1], 3)) for nm, k, d in B.tracks if nm == '+3V3' and k == 'via'
-               and lab[gi(d[1], Y0), gi(d[0], X0)] == main}
+               and lab[gi(d[1], Y0), gi(d[0], X0)] in main}
 
     def linked(x, y):
         todo, seen = [(round(x, 3), round(y, 3))], set()
@@ -5379,7 +5654,7 @@ def in2_islands(B, log, clearance=0.2, min_w=0.2):
         return False
     for x, y, what in pts:
         k = lab[gi(y, Y0), gi(x, X0)]
-        if k != main and not (what == 'via' and linked(x, y)):
+        if k not in main and not (what == 'via' and linked(x, y)):
             sj, si = boxes[k - 1] if k else (slice(gi(y, Y0), gi(y, Y0) + 1), slice(gi(x, X0), gi(x, X0) + 1))
             cut.append((x, y, what, (X0 + si.start * G, Y0 + sj.start * G, X0 + si.stop * G, Y0 + sj.stop * G)))
     n_in2 = sum(1 for nm, k, d in B.tracks if k == 'seg' and int(d[5]) == 2)
@@ -5404,16 +5679,12 @@ def in2_move_vias(B, log, clearance=0.2, min_w=0.2, reach=8.0):
     vias = [(x, y) for x, y, what, _ in cut if what == 'via']
     if not vias:
         return
-    fd = B.foreign('+3V3')[2]
-    free = (fd >= clearance + min_w / 2) & (B.edge >= 0.5 + min_w / 2)
-    lab, n = ndimage.label(free)
-    sizes = np.bincount(lab.ravel())
-    sizes[0] = 0
-    main = int(np.argmax(sizes))
+    lab, n, main = in2_plane_regions(B, clearance, min_w)
+    main_mask = np.isin(lab, list(main))
     pads = [s for _, sh in B.pads['+3V3'] for s in sh]
     on_pad = lambda px, py: any(s.dist(np.array([px]), np.array([py]))[0] <= 0 for s in pads)
     near = lambda p, q: abs(p[0] - q[0]) < 1e-3 and abs(p[1] - q[1]) < 1e-3
-    on_main = lambda x, y: lab[gi(y, Y0), gi(x, X0)] == main
+    on_main = lambda x, y: lab[gi(y, Y0), gi(x, X0)] in main
     moved = bridged = 0
     for vx, vy in vias:
         # 1. move.  Fixed +3V3 copper counts too: a dense chip's planned pin fan-out is fixed, and it is plane fan-out
@@ -5443,7 +5714,7 @@ def in2_move_vias(B, log, clearance=0.2, min_w=0.2, reach=8.0):
             B.rebuild()
             lost = set(plane_open_pads(B, '+3V3')) - before
             keep = B.keep_via.copy()
-            B.keep_via |= lab != main                 # a new via only where the plane's main region is
+            B.keep_via |= ~main_mask                  # a new via only where the plane's main region is
             still = plane_fanout(B, '+3V3', log, only=lost) if lost else ['?']
             B.keep_via[...] = keep
             if not still:
@@ -6094,7 +6365,7 @@ def write_board(B, zones=True):
         z.SetAssignedPriority(0)
         board.Add(z)
     if zones and PERIMETER_5V:
-        # the 5 V C: a strip of In2.Cu, as wide as the 2.24 A rail needs (rail_width(2.24, 0.0152, drop=1.0) = 1.38 mm + via room)
+        # the 5 V band (PERIMETER_5V: top and bottom strips and the spine), its holes cut out
         z = pcbnew.ZONE(board)
         z.SetLayer(board.GetLayerID('In2.Cu'))
         z.SetNet(nets['+5V'])
@@ -6363,15 +6634,21 @@ LANES = {
     # pins' escape vias blocked it - "(158.00,123.60) blocked by ['5V_L']" - and a pair has no business between those
     # rails): along y 128.9, 1 mm south of U_M's ILM / SS parts and their shared GND via, north-west past the corner of
     # the RP2354B's east fan-out, west along y 125.4 north of its north via rows, and on along 0.20.0's corridor under
-    # Hub-1's south pad row
+    # Hub-1's south pad row.  2026-12-10: over the 5 V spine (x 163.75-167.25) on F.Cu (HS_PAIR_NETS: no high-speed
+    # line on B.Cu over the band), between the via pairs at (169.0, 127.5) and (162.4, 127.0) - north of the RP pair's
+    # F.Cu corner (y 128.4, then south along x 166.3 over the spine; a row at y 127.5 put its south via 0.05 mm off
+    # the RP lines: "no via-pair site") and west of the band's B.Cu keep-out - then back down to y 128.9 on B.Cu
     (1, 'A2'): [(195.6, 150.4, 1, N), (194.4, 149.4, 1, W), (188.6, 149.4, 1, W), (185.4, 146.2, 1, NW),
                 (185.4, 136.0, 1, N), (185.4, 129.5, 1, N), (183.4, 127.5, 1, W), (172.0, 127.5, 1, W),
-                (166.0, 128.9, 1, W), (159.5, 128.9, 1, W), (156.0, 125.4, 1, W), (148.0, 124.6, 1, W),
+                (169.0, 127.5, 0, W), (162.4, 127.0, 1, W), (159.5, 128.9, 1, W), (156.0, 125.4, 1, W), (148.0, 124.6, 1, W),
                 (130.0, 124.3, 1, W), (123.5, 124.3, 1, W), (118.6, 128.3, 1, W), (117.75, 126.75, 0, N)],
     # 0.21.0: down x 125.5 on F.Cu as far as the ports' strip (y 160.4) and only there onto B.Cu, so Hub-0's Keyboard
-    # lane (B.Cu, y 158.3) passes under it
+    # lane (B.Cu, y 158.3) passes under it.  2026-12-10: over the 5 V spine's diagonal (x 160.2-165.2 at y 163.3) on
+    # F.Cu (HS_PAIR_NETS), between the via pairs at x 151.0 and 167.0, 0.35 mm south of Hub-0's Mouse lane (F.Cu, y 162.5)
+    # - west of where that lane comes down to y 162.5 (a row at x 158.6 sat on its waypoint (158.3, 162.5))
     (2, 'KB'): [(120.9, 150.75, 0, N), (122.4, 150.45, 0, E), (124.0, 150.45, 0, E), (125.5, 151.6, 0, S),
-                (125.5, 157.0, 0, S), (125.5, 160.4, 1, S), (127.0, 163.3, 1, E), (204.75, 163.3, 1, E),
+                (125.5, 157.0, 0, S), (125.5, 160.4, 1, S), (127.0, 163.3, 1, E), (151.0, 163.3, 0, E),
+                (167.0, 163.3, 1, E), (204.75, 163.3, 1, E),
                 (206.25, 161.8, 1, N), (206.25, 139.5, 1, N), (206.45, 133.5, 0, N)],
     # 0.21.0: Hub-2's Mouse lane on F.Cu across the key, now at y 145.65 (HS_HOLE_KEEP: 1.0 mm off the north pin hole,
     # whose top is at 146.9; C617's GND pad, 0.24 mm north of the pair, bounds it the other way), then north-east round
@@ -6955,6 +7232,13 @@ def main():
             if keys:
                 plane_fanout(B, pn, log, only=keys)
                 print(next(l for l in reversed(log) if l.startswith(f'{pn} fanout vias')) + ' (new pads)', flush=True)
+        # ... and a +3V3 pad the seed itself left without a via (run 14, 2026-12-10: C608.1, its spot taken by the
+        # RP2354B's east-side signals): with the --reroute nets lifted it gets its via before they come back
+        lost3 = set(plane_open_pads(B, '+3V3'))
+        if lost3:
+            plane_fanout(B, '+3V3', log, only=lost3)
+            print(next(l for l in reversed(log) if l.startswith('+3V3 fanout vias')) + f' (seed pads {sorted(lost3)})',
+                  flush=True)
         rest = sorted(n for n in reroute if n not in PLANES and n not in B.pair_of and len(terminals(B, n)) > 1)
         if rest:
             # crystals first, then the --reroute nets in the order given (they make room for the changed nets, and are
@@ -7062,7 +7346,8 @@ def main():
     # 3. plane vias first: every GND / +3V3 pad gets its via before the signals can wall it in
     live('plane vias', '', force=True)
     open_pads = {pn: plane_fanout(B, pn, log, only=set(plane_open_pads(B, pn))) for pn in ('GND', '+3V3')}
-    open_5v = perimeter_fanout(B, log)     # 5 V C band: stub to the nearest legal band via (edge pads only)
+    keep_plane_vias(B, log)
+    open_5v = perimeter_fanout(B, log)     # 5 V band: stub to the nearest legal band via (edge pads only)
     B.release_escape(list(PLANES))
     live('signals', force=True)
     print('\n'.join(l for l in log if l.startswith(('GND', '+3V3', '+5V'))), flush=True)
@@ -7141,7 +7426,7 @@ def main():
             open_pads[pn] = plane_fanout(B, pn, log, only=set(lost))
         if open_pads[pn]:
             plane_fix(B, pn, open_pads[pn], log)
-    # the 5 V C band: re-stub the pads that could not reach a band via (the band is narrow, this is the honest ceiling)
+    # the 5 V band: re-stub the pads that could not reach a band via (the band is narrow, this is the honest ceiling)
     if PERIMETER_5V and open_5v:
         perimeter_fanout(B, log, only=set(open_5v))
     left = [n for n in watch if len(terminals(B, n)) > 1]
@@ -7176,15 +7461,33 @@ def main():
     # nets: without this, a whole USB link could be missing from the board and the summary (and the live view's
     # Unrouted panel) would still say "0 unrouted" and hide it.
     left = sorted(set(left) | {n for n in B.pair_of if len(terminals(B, n)) > 1})
+    # ... and a plane pad whose copper reaches no via is as unconnected as a signal: run 14 (2026-12-10) ended with
+    # "+3V3 C608.1: spot still blocked after rip-up" in the plane repair and "unrouted: 0" here, and the DRC found it.
+    # +3V3 only: a GND pad also reaches GND through the outer layers' pours (the USB-C receptacles' GND pins have no
+    # via of their own and would be counted)
+    plane_left = [f'+3V3 {ref}' for ref in plane_open_pads(B, '+3V3')]
+    left = sorted(set(left) | set(plane_left))
     if LIVE is not None:
         LIVE.unrouted = list(left)
     log.append(f'unrouted: {len(left)} nets {left}')
     print(log[-1], flush=True)
+    # the last routing step, as in main_box: every pair's intra-pair skew, bumps beside each mismatch, before the
+    # stitching vias fill in round them.  Until 2026-12-10 the main board got it only from a separate --tune-skew run,
+    # and a full run ended with H0_KB / H0_MS at 1.5 mm, over PAIR_SKEW_MAX (check_usb_si.py)
+    live('skew tuning', '', force=True)
+    skew_tune(B, log)
+    print('\n'.join(l for l in log if l.startswith(('skew', '  skew'))), flush=True)
     if WATCH_NETS:
         watch_copper(B, "before stitching")
     stitching(B, log)
-    if IN2_SIGNALS:
-        in2_islands(B, log)
+    cut = in2_islands(B, log) if IN2_SIGNALS else []
+    if cut:
+        # the In2 repair could not join them: as unconnected as an unrouted net (run 16, 2026-12-10: "unrouted: 0" above,
+        # a +3V3 via in the RP2354B's fan-out off the plane, DRC unconnected), so the summary line says so
+        if LIVE is not None:
+            LIVE.unrouted = list(left) + [f'+3V3 In2 island ({x:.2f}, {y:.2f})' for x, y, *_ in cut]
+        log.append(f'unrouted: +3V3 plane, {len(cut)} connection(s) off the main region (In2.Cu islands, listed above)')
+        print(log[-1], flush=True)
     live('writing board', '', force=True)
     write_board(B)
     segs = sum(1 for t in B.tracks if t[1] == 'seg')
@@ -7294,8 +7597,10 @@ def return_vias(B, log, reach=(0.8, 1.0, 1.2)):
     In2.Cu and its return current crosses at the nearest GND via), on the outer side of the pair, as close as fits.
     USB pairs are skipped: the DP/HDMI lanes need the return path for their In1->In2 layer change, and a via beside a
     USB pair's layer change would cost the pair its room (it runs between the AT32's pins and the ESD, with no room
-    beside the vias to put one)."""
+    beside the vias to put one).  They stand alone, joined by the planes only, so cleanup_dangling_vias keeps them
+    (B.return_vias): until 2026-12-09 it dropped every one - Type A's 16 reversal vias had no GND via within 1.7 mm."""
     n_add, miss = 0, 0
+    B.return_vias = getattr(B, 'return_vias', set())
     vias = [(nm, d) for nm, k, d in B.tracks if k == 'via' and nm in B.pair_of
             and re.match(SPEC['HS_NETS'], nm)]
     for nm, (x, y) in vias:
@@ -7310,6 +7615,7 @@ def return_vias(B, log, reach=(0.8, 1.0, 1.2)):
                 gx, gy = round((x + dx * r) / G) * G, round((y + dy * r) / G) * G
                 if legal_via(B, gx, gy, 'GND'):
                     B.add_track('GND', 'via', (gx, gy), fixed=True)
+                    B.return_vias.add(('GND', 'via', (gx, gy)))
                     n_add += 1
                     done = True
                     break
@@ -7541,7 +7847,7 @@ def skew_tune(B, log, pairs=None):
             o = (u[1], -u[0]) if side > 0 else (-u[1], u[0])      # away from the mate
             w = float(it[2][4])
             _, disp = _bump_items(a, u, o, t0, h, k, top, gap, w, L)
-            if not items_legal(B, Sn, [(Sn, 'seg', d) for d, _ in disp], strict=True, fd=fd):
+            if not items_legal(B, Sn, [(Sn, 'seg', d) for d, _ in disp], strict=True, fd=fd, lane=True):
                 return None
             need = w + PAIR_S - EPS
             neighbours = {S[j][0][2] for j in (idx - 1, idx + 1) if 0 <= j < len(S)}
@@ -8008,18 +8314,25 @@ def main_box():
     groups = collections.OrderedDict()
     for link in links:
         groups.setdefault(re.sub(SPEC['lane_re'], '_', link[0])[:-2], []).append(link)   # COM_ML0_P -> COM
+    # A box's lane-gap cost (lane_rules) is a preference: a group no order routes with it is tried again without it
+    # (measured: with it, Type B's PORT_C_ML2 bent into ML3's way at J403 in every order) - and so is what follows.
     for g, grp in groups.items():
         orders = [grp, grp[::-1]] + [list(p) for p in itertools.permutations(grp) if list(p) not in (grp, grp[::-1])]
         best = None
-        for perm in orders:
-            oks = [run(l, quick=True) for l in perm]
-            if all(oks):
-                best = None
-                log.append(f'  group {g}: routed in the order {[l[0] for l in perm]}')
+        for cost_off in ((False, True) if getattr(B, 'lanef', None) is not None else (False,)):
+            B.lane_cost_off = cost_off
+            for perm in orders:
+                oks = [run(l, quick=True) for l in perm]
+                if all(oks):
+                    best = None
+                    log.append(f'  group {g}: routed in the order {[l[0] for l in perm]}'
+                               + (' (without the lane-gap cost)' if cost_off else ''))
+                    break
+                if best is None or sum(oks) > best[0]:
+                    best = (sum(oks), perm)
+                B.rip({x for l in grp for x in l[:2]})
+            if best is None:
                 break
-            if best is None or sum(oks) > best[0]:
-                best = (sum(oks), perm)
-            B.rip({x for l in grp for x in l[:2]})
         if best is not None:
             log.append(f'  group {g}: no order routes all {len(grp)} lanes; best {best[0]}: {[l[0] for l in best[1]]}')
             for l in best[1]:
@@ -8030,6 +8343,7 @@ def main_box():
     for link in list(failed):              # again, now that every corridor reservation is gone
         if run(link):
             failed.remove(link)
+    B.lane_cost_off = False
     lane_report(B, log)
     print('\n'.join(l for l in log if l.startswith(('lane lengths', '  path', 'lanes:')) or
                     re.match(r'  \S+\s+spread', l)), flush=True)

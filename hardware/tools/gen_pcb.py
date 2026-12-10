@@ -13,6 +13,7 @@ Run from hardware/:   uv run tools/gen_pcb.py [--force | --stackup | --models | 
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -879,7 +880,10 @@ def place_plane_voids(board):
     42.5 ohm pair (tools/zsolve.py, the lane is 99.8), over In2.Cu (the cut-out) to 123 ohm - before the cap body's
     own capacitance, which pulls it back toward 100.  Rule areas survive route.py's write_board.
     PLANE_VOID_GUARD = (layer, margin mm): the plane the pads see instead keeps tracks out under each void, grown by
-    the margin (its fill stays) - the first run with the voids had COM_AUX_N on In2.Cu right under two of the pads."""
+    the margin (its fill stays) - the first run with the voids had COM_AUX_N on In2.Cu right under two of the pads.
+    An entry may also be (ref, net regex): only that part's pads whose net matches - the video receptacles' lane pads
+    (2026-12-09): a 0.30 x 2.65 mm pad pair over In1.Cu solves to 67 ohm (Type A, 70 on Type B's 0.28 mm pads), over
+    In2.Cu to 113 / 119, -17 -> -27 dB reflected at 4.05 GHz."""
     n = 0
 
     def area(name, layer, bb, grow, fill_ok):
@@ -903,9 +907,12 @@ def place_plane_voids(board):
     guard = globals().get('PLANE_VOID_GUARD')
     for lname, refs in globals().get('PLANE_VOIDS', {}).items():
         layer = board.GetLayerID(lname)
-        for ref in refs:
+        for entry in refs:
+            ref, only = entry if isinstance(entry, tuple) else (entry, None)
             fp = board.FindFootprintByReference(ref)
             for pad in fp.Pads():
+                if only and not re.search(only, pad.GetNetname()):
+                    continue
                 bb = pad.GetBoundingBox()
                 area(f'{PLANE_VOID_PREFIX}{ref}.{pad.GetNumber()}', layer, bb, 0.0, False)
                 n += 1

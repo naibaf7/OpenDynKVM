@@ -402,9 +402,11 @@ USB-C PC4 VBUS ─► U502 TPS2121 IN2 ────────────┴�
     Switched on one at a time, 10 ms apart, +5V stayed at 4.85 V on a 3 A charger and 4.57 V on a 1.5 A PC port; a
     port that gives no more than 0.9 A still saw +5V dip to 3.78 V.  The firmware switches them on 15 ms apart
     (`power.rs` `STAGGER`).
-- **The +5 V feed to the front ports** is a 1.5 mm band on In2.Cu round the board's top, left and bottom edges (§11).
-  Its drop is not modelled yet and is estimated at 240–300 mV at 4 × 0.5 A, which leaves the ports near 4.3–4.4 V at
-  full load: open before ordering ([hardware/jlcpcb.md](hardware/jlcpcb.md) §5).
+- **The +5 V feed to the front ports** is an I-shaped band on In2.Cu: a 3.5 mm spine down the middle from U503 to a
+  2 mm strip along the bottom edge, plus a 1.5 mm strip along the top edge (§11).  Modelled (`dc_drop.py`, the band
+  as a sheet) it loses 65–87 mV at 4 × 0.5 A plus the 3.3 V buck, which leaves the ports at 4.44–4.52 V at full load
+  from a 5.00 V source (4.73–4.80 V at a typical load); the two TPS2121 stages are most of the rest
+  ([hardware/jlcpcb.md](hardware/jlcpcb.md) §5).
 - **Back-powering:** each hub's VBUS_DET pin watches its own PC's VBUS. A hub only pulls up D+ toward a PC that is
   actually powered.
 - **Advertised current:** the AT32F405s read PC1's and PC2's CC voltages with their ADCs; the TUSB320LAIs report PC3's
@@ -638,18 +640,22 @@ During firmware *development*, a debug probe still helps for stepping through co
 - **Stack-up:** JLC04161H-3313, 4 layers:
   - L1: signals and every USB HS pair where possible;
   - L2: solid GND;
-  - L3: 3V3, with a 1.5 mm +5 V band split off round the top, left and bottom edges (below);
+  - L3: 3V3, with an I-shaped +5 V band split off: top and bottom edge strips and a spine down the middle (below);
   - L4: signals, and the HS pair hops where lanes cross.
 - **HS pairs:** 0.15 / 0.15 mm, about 90 Ω differential over L2 (`tools/zsolve.py`; hardware/jlcpcb.md §4).
 - **Power rails:** each rail is sized for the copper of the layer it runs on: L3 is 0.5 oz, so a rail there is 2.3 ×
   its outer width, capped at 1.39 mm.
-- **The +5 V band** (`route.py` `PERIMETER_5V`): a C-shaped 1.5 mm strip of L3, 0.85 mm inside the board edge, along
-  the top, left and bottom edges (never the right side: the antenna keep-out), with a 2 mm finger down the middle from
-  the top strip to U503's output.  Nothing crosses it on any layer; the +5V pads reach it with a stub and a via, the
-  front port switches from the bottom strip between the USB-A connectors.  It goes round the mounting holes and the
-  USB-C shell legs with a ring of its own width.  Its drop is not modelled (`dc_drop.py` refuses zones) and is
-  estimated at 240–300 mV at 4 × 0.5 A: open before ordering (hardware/jlcpcb.md §5).  0.12.0: an ordinary +5 V track,
-  59–91 mV at the USB-rated load.
+- **The +5 V band** (`route.py` `PERIMETER_5V`): an I of L3, 0.85 mm inside the board edge: a 1.5 mm strip along the
+  top edge, a 2 mm strip along the bottom edge (never the right side: the antenna keep-out) and a 3.5 mm spine
+  joining them down the middle past U503 (x 158–167).  Nothing crosses it on any layer; the +5V pads reach it with a
+  stub and a via, the front port switches from the bottom strip between the USB-A connectors.  Where a mounting hole or
+  a USB-C shell leg cuts it, it goes round with a 1.5 mm ring.  U503's output reaches the spine through a 0.6 mm neck
+  and three vias.  The spine splits the L3 3V3 plane in two; B.Cu bridges join the halves under the BOOTSEL key and
+  between the Mouse and Aux 1 USB-A shells (`PLANE_BRIDGES`).  Modelled as a sheet (`dc_drop.py`), the +5 V net loses
+  65–87 mV at 4 × 0.5 A plus the buck (hardware/jlcpcb.md §5).  No high-speed USB pair runs on L4 over the band
+  (`route.py` `HS_PAIR_NETS`; L4 refers to L3): H1_A2 and H2_KB cross the spine on L1, over the L2 GND.  Only Hub-0's
+  full-speed H0_KB does (11 mm), where the reference change does not matter.  0.12.0: an ordinary +5 V track, 59–91 mV at the USB-rated
+  load.
 - **Crystals:** crystal lines stay on L1/L4 with as few vias as possible; other nets keep out of a crystal's footprint
   and 0.5 mm off its lines, except right at the chip. The RP2354B's 1 kΩ sits at its XOUT pin, as in Raspberry Pi's
   minimal design.
@@ -730,8 +736,8 @@ During firmware *development*, a debug probe still helps for stepping through co
    are thin.  Re-run the stock check before ordering, and use JLC pre-order, global sourcing or the TS3USB221's UQFN
    package (hardware/jlcpcb.md §8).  The Abracon inductor is not needed (§6).
 5. **The power budget** is an estimate. Measure the 3V3 draw on the prototype (0.12.0: under 1 W in every state).
-   **The +5 V band's drop** to the front ports is an estimate too, and a large one (§6, §11): measure the port voltage
-   under load, or better, model or re-route it before ordering.
+   **The port voltage** at full load is modelled at 4.44–4.52 V (§6, §11; above USB's 4.40 V low-power limit, under
+   its 4.75 V): measure it under load on the prototype, at the Aux 1 port (the lowest) and the Mouse port.
 6. **Mouse and keyboard compatibility** through Hub-0 at FS: test with the actual peripherals you will use.
 7. **TS3USB3031 HS signal integrity:** it is a single analog switch with 1 pF and 4.5 Ω on its USB1/USB2 paths, well
    within USB 2.0 margins, and both PCs' passthrough runs on those; Hub-0, at full speed, takes the MHL path (§3.5).
