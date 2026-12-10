@@ -5,7 +5,9 @@ Mouse-bite panel: every board sits in a routed gap inside a frame of our own (tw
 fillers), held by tabs with mouse bites.  The layout comes from hardware/panel.toml:
 
   rows        top to bottom; pieces left to right ("typeB@180" = turned 180 degrees); a row's pieces are packed as
-              close as the gap rules allow, and space left over becomes frame filler.
+              close as the gap rules allow, and space left over becomes frame filler.  A "|" between two pieces puts a
+              bar of frame (`frame.bar` mm wide, beyond both pieces' gaps) between them, rail to rail, so that edges
+              which face each other without a tab span are held from the bar instead.
   gap         routed gap between a board and its neighbour (JLC: 1.6-2 mm, min 1.2); widened where a part overhangs a
               board edge: a part's body (3D model box, else courtyard) + `clearance` must stay out of every other
               piece.  Where an overhang reaches into the frame, the frame gets a notch; a notch that would leave a
@@ -254,6 +256,7 @@ def layout(spec, sources):
     """Pack the rows: each piece as far left / each row as far up as the gap rules allow.  Rows listed in
     spec['center_rows'] are shifted horizontally to centre on the panel once the width is known."""
     rails, sides, gap = spec['frame']['rails'], spec['frame']['sides'], spec['gap']
+    bar = spec['frame'].get('bar', sides)
     clear = spec['clearance']
     center_rows = set(spec.get('center_rows', []))
     placed, row_of, y0 = [], {}, rails + gap
@@ -263,6 +266,8 @@ def layout(spec, sources):
         while True:
             x = sides + gap
             for i, p in enumerate(pieces):
+                if i in spec['bars'][ri]:      # a bar before this piece: both keep-outs stay off it
+                    x = max(x, pieces[i - 1].keepout.bounds[2] + bar - p.at(0, 0).keepout.bounds[0])
                 p.at(x, y)
                 while any(clash(p, q, gap, clear) for q in pieces[:i]):
                     p.at(p.x + STEP, y)
@@ -810,10 +815,21 @@ def write_bom_cpl(spec, board, placed, H):
 
 def load_spec(path):
     spec = tomllib.load(open(path, 'rb'))
-    rows = []
+    rows, bars = [], []
     for row in spec['rows']:
-        rows.append([(w.split('@')[0], float(w.split('@')[1]) if '@' in w else 0.0) for w in row])
-    spec['rows'] = rows
+        pieces, before = [], set()
+        for w in row:
+            if w == '|':
+                if not pieces:
+                    raise SystemExit('panel spec: a "|" needs a piece on its left')
+                before.add(len(pieces))
+            else:
+                pieces.append((w.split('@')[0], float(w.split('@')[1]) if '@' in w else 0.0))
+        if len(pieces) in before:
+            raise SystemExit('panel spec: a "|" needs a piece on its right')
+        rows.append(pieces)
+        bars.append(before)
+    spec['rows'], spec['bars'] = rows, bars
     spec.setdefault('sliver', 1.0)
     return spec
 

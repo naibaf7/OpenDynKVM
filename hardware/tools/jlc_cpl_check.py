@@ -14,6 +14,10 @@ pad.  For parts whose pads are matched by geometry rather than by number (the US
 jlc_align.py's PAD_ALIAS=None), pad numbers differ on both sides and the check reports the
 geometry match instead (that is the check's limit; the placement preview is still the arbiter).
 
+A panel (tools/panelize.py; NAME has a NAME.toml spec) is checked the same way: each footprint's board is the prefix
+of its pads' nets (kvm/GND), its CPL row the designator with that board's suffix (the spec's refs), and the CPL
+origin the panel's bottom-left corner, as panelize.py writes them.
+
 Run from hardware/:   uv run tools/jlc_cpl_check.py [--board NAME] [--atol 0.2]
 """
 import argparse
@@ -23,6 +27,7 @@ import math
 import os
 import re
 import sys
+import tomllib
 
 import pcbnew
 
@@ -86,7 +91,7 @@ def read_cpl(path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0].strip())
-    ap.add_argument('--board', default='kvm', choices=['kvm', 'typeA', 'typeB'])
+    ap.add_argument('--board', default='kvm', help='kvm, typeA, typeB or a panel (panel-kvm-typeB)')
     ap.add_argument('--atol', type=float, default=0.2, help='max allowed pad offset in mm')
     args = ap.parse_args()
     global board_name
@@ -97,6 +102,23 @@ def main():
     corr = json.load(open(os.path.join(HERE, 'tools', 'jlc_corrections.json')))
     origin = board.GetDesignSettings().GetAuxOrigin()
     ox_mm, oy_mm = pcbnew.ToMM(origin.x), pcbnew.ToMM(origin.y)
+    spec_path = os.path.join(HERE, f'{board_name}.toml')
+    suffix = None                               # a panel: board name -> designator suffix
+    if os.path.exists(spec_path):
+        spec = tomllib.load(open(spec_path, 'rb'))
+        suffix = spec.get('refs', {})
+        edges = board.GetBoardEdgesBoundingBox()             # includes half the outline's line width
+        half = max((d.GetWidth() for d in board.GetDrawings() if d.GetLayer() == pcbnew.Edge_Cuts), default=0) / 2
+        ox_mm, oy_mm = pcbnew.ToMM(edges.GetLeft() + half), pcbnew.ToMM(edges.GetBottom() - half)
+
+    def cpl_ref(fp):
+        if suffix is None:
+            return fp.GetReference()
+        names = {p.GetNetname().split('/')[0] for p in fp.Pads() if '/' in p.GetNetname()}
+        if len(names) != 1:
+            return None
+        name = names.pop()
+        return fp.GetReference() + suffix.get(name, '_' + name)
     cpl = read_cpl(os.path.join(BOMDIR, 'jlcpcb_cpl.csv')) or read_cpl(os.path.join(HERE, 'bom', 'jlcpcb_cpl.csv'))
     if not cpl:
         print(f'(no CPL file: check is against the formula only)')
@@ -110,7 +132,7 @@ def main():
         qx, qy, rot_cpl = jlc_place(fp, lcsc, corr)
         bottom = on_bottom(fp)
         cpl_note = ''
-        row = cpl.get(ref)
+        row = cpl.get(cpl_ref(fp))
         if row:
             x, y, layer, r = row
             if abs(x - (qx - ox_mm)) > 0.001 or abs(y - (oy_mm - qy)) > 0.001 or abs(r - rot_cpl) > 0.1:

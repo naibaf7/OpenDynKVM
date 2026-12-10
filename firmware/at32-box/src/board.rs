@@ -18,7 +18,7 @@
 //! | PB8 / PB9 | | | the monitor's DDC (bit-banged EDID read) |
 //! | PB10 / PB3 | | | I2C2 SCL / SDA: PC B's DDC |
 //! | PB12 / PB13 | `FAULT_A` / `FAULT_B` (TPS2552, low = tripped) | | |
-//! | PB14 / PB15 | Port A's D− / D+: OTGHS1, a USB device for the master (its own pins, no mux) | | |
+//! | OTGHS1_D− / D+ (pins 26 / 27) | Port A: OTGHS1, a USB device for the master (dedicated pins, no GPIO, no mux) | | |
 //! | PC13 | the button (low = pressed; this chip's pull-up) | | |
 //! | PC14 | board: low = Type B, high = Type A | | |
 //! | PF0 / PF1 | the 12 MHz crystal: OTGHS1's PHY and the PLL (OTGFS1's 48 MHz) | | |

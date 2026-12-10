@@ -1,7 +1,7 @@
 {
  "source": "hardware/typeA.kicad_pcb",
  "board": "typeA",
- "hw_version": "0.1.0",
+ "hw_version": "0.2.0",
  "outline": [
   99.975,
   99.975,

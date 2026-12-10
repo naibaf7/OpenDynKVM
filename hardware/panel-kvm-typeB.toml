@@ -6,14 +6,16 @@ title = "OpenDynKVM panel"
 # Routed gap between a board and its frame / neighbour; widened where facing overhangs + clearance need more.
 gap = 2.0
 clearance = 0.5             # left free beyond a part's courtyard / body
-frame = { rails = 6.0, sides = 5.0 }   # rails = top/bottom (conveyor), sides = left/right bars
+frame = { rails = 6.0, sides = 5.0, bar = 4.0 }   # rails = top/bottom (conveyor), sides = left/right bars, bar = a "|" in a row
 
-# Top to bottom; pieces left to right ("name@deg" turns a board); leftover space becomes frame filler.
-# The boxes face each other with their E edges: both side buttons (6.4 mm past the edge, at different heights) stay
-# inside the panel, in the gap between the boxes, clear of tooling and the conveyor; the clean W edges face the side bars.
+# Top to bottom; pieces left to right ("name@deg" turns a board, "|" puts a bar of frame between two pieces); leftover
+# space becomes frame filler.
+# One row (2026-12-10): Type B turned 270 degrees beside the KVM, 200 x 96 mm instead of 134 x 162 (73 % boards instead of 65 %).
+# Its USB-C edge faces the KVM's E edge; neither has a tab span there, so a 4 mm bar between them holds the KVM's E end
+# (without it the KVM's last 25-34 mm hung free).  Type B's side button points down into the filler over the bottom
+# rail, so both conveyor rails stay whole.
 rows = [
-  ["kvm"],
-  ["typeB@180"],
+  ["kvm", "|", "typeB@270"],
 ]
 labels = { kvm = "KVM", typeB = "TYPE B" }
 sliver = 1.0                # frame strips narrower than this are removed (a notch then opens to the outside)
@@ -25,6 +27,10 @@ tabs = { width = 5.0, holes = 5, drill = 0.6, pitch = 1.0, inset = 0.2, keep = 0
 fiducials = { copper = 1.0, mask = 3.0, edge = 3.85, offset = 5.0 }
 tooling = { drill = 2.0, offset = 5.0, inset = 4.0 }
 # Tabs beyond the symmetric pattern: [board, the board's own edge, mm from that edge's W end (N/S) or N end (E/W)].
-extra_tabs = []
+# The KVM's N and S edges get one tab each from the pattern (120 mm; JLC: a set every 50-60 mm): two more on each, at the
+# free spans nearest the ends, mirrored about the middle (N: USB-C shells, S: USB-A shells and caps between them).
+# Type B gets 4 from the pattern (1 on W, 2 on N, 1 on E): two more on W either side of its tab (mirrored about the
+# middle), one on E north of it (the button takes E's south half), and one on S between two USB-C shells to the bar.
+extra_tabs = [["kvm", "N", 26.0], ["kvm", "N", 94.5], ["kvm", "S", 34.0], ["kvm", "S", 86.0],
+              ["typeB", "W", 21.0], ["typeB", "W", 43.0], ["typeB", "E", 14.0], ["typeB", "S", 23.0]]
 refs = { kvm = "_K", typeB = "_B" }   # designator suffixes in the panel BOM/CPL
-center_rows = [1]         # the Type B row centres on the panel (it is narrower than KVM's row)
