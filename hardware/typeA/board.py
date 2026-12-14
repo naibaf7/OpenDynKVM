@@ -505,7 +505,8 @@ SILK_TEXT = [
     # the monitor's label upright west of the redriver (2026-12-02: at (MON_X, 150) it lay over the sideband row)
     # (MONITOR: 1.5 mm north of 146.4 since 2026-12-02, clear of the moved sideband row; 4.25 mm west of MON_X - 3.6
     # since 2026-12-03, by the west edge: the redriver's DNP strap pads took its old spot)
-    ('MONITOR', (MON_X - 7.85, 144.9), 90), ('USB/LINK', (133.0, 161.5), 0), ('LINK', (149.0, 161.5), 0),
+    # (2026-12-11: 4 mm north of 144.9, off F401's outline and pads and C401: DRC silk)
+    ('MONITOR', (MON_X - 7.85, 140.9), 90), ('USB/LINK', (133.0, 161.5), 0), ('LINK', (149.0, 161.5), 0),
     ('5V IN', (EB.PWR_X, 161.5), 0),
 ]
 

@@ -272,6 +272,16 @@ choice; A2 works on this board too, analysis.md finding 14), or fit U601 by hand
 exposed pad (easier with filled vias, §6).  The RP2350B (C42415655) is not a drop-in: it has no in-package flash and
 would need a QSPI flash chip and a re-layout around the MCU.
 
+**USBLC6-2SC6 replacement.**  The design keeps ST's USBLC6-2SC6 (C7519): 8 on the KVM (U101-U401, U1301, U1401,
+U1501, U1801), 2 on each extension box (U103, U803), so 10 per KVM + Type B panel.  When C7519 is short (2026-12-11:
+global sourcing only, about $0.70 a piece), swap it in JLC's BOM step for **TECH PUBLIC USBLC6-2SC6, C2827654** (about
+$0.02-0.04, tens of thousands in stock); the schematic and the files stay as they are.  Checked against its datasheet
+(`datasheet.lcsc.com`, C2827654): same SOT-23-6 package and land pattern, same pinout (1/6 I/O1, 3/4 I/O2, 5 VBUS,
+2 GND), 5 V stand-off, 6 V breakdown, 12 V clamp at 6 A, +/-30 kV ESD contact and air, 0.35 pF typ / 0.5 pF max I/O to
+I/O, USB 2.0 named as an application.  It gives no I/O-to-GND capacitance (ST: 3.5 pF max); for this two-diode array
+that is about twice the I/O-to-I/O figure, about 1 pF, so it also suits the box's high-speed Port A (U103, OTGHS1).
+Its marking is UL26.  Keep the CPL rotation: the pin 1 corner is the same, but confirm it in JLC's placement check.
+
 ## 9. The bottom side
 
 68 parts with the module, 67 without (`fab_facts.py`, "assembly"): 44 x 100 nF 0402 under their supply pins (the

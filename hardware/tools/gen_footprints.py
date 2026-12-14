@@ -83,6 +83,11 @@ THT_PADS = {
 # off the board, the face's line at its edge) goes to F.Fab.
 SILK_MAX_Y = {
     'TC-1102N_C-DL-B': 3.2,
+    # The boxes' video receptacles (2026-12-11): their land patterns draw the body's outline to its face, past the
+    # board edge (DRC silk_edge_clearance).  The edge sits at local y 8.895 under the XDPF (Type B, all four) and at
+    # 6.995 / 7.995 under the A19F (Type A's PC receptacles / its monitor's): silk stops 0.3 mm inside the nearer.
+    'Video_Receptacle_XDPF-0205-20S': 8.6,
+    'Video_Receptacle_A19F-S-D': 6.7,
 }
 
 

@@ -78541,7 +78541,7 @@
 	(gr_text "PC1"
 		(at 115 110.2 0)
 		(layer "F.SilkS")
-		(uuid "f36e2b28-67c3-4822-953d-e6717f4e7923")
+		(uuid "7cc4e2a9-57c0-4330-a185-0f9ebcce6f75")
 		(effects
 			(font
 				(size 0.8 0.8)
@@ -78552,7 +78552,7 @@
 	(gr_text "KEYBOARD"
 		(at 125.5 163.45 0)
 		(layer "F.SilkS")
-		(uuid "11a2085f-579a-4759-b6dd-c7d8ec5a64f7")
+		(uuid "e9aa8178-7b37-4973-8ef2-8514cbf3d34d")
 		(effects
 			(font
 				(size 0.8 0.8)
@@ -78563,7 +78563,7 @@
 	(gr_text "PC3"
 		(at 145 110.2 0)
 		(layer "F.SilkS")
-		(uuid "1f545d4a-a5ae-46ac-96bb-7835eb6bd18f")
+		(uuid "69540024-1b0f-4350-926b-59c55a0a27a7")
 		(effects
 			(font
 				(size 0.8 0.8)
@@ -78574,7 +78574,7 @@
 	(gr_text "MOUSE"
 		(at 151.5 163.45 0)
 		(layer "F.SilkS")
-		(uuid "97987eca-1c6f-4ecd-a172-829f5173635e")
+		(uuid "a995659b-7ae7-406b-a038-691cba11aed8")
 		(effects
 			(font
 				(size 0.8 0.8)
@@ -78583,9 +78583,9 @@
 		)
 	)
 	(gr_text "PC4 / SERVICE"
-		(at 175 110.2 0)
+		(at 174.9 116.7 0)
 		(layer "F.SilkS")
-		(uuid "a4ef7183-308a-43a7-b9de-2e44402cfcc6")
+		(uuid "6759f409-1673-4674-9b8b-8e3e3591f269")
 		(effects
 			(font
 				(size 0.8 0.8)
@@ -78596,7 +78596,7 @@
 	(gr_text "AUX 1"
 		(at 177.5 163.45 0)
 		(layer "F.SilkS")
-		(uuid "3cc37fe0-28f9-4302-b567-29f14159e429")
+		(uuid "3f3cfda9-57ec-4de3-abc2-4d28b7bbc2b4")
 		(effects
 			(font
 				(size 0.8 0.8)
@@ -78607,7 +78607,7 @@
 	(gr_text "AUX 2"
 		(at 203.5 163.45 0)
 		(layer "F.SilkS")
-		(uuid "5278377a-62fa-4266-ad90-5eca9195514c")
+		(uuid "bbd3590f-97d9-46f2-b6b3-8445d30d9aae")
 		(effects
 			(font
 				(size 0.8 0.8)
@@ -78616,9 +78616,9 @@
 		)
 	)
 	(gr_text "PC2"
-		(at 205 106 0)
+		(at 205 109.7 0)
 		(layer "F.SilkS")
-		(uuid "7ae9da79-9562-42e9-9c23-272a7853a5aa")
+		(uuid "fdd7241f-b7d3-4d6d-a7c6-2328ecfe6666")
 		(effects
 			(font
 				(size 0.8 0.8)
@@ -78627,9 +78627,9 @@
 		)
 	)
 	(gr_text "V0.21.0"
-		(at 118 101.55 0)
+		(at 123.3 101.55 0)
 		(layer "F.SilkS")
-		(uuid "aa338264-4db6-4f9b-972a-5bdd391808cf")
+		(uuid "a9fd2f39-f683-463f-a0b2-23c7aac097fc")
 		(effects
 			(font
 				(size 1 1)

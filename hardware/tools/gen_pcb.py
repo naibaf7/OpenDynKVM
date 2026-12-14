@@ -7,7 +7,11 @@ from the board module's PLACEMENT table; every other part (passives, crystals' l
 placed automatically next to the IC pin it serves, radially outward from that IC, at the first spot whose
 courtyard is clear.  Footprints are linked to their schematic symbols.
 
-Run from hardware/:   uv run tools/gen_pcb.py [--force | --stackup | --models | --badge | --voids] [--board NAME]
+Run from hardware/:   uv run tools/gen_pcb.py [--force | --stackup | --models | --badge | --voids | --silk] [--board NAME]
+
+--silk (on a routed board, routing untouched): the board's silk labels (SILK_TEXT) and version text placed anew from
+the board module, and every footprint's silkscreen / fab drawings brought in line with its library footprint
+(tools/gen_footprints.py) - a fix to either reaches the board without a re-route.
 """
 
 import json
@@ -17,6 +21,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import uuid
 
 import pcbnew
 
@@ -207,6 +212,11 @@ def main():
     if '--badge' in sys.argv:
         n = write_badge()
         print(f'placed {n} logos on {PCB} (routing untouched)')
+        return
+    if '--silk' in sys.argv:
+        texts, fps = write_silk()
+        print(f'placed {texts} silk texts and refreshed the drawings of {len(fps)} footprints {sorted(fps)} on {PCB} '
+              f'(routing untouched)')
         return
     if '--voids' in sys.argv:
         n = write_voids()
@@ -814,16 +824,7 @@ def main():
         seg.SetWidth(pcbnew.FromMM(0.05))
         board.Add(seg)
 
-    for text, (x, y), rot in SILK_TEXT:
-        t = pcbnew.PCB_TEXT(board)
-        t.SetText(text)
-        t.SetPosition(pcbnew.VECTOR2I_MM(x, y))
-        t.SetLayer(pcbnew.F_SilkS)
-        t.SetTextSize(pcbnew.VECTOR2I_MM(0.8, 0.8))
-        t.SetTextThickness(pcbnew.FromMM(0.15))
-        t.SetTextAngleDegrees(rot)
-        board.Add(t)
-
+    place_silk_text(board)
     place_badge(board)
     place_antenna_keepout(board)
     place_plane_voids(board)
@@ -944,9 +945,126 @@ def write_voids():
     return n
 
 
+def place_silk_text(board):
+    """SILK_TEXT: the board's labels, (text, (x, y), rotation) on F.SilkS."""
+    for text, (x, y), rot in SILK_TEXT:
+        t = pcbnew.PCB_TEXT(board)
+        t.SetText(text)
+        t.SetPosition(pcbnew.VECTOR2I_MM(x, y))
+        t.SetLayer(pcbnew.F_SilkS)
+        t.SetTextSize(pcbnew.VECTOR2I_MM(0.8, 0.8))
+        t.SetTextThickness(pcbnew.FromMM(0.15))
+        t.SetTextAngleDegrees(rot)
+        board.Add(t)
+    return len(SILK_TEXT)
+
+
+DRAWING_LAYERS = (pcbnew.F_SilkS, pcbnew.B_SilkS, pcbnew.F_Fab, pcbnew.B_Fab)
+
+
+DRAWING_KINDS = ('fp_line', 'fp_arc', 'fp_circle', 'fp_rect', 'fp_poly')
+DRAWING_LAYERS = ('F.SilkS', 'F.Fab')
+_LIB_DRAWINGS = {}
+
+
+def _is_drawing(n, layers):
+    return (isinstance(n, list) and n and n[0] in DRAWING_KINDS and first(n, 'layer') is not None
+            and str(first(n, 'layer')[1]) in layers)
+
+
+def _flipped(n):
+    """A library drawing as a back-side footprint stores it: y negated, F.* layers to B.*."""
+    if not isinstance(n, list):
+        return n
+    if n and n[0] in ('start', 'mid', 'end', 'center', 'xy'):
+        return [n[0], n[1], f'{-float(n[2]):g}'] + n[3:]
+    if n and n[0] == 'layer':
+        return ['layer', Q(str(n[1]).replace('F.', 'B.', 1))]
+    return [_flipped(c) for c in n]
+
+
+def _key(n):
+    """A drawing for comparison: its uuid dropped, its numbers rounded."""
+    if isinstance(n, list):
+        return tuple(_key(c) for c in n if not (isinstance(c, list) and c and c[0] == 'uuid'))
+    if not isinstance(n, Q):
+        try:
+            return round(float(n), 4)
+        except ValueError:
+            pass
+    return str(n)
+
+
+def lib_drawings(fpid):
+    """The library footprint's silkscreen / fab drawings (S-expression nodes), None for a footprint not in a library."""
+    if fpid not in _LIB_DRAWINGS:
+        lib, _, name = fpid.partition(':')
+        path = os.path.join(FPLIBS.get(lib, os.path.join(SYSFP, lib + '.pretty')), name + '.kicad_mod')
+        _LIB_DRAWINGS[fpid] = ([n for n in parse(open(path).read()) if _is_drawing(n, DRAWING_LAYERS)]
+                               if lib and name and os.path.exists(path) else None)
+    return _LIB_DRAWINGS[fpid]
+
+
+def refresh_drawings(tree):
+    """Every footprint's silkscreen / fab drawings replaced, in the board's S-expression tree, by its library
+    footprint's where they differ (a back-side footprint's mirrored as KiCad stores it).  Pads, texts and everything
+    else stay; returns the references changed.  On the tree rather than through pcbnew: replacing a footprint's
+    children there crashes it."""
+    changed = []
+    for fp in tree:
+        if not (isinstance(fp, list) and fp and fp[0] == 'footprint') or find(fp, 'board_only'):
+            continue
+        new = lib_drawings(str(fp[1]))
+        if new is None:
+            continue
+        back = str(first(fp, 'layer')[1]) == 'B.Cu'
+        new = [_flipped(n) for n in new] if back else [list(n) for n in new]
+        layers = ('B.SilkS', 'B.Fab') if back else DRAWING_LAYERS
+        old = [i for i, n in enumerate(fp) if _is_drawing(n, layers)]
+        if sorted(map(_key, (fp[i] for i in old))) == sorted(map(_key, new)):
+            continue
+        at = old[0] if old else next(i for i, n in enumerate(fp) if isinstance(n, list) and n[0] == 'pad')
+        for n in new:
+            n[:] = [c for c in n if not (isinstance(c, list) and c and c[0] == 'uuid')] + [['uuid', Q(str(uuid.uuid4()))]]
+        fp[:] = [n for i, n in enumerate(fp[:at]) if i not in old] + new + [n for i, n in enumerate(fp[at:], at)
+                                                                            if i not in old]
+        ref = next((str(p[2]) for p in find(fp, 'property') if str(p[1]) == 'Reference'), '?')
+        changed.append(ref)
+    return changed
+
+
+def write_silk():
+    """--silk: the labels and the version text placed anew (the old ones, matched by their text, dropped from the file),
+    and the footprints' drawings refreshed from their libraries (refresh_drawings); tracks, vias, zones and pads stay."""
+    texts = {t for t, _, _ in SILK_TEXT} | {f'V{HW_VERSION}'}
+
+    def is_label(n):
+        return isinstance(n, list) and n and n[0] == 'gr_text' and str(n[1]) in texts
+    tree = [n for n in parse(open(PCB).read()) if not is_label(n)]
+    fps = refresh_drawings(tree)
+    tmp = tempfile.NamedTemporaryFile(suffix='.kicad_pcb', delete=False).name
+    with open(tmp, 'w') as f:
+        f.write(dump(tree) + '\n')
+    board = pcbnew.LoadBoard(tmp)
+    n = place_silk_text(board)
+    place_version(board)
+    board.SetFileName(PCB)
+    pro = PCB.replace('.kicad_pcb', '.kicad_pro')
+    keep = open(pro).read()          # SaveBoard rewrites the project file; keep ours
+    pcbnew.SaveBoard(PCB, board)
+    with open(pro, 'w') as f:
+        f.write(keep)
+    return n + 1, fps
+
+
 def place_badge(board):
     """The logos and the version (LOGOS), board-only footprints that stay out of the BOM and the CPL."""
     place_logos(board)
+    place_version(board)
+
+
+def place_version(board):
+    """The board's version, V<HW_VERSION>, at VERSION_AT."""
     t = pcbnew.PCB_TEXT(board)
     t.SetText(f'V{HW_VERSION}')
     t.SetPosition(pcbnew.VECTOR2I_MM(*VERSION_AT))

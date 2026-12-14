@@ -121,10 +121,12 @@ def mux_passives(lib, en='MUX_EN'):
 
 
 # -- silk helper ----------------------------------------------------------------------------------
-def silk_text(pc_x, monitor_x=109.5, monitor_y=161.5, usb_y=161.5):
-    """The silk labels both boards share: the PC receptacle x's, the monitor x and the USB-C y."""
+def silk_text(pc_x, monitor_x=109.5, monitor_y=162.4, usb_y=161.5):
+    """The silk labels both boards share: the PC receptacle x's, the monitor x and the USB-C y.  The receptacle
+    labels sit 1.4 mm (PCs) / 0.9 mm (monitor) towards the edge from where they were until 2026-12-11, off the
+    receptacles' locating peg holes (DRC silk_over_copper; at y 103.0 / 161.5 they lay on them)."""
     return [
-        ('PC A', (pc_x[0], 103.0), 0), ('PC B', (pc_x[1], 103.0), 0), ('PC C', (pc_x[2], 103.0), 0),
+        ('PC A', (pc_x[0], 101.6), 0), ('PC B', (pc_x[1], 101.6), 0), ('PC C', (pc_x[2], 101.6), 0),
         ('MONITOR', (monitor_x, monitor_y), 0),
         # Port A: USB to a PC, or the link from the KVM / the box before; Port B: the link to the box behind
         ('USB/LINK', (PORT_X[1], usb_y), 0), ('LINK', (PORT_X[8], usb_y), 0), ('5V IN', (PWR_X, usb_y), 0),

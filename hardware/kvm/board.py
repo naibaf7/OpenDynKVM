@@ -1198,8 +1198,10 @@ STACKUP = [   # (layer, type, thickness mm, dielectric Er)
     ('B.SilkS', 'Bottom Silk Screen', None, None),
 ]
 
+# 2026-12-11 (DRC silk): 'PC4 / SERVICE' 6.5 mm south of the PC1 / PC3 row, the nearest spot clear of D401 / C401 / U401
+# (it lay over D401's outline and pad); PC2 off J201's body (it sat under the receptacle) onto the row.
 SILK_TEXT = [
-    ('PC1', (115.0, 110.2), 0), ('PC3', (145.0, 110.2), 0), ('PC4 / SERVICE', (175.0, 110.2), 0), ('PC2', (205.0, 106.0), 0),
+    ('PC1', (115.0, 110.2), 0), ('PC3', (145.0, 110.2), 0), ('PC4 / SERVICE', (174.9, 116.7), 0), ('PC2', (205.0, 109.7), 0),
     ('KEYBOARD', (PORT_C['KB'] + 4.5, 163.45), 0), ('MOUSE', (PORT_C['MS'] + 4.5, 163.45), 0),
     ('AUX 1', (PORT_C['A1'] + 4.5, 163.45), 0), ('AUX 2', (PORT_C['A2'] + 4.5, 163.45), 0),
 ]
@@ -1243,7 +1245,7 @@ HW_VERSION = '0.21.0'
 LOGOS = [('LOGO1', 'CustomFootprints:OpenDynKVM_Logo_14mm_SilkScreen', (128.7, 119.7), None),
          ('LOGO2', 'Symbol:OSHW-Logo2_7.3x6mm_SilkScreen', (210.0, 137.5), (206.35, 134.40, 213.65, 143.10))]
 LOGO_PRINT = {'LOGO1': (121.6, 113.9, 135.8, 125.5)}
-VERSION_AT = (118.0, 101.55)   # 2026-12-06: rear strip, west of PC1's label
+VERSION_AT = (123.3, 101.55)   # 2026-12-11: 5.3 mm east, off J101's shell pad (DRC silk); 2026-12-06: rear strip, west of PC1's label
 KEEP_FREE += [box or LOGO_PRINT[ref] for ref, _, _, box in LOGOS]      # no auto-placed part on a logo's print
 
 def build_pcb():

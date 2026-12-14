@@ -1,6 +1,7 @@
 //! The AT32F405's two USB controllers, driven by `embassy-usb-synopsys-otg` (software.md §5.2, scratch/4USB.md §5).
 //!
-//! - **OTGHS1** (PB14 / PB15, the on-chip HS PHY, which takes its 12 MHz from HEXT): always a device.
+//! - **OTGHS1** (its own D− / D+ pins 26 / 27 and OTGHS1_R pin 25 on the LQFP-48, not GPIOs; the on-chip HS PHY,
+//!   which takes its 12 MHz from HEXT): always a device.
 //! - **OTGFS1** (PA11 / PA12, its 48 MHz from PLLU): a device, a host or off ([`FsRole`]). Its interrupt goes to the
 //!   driver of the role it has at the moment, and a role change resets the whole controller ([`fs_off`]).
 //!
