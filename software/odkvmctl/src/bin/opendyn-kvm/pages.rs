@@ -983,10 +983,6 @@ impl App {
                                 .width(230.0)
                                 .show_ui(ui, |ui| {
                                     for k in KeyAction::ALL {
-                                        // Cycling through Bluetooth hosts means nothing without them.
-                                        if *k == KeyAction::NextTarget && !s.has_bluetooth() && now != *k {
-                                            continue;
-                                        }
                                         ui.selectable_value(&mut a, *k, names::key_action(*k));
                                     }
                                 });
@@ -1576,6 +1572,8 @@ impl App {
 
     /// Without a KVM on a PC port the page still installs firmware: onto a board in its bootloader (`install`).
     pub(crate) fn firmware(&mut self, ui: &mut Ui, s: Option<&Snapshot>) {
+        // This program's version always; the KVM's, once one answers.
+        let mut rows = vec![(fl!("app-version"), env!("CARGO_PKG_VERSION").to_string())];
         if let Some(s) = s {
             // The Bluetooth module, only where one is fitted: its firmware, or what it is doing instead.
             let bt_fw = match s.status.bt_module {
@@ -1583,29 +1581,35 @@ impl App {
                 diag::BtModule::Up => Some(names::version(s.info.bt_fw)),
                 m => Some(names::bt_module(m).to_string()),
             };
-            card(ui, &fl!("versions"), |ui| {
-                egui::Grid::new("versions").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
-                    let rows = [
-                        Some(("RP2354B".to_string(), names::version(s.info.rp_fw))),
-                        Some((
-                            "AT32F405 #1 / #2".to_string(),
-                            format!("{} / {}", names::version(s.info.at_fw[0]), names::version(s.info.at_fw[1])),
-                        )),
-                        bt_fw.map(|v| (fl!("wireless-module"), v)),
-                        Some((fl!("hardware"), names::version(s.info.hw))),
-                        Some((
-                            fl!("serial"),
-                            String::from_utf8_lossy(&s.info.serial).trim_end_matches('\0').to_string(),
-                        )),
-                        Some((fl!("uptime"), names::duration(s.status.uptime_s))),
-                    ];
-                    for (k, v) in rows.into_iter().flatten() {
-                        note(ui, k);
-                        ui.label(v);
-                        ui.end_row();
-                    }
-                });
+            rows.extend(
+                [
+                    Some(("RP2354B".to_string(), names::version(s.info.rp_fw))),
+                    Some((
+                        "AT32F405 #1 / #2".to_string(),
+                        format!("{} / {}", names::version(s.info.at_fw[0]), names::version(s.info.at_fw[1])),
+                    )),
+                    bt_fw.map(|v| (fl!("wireless-module"), v)),
+                    Some((fl!("hardware"), names::version(s.info.hw))),
+                    Some((fl!("serial"), String::from_utf8_lossy(&s.info.serial).trim_end_matches('\0').to_string())),
+                    Some((fl!("uptime"), names::duration(s.status.uptime_s))),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+        }
+        card(ui, &fl!("versions"), |ui| {
+            egui::Grid::new("versions").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                for (k, v) in rows {
+                    note(ui, k);
+                    ui.label(v);
+                    ui.end_row();
+                }
             });
+        });
+        if s.is_none() {
+            ui.add_space(8.0);
+        }
+        if let Some(s) = s {
             let gave_up = s.status.selftest & (selftest::AT32_GAVE_UP1 | selftest::AT32_GAVE_UP2);
             if gave_up != 0 {
                 ui.add_space(8.0);

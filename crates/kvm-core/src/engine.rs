@@ -1606,15 +1606,32 @@ impl Engine {
         (1..PCS).map(|k| Pc::PANEL[(at + k) % PCS]).find(|pc| self.has_pc(*pc)).map_or(now, Host::pc)
     }
 
-    /// `Target::Next` / `Prev`: the next or previous host in `Host::PANEL` order (the rear panel's PCs, then the
-    /// Bluetooth hosts), round, skipping hosts the board lacks and Bluetooth hosts that aren't ready.
+    /// `Target::Next` / `Prev` (the key's default tap): the next or previous host in `Host::PANEL` order (the rear
+    /// panel's PCs, then the Bluetooth hosts), round, skipping hosts the board lacks, Bluetooth hosts that aren't
+    /// ready and PCs known to be absent ([`Engine::pc_absent`]). With every other PC absent, they all count again, so
+    /// the key always does something.
     fn cycle_target(&self, forward: bool) -> Host {
         let now = self.active_host();
         let at = Host::PANEL.iter().position(|h| *h == now).unwrap_or(0);
-        (1..HOSTS)
-            .map(|k| Host::PANEL[if forward { (at + k) % HOSTS } else { (at + HOSTS - k) % HOSTS }])
-            .find(|h| self.selectable(*h))
+        let round = || (1..HOSTS).map(|k| Host::PANEL[if forward { (at + k) % HOSTS } else { (at + HOSTS - k) % HOSTS }]);
+        round()
+            .find(|h| self.selectable(*h) && h.as_pc().is_none_or(|pc| !self.pc_absent(pc)))
+            .or_else(|| round().find(|h| self.selectable(*h)))
             .unwrap_or(now)
+    }
+
+    /// No PC to switch to on `pc`'s port, as far as the KVM knows: no 5 V from it (off, or nothing plugged in), 5 V but
+    /// no host (shut down), or a middle port whose CC controller found an empty port, a charger, a box or another
+    /// device. A port the KVM knows nothing about yet doesn't count as absent.
+    fn pc_absent(&self, pc: Pc) -> bool {
+        let k = pc.index();
+        let middle = match pc {
+            Pc::Pc3 => self.middle[0].state,
+            Pc::Pc4 => self.middle[1].state,
+            _ => MiddleState::None,
+        };
+        matches!(Presence::of(self.pcs[k].link, self.pcs[k].status.as_ref()), Presence::NoVbus | Presence::NoHost)
+            || matches!(middle, MiddleState::Empty | MiddleState::Charger | MiddleState::LinkBox | MiddleState::Foreign)
     }
 
     /// Selects Bluetooth host slot `n` (bonded; it gets input once ready).
@@ -6394,18 +6411,44 @@ mod tests {
             e.switch(Target::Next, SwitchSource::Hotkey);
             order.push(e.active());
         }
-        assert_eq!(order, [Pc::Pc3, Pc::Pc4, Pc::Pc2, Pc::Pc1], "the rear panel's order, round");
+        // PC4's port is empty: skipped.
+        assert_eq!(order, [Pc::Pc3, Pc::Pc2, Pc::Pc1, Pc::Pc3], "the rear panel's order, round");
         e.switch(Target::Prev, SwitchSource::Hotkey);
-        assert_eq!(e.active(), Pc::Pc2);
+        assert_eq!(e.active(), Pc::Pc1);
         // Toggle: back to the host before, and again.
-        e.switch(Target::Pc3, SwitchSource::Software);
+        e.switch(Target::Pc2, SwitchSource::Software);
+        e.switch(Target::Toggle, SwitchSource::Key);
+        assert_eq!(e.active(), Pc::Pc1);
         e.switch(Target::Toggle, SwitchSource::Key);
         assert_eq!(e.active(), Pc::Pc2);
-        e.switch(Target::Toggle, SwitchSource::Key);
-        assert_eq!(e.active(), Pc::Pc3);
+        e.switch(Target::Pc3, SwitchSource::Software);
         let Response::Status(st) = ask(&mut e, Request::GetStatus) else { panic!() };
         assert_eq!(st.links, [LinkState::Connected, LinkState::Connected, LinkState::Connected, LinkState::LinkDown]);
         assert_eq!(st.pcs_vbus, 0b0111);
+    }
+
+    #[test]
+    fn the_keys_tap_goes_to_the_next_pc_that_is_there() {
+        let mut e = four();
+        assert_eq!(e.config().key_tap, KeyAction::NextTarget);
+        // A PC on PC4 now: the tap visits it, in the rear panel's order PC1, PC3, PC4, PC2.
+        e.pc_status(Pc::Pc4, AtStatus { speed: UsbSpeed::Full, ..usb(UsbState::Configured, false) });
+        e.set_middle(Pc::Pc4, Middle { state: MiddleState::Pc, adv: Advertised::Default, vbus: true, sink_held: true });
+        let mut order = std::vec::Vec::new();
+        for _ in 0..4 {
+            e.key_action(KeyAction::NextTarget);
+            order.push(e.active());
+        }
+        assert_eq!(order, [Pc::Pc3, Pc::Pc4, Pc::Pc2, Pc::Pc1]);
+        // PC2 and PC3 switched off (no 5 V), PC4's cable pulled: from PC1 nothing else is there, so every PC counts.
+        for pc in [Pc::Pc2, Pc::Pc3] {
+            e.pc_status(pc, usb(UsbState::Unpowered, false));
+        }
+        e.set_middle(Pc::Pc3, Middle { state: MiddleState::Empty, ..Middle::NONE });
+        e.set_middle(Pc::Pc4, Middle { state: MiddleState::Empty, ..Middle::NONE });
+        e.switch(Target::Pc1, SwitchSource::Software);
+        e.key_action(KeyAction::NextTarget);
+        assert_eq!(e.active(), Pc::Pc3);
     }
 
     #[test]

@@ -18,7 +18,7 @@ Using the KVM is in the [README](README.md).
 | `crates/` | Shared Rust crates: protocols (`kvm-proto`), HID parsing (`kvm-hid`), the KVM logic (`kvm-core`), the USB device core (`kvm-usbdev`), Vial and the keymap engine (`kvm-map`) |
 | `firmware/rp2354/`, `firmware/at32f405/`, `firmware/esp32c3/`, `firmware/esp32/` | The firmware images (each its own Cargo workspace); the ESP32-C3 and ESP32 ones are for the optional Bluetooth module (the ESP32's dual mode, with Bluetooth Classic) |
 | `software/odkvmctl/` | `odkvmctl` (command line) and `opendyn-kvm` (window and tray icon) for Windows, Linux and macOS |
-| `xtask/` | `cargo xtask dist`: the firmwares and the files to flash; `cargo xtask package`: the host software's installers; `cargo xtask desktop`: the development build's menu entry and icons (Linux) |
+| `xtask/` | `cargo xtask dist`: the firmwares and the files to flash; `cargo xtask package`: the host software's installers; `cargo xtask release`: a GitHub release of them; `cargo xtask desktop`: the development build's menu entry and icons (Linux) |
 | [`branding/`](branding/) | The logo, the wordmark and the application icons as SVG, and the script that draws them |
 | [`AGENTS.md`](AGENTS.md) | Working rules for coding agents (routing with the live view, checks after every run) |
 
@@ -41,6 +41,8 @@ Using the KVM is in the [README](README.md).
   (the same two targets, then software.md §10: the Intel one for the Intel Macs' DDC/CI).
 - **Installers** (`cargo xtask package`, optional): podman or docker (the Linux packages are built in a Debian 12
   container), `rpmbuild` for the `.rpm`, and NSIS (`makensis`) plus MinGW-w64 for the Windows installer.
+- **Releases** (`cargo xtask release --upload`, optional): the GitHub CLI (`dnf install gh` / `brew install gh`),
+  logged in once with `gh auth login`; on Linux, everything the installers need (rpmbuild and makensis too).
 
 **Python scripts** (the hardware generators and checks, the case, the logo, the fonts): [uv](https://docs.astral.sh/uv/)
 runs every one of them (`uv run <script>`, from anywhere in the repository), in one environment pinned by
@@ -123,9 +125,33 @@ user. Each package includes the licenses of every crate compiled in (`THIRD-PART
 the same tree (`cargo xtask package` runs `dist` first), which the app installs by default. The packages are not
 signed yet; details in [software.md §9](software.md).
 
+### Releases on GitHub
+
+`cargo xtask release` builds a release of the version in the root `Cargo.toml` (`v<version>`) into
+`dist/release/v<version>/`, and with `--upload` puts it on GitHub with `gh`. Every installer carries the firmware, so
+nobody needs a second download. Each machine builds what only it can:
+
+```sh
+# 1. Linux: the firmware, the .deb, the .rpm, the Windows installer → a draft release for this commit
+cargo xtask release --upload                  # --notes notes.md for your own release notes
+# 2. Mac (optional): the .dmg, with the release's own firmware files inside → added to the same draft
+cargo xtask release --upload
+# 3. either: make it public (GitHub makes the tag v<version> then)
+cargo xtask release --publish
+```
+
+- Without `--upload` it only builds, with uncommitted changes too. `--upload` needs a clean tree whose commit is on
+  GitHub; the Mac adds only to a release made for the commit it has checked out.
+- `--publish` needs the firmware, the Linux packages and the Windows installer. It publishes without a `.dmg` (with a
+  warning); a Mac can add one later with `--upload`. `--upload --publish` does both in one step.
+- Each platform uploads its checksums (`SHA256SUMS-linux.txt`, `SHA256SUMS-macos.txt`). Uploading again replaces the
+  files of the same name.
+
 On Wayland a window shows the icon of the menu entry named after its app id (`opendyn-kvm`): a build run from
 `target/` has none and gets the desktop's generic icon until `cargo xtask desktop` puts the entry and the icons into
-`~/.local/share`, as the packages do system-wide.
+`~/.local/share`, as the packages do system-wide. That entry has the package's name and hides its entry ("OpenDynKVM
+(development build)" in the menu, starting `target/debug`), so the installed program removes it when it starts;
+`cargo xtask desktop --remove` removes it by hand.
 
 **Running from source on Linux:** the packages install a udev rule and a module setting; without the packages,
 install them once yourself:
@@ -142,10 +168,10 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 
 | What | Now | Where it is set |
 |---|---|---|
-| Hardware | **0.21.0** designed and routed, not ordered yet. **0.12.0** is the one board built (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports |
-| Extension boxes (Type A and Type B) | **0.2.0** in design, not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
-| Firmware, RP2354B and both AT32F405s alike | **0.1.76** | `kvm_proto::FIRMWARE_VERSION` |
-| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.76** | `version` in the root `Cargo.toml` |
+| Hardware | **0.21.0** ordered 2026-12-14 (the second prototype run, with Type B on one panel). **0.12.0** is the one board built so far (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports |
+| Extension boxes (Type A and Type B) | **0.2.0**: Type B ordered 2026-12-14 on the KVM's panel, Type A not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
+| Firmware, RP2354B and both AT32F405s alike | **0.1.77** | `kvm_proto::FIRMWARE_VERSION` |
+| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.77** | `version` in the root `Cargo.toml` |
 
 - **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, 2.0.0 a new design.
   Minor versions are revisions of the same board. When a board is ordered:

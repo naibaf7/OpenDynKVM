@@ -490,7 +490,8 @@ Alternatives searched:
 
 ## 7. User interface on the device
 
-- **Key:** a tap switches back to the PC active before (with two PCs: toggles them). A long press (1 s by default,
+- **Key:** a tap selects the next PC in the rear panel's order (PC1, PC3, PC4, PC2, skipping ports with no PC,
+  then the Bluetooth hosts that are ready). A long press (1 s by default,
   adjustable from 0.8 to 3 s) makes the next profile active (§4); for 1.5 s the front LEDs
   count its number from the left (one for profile 0, two for profile 1, …), then the port LEDs show its modes. Both are
   configurable: switch PCs, next profile, cycle the Aux 2 port's mode, or nothing. The LED under the keycap glows in

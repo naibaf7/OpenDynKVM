@@ -933,13 +933,14 @@ wire_enum! {
     /// What a tap or a long press on the KVM's key does (design.md §7).
     pub enum KeyAction {
         None = 0,
-        /// Switch to the other PC.
+        /// Back to the host active before (with two PCs: the other one).
         TogglePc = 1,
         /// Make the next profile in use active, after the last one the first.
         NextProfile = 2,
         /// Cycle the Aux 2 port's mode and routing: Auto → passthrough → passthrough pinned to PC1 → to PC2.
         Aux2PortMode = 3,
-        /// The next target: PC1, PC2, then each Bluetooth host that is ready.
+        /// The next host in the rear panel's order (the PCs the board has), then each Bluetooth host that is ready,
+        /// round: the key's default tap.
         NextTarget = 4,
     }
 }

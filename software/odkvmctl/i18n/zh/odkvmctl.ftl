@@ -104,10 +104,10 @@ class-hub = 集线器
 ## KVM 上的按键
 
 key-action-none = 无
-key-action-toggle-pc = 切换到另一台电脑
+key-action-toggle-pc = 返回上一台电脑
 key-action-next-profile = 下一个方案
 key-action-aux2-port = 轮换 Aux 2 端口的模式
-key-action-next-target = 下一个目标（先电脑，再{ -wireless(case: "lower") }主机）
+key-action-next-target = 下一台电脑（之后是{ -wireless(case: "lower") }主机）
 
 ## 电源
 
@@ -305,7 +305,8 @@ parse-unknown-setting = 未知设置
 
 ## 窗口：侧栏和标题
 
-window-title-sim = { -product }（模拟）
+window-title = { -product } { $version }
+window-title-sim = { -product } { $version }（模拟）
 simulated-kvm = 模拟 KVM
 page-overview = 概览
 page-ports = 端口
@@ -646,6 +647,7 @@ turn-off = 关闭
 ## 固件
 
 versions = 版本
+app-version = 本应用
 wireless-module = { -wireless }模块
 hardware = 硬件
 serial = 序列号

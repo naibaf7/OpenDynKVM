@@ -411,8 +411,7 @@ impl App {
         // The simulator may be chosen, and left, while the window is open.
         let title = (self.shared.lock().unwrap().simulate, odkvmctl::i18n::current());
         if cfg!(not(target_arch = "wasm32")) && self.titled.as_ref() != Some(&title) {
-            let text = if title.0 { fl!("window-title-sim") } else { fl!("product-name") };
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(text));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title(title.0)));
             self.titled = Some(title);
         }
     }
@@ -627,11 +626,17 @@ impl eframe::App for Window<'_> {
     }
 }
 
+/// The window's title: the product and this program's version, and whether the KVM is the simulated one.
+pub(crate) fn window_title(sim: bool) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    if sim { fl!("window-title-sim", version = version) } else { fl!("window-title", version = version) }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn options(sim: bool, visible: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(if sim { fl!("window-title-sim") } else { fl!("product-name") })
+            .with_title(window_title(sim))
             .with_app_id("opendyn-kvm")
             .with_visible(visible)
             .with_icon(egui::IconData { rgba: icon::icon_rgba(64, true), width: 64, height: 64 })
@@ -660,6 +665,10 @@ fn main() -> eframe::Result {
         single::Claim::Running => return Ok(()),
         single::Claim::First(l) => l,
     };
+    // Installed from a package: the menu entry of a development build would hide the package's (Linux).
+    for path in autostart::retire_development_entry() {
+        eprintln!("removed the development build's {}", path.display());
+    }
     // The worker and the tray outlive windows; the wake-up goes to whichever window is open.
     let window_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::default();
     let wake: Wake = {
@@ -1078,12 +1087,13 @@ mod tests {
         };
 
         wait("no KVM", &|s| s.error.is_some());
-        assert_eq!(title(&run(&mut app, vec![])), Some(fl!("product-name")));
+        assert_eq!(title(&run(&mut app, vec![])), Some(window_title(false)));
+        assert!(window_title(false).ends_with(env!("CARGO_PKG_VERSION")));
         click(&mut run, &mut app, &fl!("try-sim"));
         assert!(shared.lock().unwrap().simulate);
         wait("the simulator", &simulated);
         let out = run(&mut app, vec![]);
-        assert_eq!(title(&out), Some(fl!("window-title-sim")));
+        assert_eq!(title(&out), Some(window_title(true)));
         assert!(button_at(&out, &fl!("sim-leave")).is_some() && button_at(&out, &fl!("sim-use-kvm")).is_none());
         // Every page has the banner.
         for page in Page::ALL {
@@ -1098,7 +1108,7 @@ mod tests {
         assert!(!shared.lock().unwrap().simulate);
         wait("back to looking for the KVM", &|s| s.snap.is_none() && s.error.is_some() && !s.kvm_present);
         let out = run(&mut app, vec![]);
-        assert_eq!(title(&out), Some(fl!("product-name")));
+        assert_eq!(title(&out), Some(window_title(false)));
         assert!(button_at(&out, &fl!("try-sim")).is_some());
     }
 

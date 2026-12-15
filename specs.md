@@ -27,7 +27,7 @@ far, 0.12.0, differs where marked.
 | **Switching time** | under 1 ms in the emulated modes; about 1 s in passthrough, where the device re-enumerates |
 | **Added latency** | PC1 / PC2: about 0.1 ms on average (≈ 36 µs in the KVM + 0–125 µs until the PC's next High-Speed poll); PC3 / PC4: about 0.5 ms (a Full-Speed device, polled every 1 ms) ([software.md §3](software.md)) |
 | **Report rate** | the device's own rate up to 1000 Hz in the emulated modes (the KVM's host runs at full speed, so an 8 kHz High-Speed mouse runs at 1000 Hz there); the device's full rate in passthrough |
-| **Switching from** | the mechanical key (tap: switch PC; long press: next profile), a hotkey (default: double-tap Scroll Lock, which no PC sees), the host software or its command line, a switch box's button |
+| **Switching from** | the mechanical key (tap: next PC in the rear panel's order; long press: next profile), a hotkey (default: double-tap Scroll Lock, which no PC sees), the host software or its command line, a switch box's button |
 | **Profiles** | 1 to 8, each setting the mode and routing of every device; out of the box *work* (all ports Auto) and *gaming* (all Passthrough) |
 | **Keymap** | remapping on the KVM with Vial: 8 layers, mod-tap and layer-tap, one-shot modifiers, media and mouse keys, 16 macros ([software.md §4.11](software.md)) |
 | **Monitors** | switch along over DDC/CI, sent by the host software from the PCs; with the optional LINK switch boxes, the video itself is switched (HDMI 2.1 or DisplayPort 1.4, [link-protocol.md](link-protocol.md)); no video passes through the KVM |

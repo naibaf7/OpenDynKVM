@@ -448,7 +448,11 @@ def strip_marking_faces(path):
     RP2354B's QFN-80: raised 0.01 mm slabs in white on a dark top).  The body colour is the colour of the largest face
     on the top; a marking face is a face on the top (within 0.03 mm of it) smaller than MARK_FACE_MM across, in
     another colour that is not black, and not bounded by a circle: the pin-1 dot is a round recess (a plane and two
-    cylinders, grey or black), EasyEDA's logo ~220 faces of lines and B-splines.  At least three, or it is a feature.  Each
+    cylinders, grey or black), EasyEDA's logo ~220 faces of lines and B-splines.  At least three, or it is a feature.
+    The top alone misses a logo on a surface under the part's highest point (the video receptacle C5151728: black
+    slabs on its shell's top and bottom, the shell's tabs 2.3 mm higher): on every flat face at least 3 x MARK_FACE_MM
+    across, the small non-round faces of another colour within 0.03 mm of its plane but not in it - a raised or sunk
+    slab, in any colour - are marking faces too, painted in that face's colour.  Each
     marking face's STYLED_ITEM gets a fresh style in the body colour; every other face, colour and all geometry stay as
     downloaded.  The file is re-imported before it is written, and kept as-is if anything goes wrong.
     Until 2026-12-01 two other paths did this: one cut the slabs off with a boolean and re-exported the whole solid in
@@ -513,6 +517,8 @@ def strip_marking_faces(path):
         # can lie anywhere on it (the QFN-80's glyph planes are placed at the package's centre)
         boundary = set().union(*(forward(b) for b in refs[fid][:-1]))
         round_ = any(entities[x]['type'] == 'CIRCLE' for x in boundary)
+        curved = entities[refs[fid][-1]]['type'].startswith('B_SPLINE') \
+            or any(entities[x]['type'].startswith('B_SPLINE') for x in boundary)
         for x in boundary:
             if entities[x]['type'] == 'CARTESIAN_POINT':
                 m = re.search(r"\(\s*'[^']*'\s*,\s*\(([^)]*)\)", entities[x]['text'])
@@ -522,23 +528,43 @@ def strip_marking_faces(path):
         if not pts:
             continue
         box = [min(p[i] for p in pts) for i in range(3)] + [max(p[i] for p in pts) for i in range(3)]
-        faces.append((fid, cols.pop(), box, round_))
+        faces.append((fid, cols.pop(), box, round_, curved))
     if not faces:
-        return
-    top_z = max(f[2][5] for f in faces)
-    top = [f for f in faces if f[2][2] >= top_z - 0.03]
-    if not top:
         return
     area = lambda bx: (bx[3] - bx[0]) * (bx[4] - bx[1])
     across = lambda bx: ((bx[3] - bx[0]) ** 2 + (bx[4] - bx[1]) ** 2) ** 0.5
-    body_rgb = max(top, key=lambda f: area(f[2]))[1]
-    marks = [f for f in top if f[1] != body_rgb and f[1] != (0.0, 0.0, 0.0) and across(f[2]) < MARK_FACE_MM
-             and not f[3]]
-    if len(marks) < 3:
+    candidate = lambda f, body_rgb, size=MARK_FACE_MM: f[1] != body_rgb and across(f[2]) < size and not f[3]
+    marks = {}
+    # the part's top: every face within 0.03 mm of its highest point, flush ones included, but not black
+    top_z = max(f[2][5] for f in faces)
+    top = [f for f in faces if f[2][2] >= top_z - 0.03]
+    if top:
+        body_rgb = max(top, key=lambda f: area(f[2]))[1]
+        found = [f for f in top if candidate(f, body_rgb) and f[1] != (0.0, 0.0, 0.0)]
+        if len(found) >= 3:
+            marks.update((f[0], body_rgb) for f in found)
+    # every other large flat surface (a receptacle's shell, top and bottom, under its own taller tabs): the faces of
+    # a slab raised over it or sunk into it, within 0.03 mm and not in its plane, in any colour but the surface's own
+    # (EasyEDA's logo on the video receptacle C5151728: black slabs 0.01 mm over the white shell, top and bottom, while
+    # the shell's tabs reach 2.3 mm higher).  Lettering has curves: at least three of them are B-splines or bounded by
+    # one - the pads 0.01-0.02 mm under a package (the ESP32-MINI-1's 55, the QFNs') and a receptacle's contacts are
+    # rectangles - and the part's underside, where its pads are, is never such a surface.  A glyph face may be up to
+    # 3 x MARK_FACE_MM across here (C5151728's logo icon: 1.85 x 1.35 mm).
+    bottom_z = min(f[2][2] for f in faces)
+    levels = {}
+    for f in sorted(faces, key=lambda f: -area(f[2])):
+        if f[2][5] - f[2][2] < 1e-6 and across(f[2]) >= 3 * MARK_FACE_MM and f[2][2] > bottom_z + 0.03:
+            levels.setdefault(round(f[2][2], 4), f[1])
+    for z, body_rgb in levels.items():
+        found = [f for f in faces if f[0] not in marks and z - 0.03 <= f[2][2] and f[2][5] <= z + 0.03
+                 and max(abs(f[2][2] - z), abs(f[2][5] - z)) > 1e-4 and candidate(f, body_rgb, 3 * MARK_FACE_MM)]
+        if len(found) >= 3 and sum(f[4] for f in found) >= 3:
+            marks.update((f[0], body_rgb) for f in found)
+    if not marks:
         return
     next_id = max(entities) + 1
     chains, new_texts = [], {}
-    for fid, *_ in marks:
+    for fid, body_rgb in marks.items():
         bid, next_id = next_id, next_id + 9
         chains.append(_style_chain(bid, body_rgb))
         for item in styled[fid]:                        # STYLED_ITEM('name', (styles), #face) -> the new style
@@ -551,10 +577,258 @@ def strip_marking_faces(path):
         tmp.write_text(candidate, errors='replace')
         import_step(str(tmp))
         tmp.replace(path)
-        print(f'  hid {len(marks)} marking face(s) of {path.name} in the body colour {body_rgb}')
+        print(f'  hid {len(marks)} marking face(s) of {path.name} in the colour of the surface under them '
+              f'{sorted(set(marks.values()))}')
     except Exception as e:
         print(f'  WARNING: {path.name}: marking faces could not be hidden ({e}); keeping it as downloaded')
         tmp.unlink(missing_ok=True)
+
+
+GLYPH_SLAB_MM = 0.03      # a glyph's faces lie within this of the surface it is drawn on (EasyEDA's: 0.01 mm)
+GLYPH_KEEP = {'CLOSED_SHELL', 'OPEN_SHELL', 'MANIFOLD_SOLID_BREP', 'ADVANCED_BREP_SHAPE_REPRESENTATION',
+              'SHAPE_REPRESENTATION', 'SHAPE_DEFINITION_REPRESENTATION', 'PRODUCT_DEFINITION_SHAPE'}
+
+
+def _step_entities(head):
+    """{id: {'type', 'text'}} of a STEP DATA section, multi-line entities joined."""
+    entities, cur = {}, None
+    for line in head.splitlines():
+        m = re.match(r'^\s*#(\d+)\s*=\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)', line)
+        if m:
+            if cur is not None:
+                entities[cur['id']] = cur
+            cur = {'id': int(m.group(1)), 'type': m.group(2), 'text': line}
+            if ';' in line:
+                entities[cur['id']] = cur
+                cur = None
+            continue
+        if cur is not None:
+            cur['text'] += '\n' + line
+            if ';' in line:
+                entities[cur['id']] = cur
+                cur = None
+    if cur is not None:
+        entities[cur['id']] = cur
+    return entities
+
+
+def _drop_list_refs(text, ids):
+    """The entity text without its references to ids where they are elements of a list.  Returns (text, positional,
+    emptied): positional if some reference is an argument of its own (the entity cannot live without it), emptied if
+    a list lost its last element."""
+    eq = text.index('=')
+    complex_ = text[eq + 1:].lstrip().startswith('(')     # ( A ( ... ) B ( ... ) ): one level deeper
+    own = 2 if complex_ else 1
+    hits, depth, quoted, i = [], 0, False, eq + 1
+    while i < len(text):
+        ch = text[i]
+        if quoted:
+            quoted = ch != "'"
+        elif ch == "'":
+            quoted = True
+        elif ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+        elif ch == '#':
+            m = re.match(r'#(\d+)', text[i:])
+            if int(m.group(1)) in ids:
+                hits.append((i, i + m.end(), depth))
+            i += m.end()
+            continue
+        i += 1
+    positional = emptied = False
+    for a, b, depth in reversed(hits):
+        if depth <= own:
+            positional = True
+            continue
+        left = text[:a].rstrip()
+        after = re.match(r'\s*,', text[b:])
+        if left.endswith(','):
+            text = left[:-1] + text[b:]
+        elif after:
+            text = text[:a] + text[b + after.end():]
+        else:
+            text, emptied = text[:a] + text[b:], True
+    return text, positional, emptied
+
+
+def cut_marking_glyphs(path):
+    """Cut the logo/text a model draws on its body as faces of the body itself out of the solid: painting them over
+    still leaves a raised slab that casts a shadow, and even a flush one in the wireframe.  EasyEDA's "LCEDA EasyEDA"
+    logo is such a slab (0.01 mm) - on the video receptacle C5151728's shell, top and bottom, 275 faces; on the USB-C
+    receptacle C165948's body.  A glyph sits in a hole of a large flat face: an inner loop of it, closed by the
+    glyph's own faces (walls, cap, the floor of a letter's counter).  Starting from each inner loop of every flat face
+    that is not the part's underside (where its pads are; a USON-10's 2.5 x 1.0 mm top counts), this collects the faces
+    reached across shared edges; it is a glyph if all of them lie within GLYPH_SLAB_MM of the flat face's plane, none
+    is bounded by a circle (the pin-1 dot), it stays under 3 x MARK_FACE_MM and the flat face across and it reaches the flat face through
+    that one loop only - the collected faces then form a closed bump or dent, and taking them away together with the
+    loop leaves the flat face whole and the shell closed.  A flat face's glyphs are cut only when at least three of
+    their faces are curved (B-splines or bounded by one): lettering has curves, a raised pad or a contact does not.
+    Their styles and presentation entries go with them, and every entity nothing uses any more.  The result must
+    import as a valid shape with as many solids and within 1 % of the volume, or the file stays as it was."""
+    from collections import defaultdict
+    text = path.read_text(errors='replace')
+    if 'DATA;' not in text:
+        return
+    header, _, body = text.partition('DATA;')
+    head_end = body.rindex('ENDSEC;')
+    head, tail = body[:head_end], body[head_end:]
+    entities = _step_entities(head)
+    refs = {eid: [int(r) for r in re.findall(r'#(\d+)', e['text'].split('=', 1)[1])] for eid, e in entities.items()}
+    users = defaultdict(set)
+    for eid, rs in refs.items():
+        for r in rs:
+            users[r].add(eid)
+    scale = 25.4 if re.search(r"'INCH'", head, re.I) else 1.0 if re.search(r'\.MILLI\.\s*,\s*\.METRE\.', head) \
+        else 1000.0
+
+    def forward(eid):
+        seen, stack = set(), [eid]
+        while stack:
+            x = stack.pop()
+            if x in seen or x not in entities:
+                continue
+            seen.add(x)
+            stack += refs[x]
+        return seen
+
+    faces = [eid for eid, e in entities.items() if e['type'] == 'ADVANCED_FACE']
+    loops_of, loop_edges, edge_users, info = {}, {}, defaultdict(set), {}
+    for f in faces:
+        loops = []
+        for b in refs[f][:-1]:
+            if entities.get(b, {}).get('type') not in ('FACE_BOUND', 'FACE_OUTER_BOUND'):
+                continue
+            lp = refs[b][0]
+            edges = None
+            if entities.get(lp, {}).get('type') == 'EDGE_LOOP':
+                edges = [refs[oe][0] for oe in refs[lp] if entities[oe]['type'] == 'ORIENTED_EDGE']
+            loops.append((b, lp, entities[b]['type'] == 'FACE_OUTER_BOUND'))
+            loop_edges[lp] = edges
+            for e in edges or ():
+                edge_users[e].add((f, lp))
+        loops_of[f] = loops
+        boundary = set().union(*(forward(b) for b, _, _ in loops)) if loops else set()
+        pts = []
+        for x in boundary:
+            if entities[x]['type'] == 'CARTESIAN_POINT':
+                m = re.search(r"\(\s*'[^']*'\s*,\s*\(([^)]*)\)", entities[x]['text'])
+                v = [float(t) * scale for t in m.group(1).split(',')] if m else []
+                if len(v) == 3:
+                    pts.append(v)
+        if not pts:
+            continue
+        info[f] = {'box': [min(p[i] for p in pts) for i in range(3)] + [max(p[i] for p in pts) for i in range(3)],
+                   'round': any(entities[x]['type'] == 'CIRCLE' for x in boundary),
+                   'curved': entities[refs[f][-1]]['type'].startswith('B_SPLINE')
+                   or any(entities[x]['type'].startswith('B_SPLINE') for x in boundary)}
+    if not info:
+        return
+    across = lambda bx: ((bx[3] - bx[0]) ** 2 + (bx[4] - bx[1]) ** 2) ** 0.5
+    bottom_z = min(v['box'][2] for v in info.values())
+
+    def glyph(flat, loop, z):
+        """The faces closing the flat face's inner loop as a glyph, or None."""
+        comp, stack = set(), []
+
+        def reach(edges):
+            for e in edges:
+                for g, lp in edge_users[e]:
+                    if g == flat:
+                        if lp != loop:
+                            return False
+                    elif g not in comp:
+                        comp.add(g)
+                        stack.append(g)
+            return True
+
+        if loop_edges.get(loop) is None or not reach(loop_edges[loop]):
+            return None
+        while stack:
+            g = stack.pop()
+            v = info.get(g)
+            if v is None or v['round'] or len(comp) > 2000 or v['box'][2] < z - GLYPH_SLAB_MM \
+                    or v['box'][5] > z + GLYPH_SLAB_MM:
+                return None
+            for _, lp, _ in loops_of[g]:
+                if loop_edges.get(lp) is None or not reach(loop_edges[lp]):
+                    return None
+        if not comp:
+            return None
+        bx = [min(info[g]['box'][i] for g in comp) for i in range(3)] + \
+             [max(info[g]['box'][i] for g in comp) for i in range(3, 6)]
+        return comp if across(bx) < min(3 * MARK_FACE_MM, across(info[flat]['box'])) else None
+
+    cut_faces, cut_bounds, n_glyphs = set(), set(), 0
+    for f, v in info.items():
+        bx = v['box']
+        if bx[5] - bx[2] > 1e-6 or bx[2] <= bottom_z + GLYPH_SLAB_MM or len(loops_of[f]) < 2 or f in cut_faces:
+            continue
+        loops = loops_of[f]
+        outer = [lp for _, lp, o in loops if o]
+        if not outer:                                   # all FACE_BOUND: the widest loop is the outer one
+            def width(lp):
+                xy = [[float(t) for t in m.group(1).split(',')][:2] for x in forward(lp)
+                      if entities[x]['type'] == 'CARTESIAN_POINT'
+                      for m in [re.search(r"\(\s*'[^']*'\s*,\s*\(([^)]*)\)", entities[x]['text'])] if m]
+                return max(p[0] for p in xy) - min(p[0] for p in xy) + max(p[1] for p in xy) - min(p[1] for p in xy) \
+                    if xy else 0.0
+            outer = [max((lp for _, lp, _ in loops), key=width)]
+        found = []
+        for b, lp, _ in loops:
+            if lp in outer:
+                continue
+            comp = glyph(f, lp, bx[2])
+            if comp:
+                found.append((b, comp))
+        if sum(info[g]['curved'] for _, comp in found for g in comp) >= 3:
+            for b, comp in found:
+                cut_faces |= comp
+                cut_bounds.add(b)
+                n_glyphs += 1
+    if not cut_faces:
+        return
+    # take the faces and the loops' bounds away; whatever lists them drops them, whatever needs them (their
+    # STYLED_ITEMs, a presentation list left empty) goes too, then everything they used that nothing else uses
+    deleted, texts, queue = set(cut_faces | cut_bounds), {}, list(cut_faces | cut_bounds)
+    try:
+        while queue:
+            x = queue.pop()
+            for u in users[x]:
+                if u in deleted:
+                    continue
+                t, positional, emptied = _drop_list_refs(texts.get(u, entities[u]['text']), {x})
+                if positional or emptied:
+                    if entities[u]['type'] in GLYPH_KEEP:
+                        raise ValueError(f'#{u} {entities[u]["type"]} would lose #{x}')
+                    deleted.add(u)
+                    queue.append(u)
+                else:
+                    texts[u] = t
+        candidates = set().union(*(forward(x) for x in deleted)) - deleted
+        changed = True
+        while changed:
+            changed = False
+            for c in list(candidates):
+                if not users[c] - deleted:
+                    deleted.add(c)
+                    candidates.discard(c)
+                    changed = True
+        kept = [texts.get(eid, e['text']) for eid, e in entities.items() if eid not in deleted]
+        candidate = header + 'DATA;\n' + '\n'.join(kept) + '\n' + tail
+        tmp = path.with_suffix('.clean.step')
+        tmp.write_text(candidate, errors='replace')
+        before, after = import_step(str(path)), import_step(str(tmp))
+        if not after.is_valid or len(after.solids()) != len(before.solids()) \
+                or abs(after.volume - before.volume) > 0.01 * abs(before.volume):
+            raise ValueError(f'valid {after.is_valid}, solids {len(before.solids())} -> {len(after.solids())}, '
+                             f'volume {before.volume:.3f} -> {after.volume:.3f}')
+        tmp.replace(path)
+        print(f'  cut {n_glyphs} logo glyph(s), {len(cut_faces)} faces, out of {path.name}')
+    except Exception as e:
+        print(f'  WARNING: {path.name}: logo glyphs could not be cut out ({e}); keeping it as it was')
+        path.with_suffix('.clean.step').unlink(missing_ok=True)
 
 
 def step_file(lcsc, uuid):
@@ -566,6 +840,7 @@ def step_file(lcsc, uuid):
             sys.exit(f'{lcsc}: EasyEDA returned no STEP file for model {uuid}')
     strip_textures(path)
     strip_markings(path)
+    cut_marking_glyphs(path)
     strip_marking_faces(path)
     return path
 

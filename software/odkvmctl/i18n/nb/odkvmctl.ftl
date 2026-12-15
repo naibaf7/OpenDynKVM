@@ -114,10 +114,10 @@ class-hub = hub
 ## Knappen på KVM-en
 
 key-action-none = Ingenting
-key-action-toggle-pc = Bytt til den andre PC-en
+key-action-toggle-pc = Tilbake til forrige PC
 key-action-next-profile = Neste profil
 key-action-aux2-port = Gå gjennom modusene til porten Aux 2
-key-action-next-target = Neste mål (PC-ene, deretter { -wireless(case: "plural") } verter)
+key-action-next-target = Neste PC (deretter { -wireless(case: "plural") } verter)
 
 ## Strøm
 
@@ -315,7 +315,8 @@ parse-unknown-setting = ukjent innstilling
 
 ## Vinduet: sidepanel og topp
 
-window-title-sim = { -product } (simulert)
+window-title = { -product } { $version }
+window-title-sim = { -product } { $version } (simulert)
 simulated-kvm = simulert KVM
 page-overview = Oversikt
 page-ports = Porter
@@ -659,6 +660,7 @@ turn-off = Slå av
 ## Fastvare
 
 versions = Versjoner
+app-version = Denne appen
 wireless-module = { -wireless(case: "prefix-title") }modul
 hardware = Maskinvare
 serial = Serienummer

@@ -19,10 +19,13 @@
 //! `dist` into the same folder: each package carries that firmware (`kvm-rp2354.bin`, `kvm-module-*.bin`,
 //! `kvm-rp2354.uf2`, `kvm-first.uf2`), which the window and `odkvmctl update` install by default.
 //!
+//! `cargo xtask release` builds the files of a GitHub release and uploads them (`release.rs`).
+//!
 //! Run it with rustup's cargo (`~/.cargo/bin/cargo xtask dist`): the firmwares need the thumb targets.
 
 mod package;
 mod pt;
+mod release;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,17 +49,21 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
-/// `cargo build --release` in a firmware directory, with its own toolchain file and target directory.
-fn build_firmware(dir: &Path, envs: &[(&str, &std::ffi::OsStr)]) -> Result<()> {
-    // The cargo running xtask is its toolchain's own, which ignores a firmware's `rust-toolchain.toml`; rustup's proxy
-    // reads it (the ESP32's is the Xtensa toolchain, `esp`).
+/// rustup's cargo, even when xtask runs under another (a distribution's `/usr/bin/cargo` first in `PATH`, which has no
+/// thumb or Windows targets). The cargo running xtask is also its toolchain's own, which ignores a firmware's
+/// `rust-toolchain.toml`; rustup's proxy reads it (the ESP32's is the Xtensa toolchain, `esp`).
+fn rustup_cargo() -> std::ffi::OsString {
     let proxy = env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
         .map(|h| h.join("bin/cargo"))
         .filter(|c| c.exists());
-    let cargo = proxy.map(Into::into).or_else(|| env::var_os("CARGO")).unwrap_or_else(|| "cargo".into());
-    let mut cmd = Command::new(cargo);
+    proxy.map(Into::into).or_else(|| env::var_os("CARGO")).unwrap_or_else(|| "cargo".into())
+}
+
+/// `cargo build --release` in a firmware directory, with its own toolchain file and target directory.
+fn build_firmware(dir: &Path, envs: &[(&str, &std::ffi::OsStr)]) -> Result<()> {
+    let mut cmd = Command::new(rustup_cargo());
     cmd.current_dir(dir).args(["build", "--release", "--target-dir"]).arg(dir.join("target"));
     // Set by the cargo running xtask; they would override the firmware's own toolchain and flags.
     for v in ["RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"] {
@@ -359,12 +366,14 @@ fn main() -> Result<()> {
             dist(&opt.out)?;
             if opt.macos { package::macos(&root(), &opt) } else { package::package(&root(), &opt) }
         }
+        ["release", rest @ ..] => release::release(&root(), rest),
         ["desktop"] => package::desktop(&root(), false),
         ["desktop", "--remove"] => package::desktop(&root(), true),
         _ => {
             eprintln!(
                 "usage: cargo xtask dist [--out DIR]\n       \
                  cargo xtask package [--out DIR] [--native | --macos]\n       \
+                 cargo xtask release [--upload] [--publish] [--notes FILE] [--native]\n       \
                  cargo xtask desktop [--remove]"
             );
             std::process::exit(2);

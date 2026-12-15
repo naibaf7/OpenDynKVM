@@ -138,12 +138,15 @@ mod imp {
                 }
                 .into()
             };
-            let mut menu: Vec<_> = self
-                .state
-                .entries()
-                .into_iter()
-                .map(|(label, t, enabled)| item(&label, TrayAction::Switch(t), enabled))
-                .collect();
+            // The program and its version, greyed out: what is running, at a glance.
+            let mut menu =
+                vec![item(&crate::window_title(false), TrayAction::Open(None), false), ksni::MenuItem::Separator];
+            menu.extend(
+                self.state
+                    .entries()
+                    .into_iter()
+                    .map(|(label, t, enabled)| item(&label, TrayAction::Switch(t), enabled)),
+            );
             menu.push(ksni::MenuItem::Separator);
             menu.push(item(&fl!("tray-open"), TrayAction::Open(None), true));
             menu.push(item(&fl!("tray-quit"), TrayAction::Quit, true));
@@ -202,6 +205,9 @@ mod imp {
 
     fn menu(entries: &[(String, Target, bool)]) -> Option<Menu> {
         let menu = Menu::new();
+        // The program and its version, greyed out: what is running, at a glance.
+        menu.append(&MenuItem::with_id("version", crate::window_title(false), false, None)).ok()?;
+        menu.append(&PredefinedMenuItem::separator()).ok()?;
         for (label, t, enabled) in entries {
             menu.append(&MenuItem::with_id(target_id(*t), label, *enabled, None)).ok()?;
         }

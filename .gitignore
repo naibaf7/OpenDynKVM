@@ -95,3 +95,7 @@ hardware/bom/panel*/
 # Scratch (uncommitted notes)
 /scratch/
 hardware/scratch/
+
+# The handbook's build folder (docs/handbook/generate.py: renders, LaTeX source and logs, regenerated each run); the
+# finished PDF is docs/handbook/handbook.pdf, which is kept
+/docs/handbook/out/

@@ -209,7 +209,7 @@ impl Config {
         standby_wake: true,
         standby_glow: false,
         // A tap switches PCs, a long press goes from the emulated devices to passthrough and back.
-        key_tap: KeyAction::TogglePc,
+        key_tap: KeyAction::NextTarget,
         key_long: KeyAction::NextProfile,
         long_press_ms: 1000,
         profile: 0,

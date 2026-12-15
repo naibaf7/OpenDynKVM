@@ -109,10 +109,10 @@ class-hub = hub
 ## La touche du KVM
 
 key-action-none = Rien
-key-action-toggle-pc = Passer à l'autre PC
+key-action-toggle-pc = Revenir au PC précédent
 key-action-next-profile = Profil suivant
 key-action-aux2-port = Faire défiler le mode du port Aux 2
-key-action-next-target = Cible suivante (les PC, puis les hôtes { -wireless(case: "lower") })
+key-action-next-target = PC suivant (puis les hôtes { -wireless(case: "lower") })
 
 ## Alimentation
 
@@ -310,7 +310,8 @@ parse-unknown-setting = réglage inconnu
 
 ## La fenêtre : barre latérale et en-tête
 
-window-title-sim = { -product } (simulé)
+window-title = { -product } { $version }
+window-title-sim = { -product } { $version } (simulé)
 simulated-kvm = KVM simulé
 page-overview = Vue d'ensemble
 page-ports = Ports
@@ -654,6 +655,7 @@ turn-off = Désactiver
 ## Firmware
 
 versions = Versions
+app-version = Cette application
 wireless-module = Module { -wireless(case: "lower") }
 hardware = Matériel
 serial = Numéro de série

@@ -21,6 +21,71 @@ pub const TRAY_ARG: &str = "--tray";
 /// The app's identifier on macOS: its bundle's (`xtask package --macos`) and its launch agent's label.
 pub const BUNDLE_ID: &str = "org.opendynkvm.opendyn-kvm";
 
+/// Marks the menu entry `cargo xtask desktop` writes for a development build, so that only that one is ever removed.
+pub const DEV_MARK: &str = "X-OpenDynKVM-Development=true";
+
+/// Linux: when this is the installed program (under `/usr`), removes the development build's menu entry and icons
+/// (`cargo xtask desktop`) from `$XDG_DATA_HOME`. Named like the package's, they would hide them: the menu would say
+/// "development build" and start `target/debug/opendyn-kvm`. A package can't reach into home folders, so the program
+/// does it on its first start after the install. Returns what it removed.
+pub fn retire_development_entry() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let installed = std::env::current_exe().is_ok_and(|e| replaced_exe(&e).starts_with("/usr/"));
+        let share = std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|d| d.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+        match share {
+            Some(share) if installed => {
+                let removed = retire_in(&share);
+                if !removed.is_empty() {
+                    // Let the desktop notice now (KDE's service cache, the MIME cache elsewhere); in the background.
+                    let apps = share.join("applications");
+                    std::thread::spawn(move || {
+                        for (tool, args) in [
+                            ("kbuildsycoca6", vec![]),
+                            ("kbuildsycoca5", vec![]),
+                            ("update-desktop-database", vec![apps.into_os_string()]),
+                        ] {
+                            let _ = std::process::Command::new(tool)
+                                .args(args)
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                        }
+                    });
+                }
+                removed
+            }
+            _ => Vec::new(),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+
+/// The development entry under `share` and, if it was there, the icons of the same name.
+#[cfg(any(target_os = "linux", test))]
+fn retire_in(share: &Path) -> Vec<std::path::PathBuf> {
+    let entry = share.join("applications/opendyn-kvm.desktop");
+    let ours = std::fs::read_to_string(&entry).is_ok_and(|t| t.lines().any(|l| l.trim() == DEV_MARK));
+    if !ours || std::fs::remove_file(&entry).is_err() {
+        return Vec::new();
+    }
+    let mut removed = vec![entry];
+    let sizes = std::fs::read_dir(share.join("icons/hicolor")).into_iter().flatten().flatten();
+    for size in sizes {
+        for name in ["opendyn-kvm.png", "opendyn-kvm.svg"] {
+            let icon = size.path().join("apps").join(name);
+            if std::fs::remove_file(&icon).is_ok() {
+                removed.push(icon);
+            }
+        }
+    }
+    removed
+}
+
 /// Whether this platform has autostart support here.
 pub const fn supported() -> bool {
     cfg!(any(windows, target_os = "linux", target_os = "macos"))
@@ -294,6 +359,24 @@ mod tests {
         set_in(&dir, false, exe).unwrap();
         assert!(!entry_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_development_entry_is_retired() {
+        let share = std::env::temp_dir().join(format!("odkvmctl-devmenu-{}", std::process::id()));
+        let (apps, icons) = (share.join("applications"), share.join("icons/hicolor/48x48/apps"));
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&icons).unwrap();
+        let entry = apps.join("opendyn-kvm.desktop");
+        // A user's own entry of that name (no mark) stays, and so do the icons.
+        std::fs::write(&entry, "[Desktop Entry]\nName=OpenDynKVM\n").unwrap();
+        std::fs::write(icons.join("opendyn-kvm.png"), b"png").unwrap();
+        assert!(retire_in(&share).is_empty());
+        assert!(entry.exists() && icons.join("opendyn-kvm.png").exists());
+        std::fs::write(&entry, format!("[Desktop Entry]\nName=OpenDynKVM (development build)\n{DEV_MARK}\n")).unwrap();
+        assert_eq!(retire_in(&share), [entry.clone(), icons.join("opendyn-kvm.png")]);
+        assert!(!entry.exists() && !icons.join("opendyn-kvm.png").exists());
+        let _ = std::fs::remove_dir_all(&share);
     }
 
     #[test]

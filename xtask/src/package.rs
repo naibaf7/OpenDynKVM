@@ -33,8 +33,8 @@ use std::{env, fs};
 
 use anyhow::{Context, Result, bail, ensure};
 
-const PACKAGE: &str = "opendyn-kvm";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const PACKAGE: &str = "opendyn-kvm";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const WINDOWS: &str = "x86_64-pc-windows-gnu";
 const MACOS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
 const LINUX: &str = "x86_64-unknown-linux-gnu";
@@ -49,21 +49,21 @@ monitors' inputs along (DDC/CI). Includes the udev rule that gives the logged-in
 monitors.";
 
 fn cargo() -> OsString {
-    env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
+    crate::rustup_cargo()
 }
 
 /// A program on `PATH`.
-fn tool(name: &str) -> Option<PathBuf> {
+pub(crate) fn tool(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-fn run(cmd: &mut Command) -> Result<()> {
+pub(crate) fn run(cmd: &mut Command) -> Result<()> {
     let status = cmd.status().with_context(|| format!("running {cmd:?}"))?;
     ensure!(status.success(), "{cmd:?} failed ({status})");
     Ok(())
 }
 
-fn output(cmd: &mut Command) -> Result<String> {
+pub(crate) fn output(cmd: &mut Command) -> Result<String> {
     let out = cmd.output().with_context(|| format!("running {cmd:?}"))?;
     ensure!(out.status.success(), "{cmd:?} failed: {}", String::from_utf8_lossy(&out.stderr));
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -79,7 +79,7 @@ pub struct Options {
 /// The firmware files every package carries (`cargo xtask dist` makes them; `odkvmctl::firmware` finds them): the
 /// image for updates over a PC port, the Bluetooth module's that follow it (one per chip), and the two UF2s for the boot ROM's
 /// drive.
-const FIRMWARE: [&str; 5] = [
+pub(crate) const FIRMWARE: [&str; 5] = [
     odkvmctl::firmware::UPDATE_BIN,
     odkvmctl::firmware::MODULE_BINS[0],
     odkvmctl::firmware::MODULE_BINS[1],
@@ -381,8 +381,9 @@ fn icon_files(pngs: &[(usize, Vec<u8>)]) -> Vec<(String, &[u8])> {
         .collect()
 }
 
-/// Marks the menu entry `cargo xtask desktop` writes, so that `--remove` only removes its own.
-const DEV_MARK: &str = "X-OpenDynKVM-Development=true";
+/// Marks the menu entry `cargo xtask desktop` writes, so that `--remove`, and the installed program, only remove that
+/// one (`odkvmctl::autostart::retire_development_entry`).
+use odkvmctl::autostart::DEV_MARK;
 
 /// The packages' menu entry, for the development build at `bin`.
 fn dev_entry(template: &str, bin: &Path) -> String {
@@ -438,6 +439,12 @@ pub fn desktop(root: &Path, remove: bool) -> Result<()> {
         }
         println!("{} and the icons in {}", entry.display(), share.join("icons/hicolor").display());
         println!("start opendyn-kvm again to see the icon");
+        if Path::new("/usr/share/applications/opendyn-kvm.desktop").exists() {
+            println!(
+                "note: the {PACKAGE} package is installed too: this entry hides its own, and the installed program \
+                 removes this one when it starts"
+            );
+        }
     }
     // Let the desktop notice now rather than at the next login (KDE's service cache, the MIME cache elsewhere).
     for (tool_name, args) in [

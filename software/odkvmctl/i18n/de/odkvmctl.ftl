@@ -106,10 +106,10 @@ class-hub = Hub
 ## Die Taste am KVM
 
 key-action-none = Nichts
-key-action-toggle-pc = Zum anderen PC wechseln
+key-action-toggle-pc = Zurück zum vorherigen PC
 key-action-next-profile = Nächstes Profil
 key-action-aux2-port = Modus des Anschlusses „Aux 2“ durchschalten
-key-action-next-target = Nächstes Ziel (PCs, dann { -wireless(case: "prefix") }-Hosts)
+key-action-next-target = Nächster PC (dann { -wireless(case: "prefix") }-Hosts)
 
 ## Stromversorgung
 
@@ -307,7 +307,8 @@ parse-unknown-setting = unbekannte Einstellung
 
 ## Das Fenster: Seitenleiste und Kopf
 
-window-title-sim = { -product } (simuliert)
+window-title = { -product } { $version }
+window-title-sim = { -product } { $version } (simuliert)
 simulated-kvm = simulierter KVM
 page-overview = Übersicht
 page-ports = Anschlüsse
@@ -651,6 +652,7 @@ turn-off = Ausschalten
 ## Firmware
 
 versions = Versionen
+app-version = Diese App
 wireless-module = { -wireless(case: "prefix") }-Modul
 hardware = Hardware
 serial = Seriennummer

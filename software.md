@@ -324,7 +324,10 @@ hotkeys also work on a mirrored keyboard.
 - **Key** (`KEY`, GPIO11, MX switch to GND with 100 nF; internal pull-up, so active low): debounced for 10 ms. A press
   shorter than 600 ms (tap) and one held for `long-press-ms` (long press: 1 s by default, 0.8–3 s; it fires while the
   key is still down) do what the settings `key-tap` and `key-long` say (§8.3):
-  toggle the PC (the tap's default), select the next profile in use (the long press's default), cycle the Aux 2 port's
+  the next host (the tap's default since 0.1.77: the rear panel's order PC1, PC3, PC4, PC2, then the Bluetooth hosts
+  that are ready, skipping PCs known to be absent: no 5 V, shut down, or a middle port holding no PC; with every other
+  PC absent all count, `Engine::cycle_target`), back to the PC active before, select the next profile in use (the long
+  press's default), cycle the Aux 2 port's
   mode and routing in the active profile (Auto → passthrough following the active PC → pinned to PC1 → pinned to PC2
   → Auto, in one step: the router flips once), or nothing. For 1.5 s after the active profile changes, the five front
   LEDs count its number from the left: in white for profiles 0–4 (one LED for profile 0), in cyan for 5–7 (one for
@@ -2000,8 +2003,9 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   - *Firmware* lists the module's version (from the diagnostics);
   - the *Keyboard* page shows the next-target hotkey, and the key actions offer `next-target`.
 
-  *Displays* and *Settings → This computer* work without a KVM. Closing the window leaves the tray icon. The tray menu
-  has *Switch to* each PC the board has (PC1–PC4 in the panel's order), then *Switch to* each paired Bluetooth host, *Open* and *Quit*. Its icon is the logo on a
+  *Displays* and *Settings → This computer* work without a KVM. The program's version shows in the window's title
+  ("OpenDynKVM 0.1.77"), greyed out at the top of the tray menu, and as *This app* in *Firmware → Versions*, which is
+  there without a KVM too. Closing the window leaves the tray icon. The tray menu has, below that, *Switch to* each PC the board has (PC1–PC4 in the panel's order), then *Switch to* each paired Bluetooth host, *Open* and *Quit*. Its icon is the logo on a
   tile in the active target's colour: the active PC's, or violet while a host has the input (grey without a KVM, dark
   ink on a light colour). The tooltip names the active PC or host. On Windows the menu is rebuilt when the paired
   hosts change, with fixed item ids, so the one event handler keeps working. Look: `look.rs`; pages: `pages.rs`,

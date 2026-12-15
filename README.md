@@ -10,6 +10,8 @@
 </p>
 
 <h2 align="center">Product page: <a href="https://smartapes.no/opendynkvm/">https://smartapes.no/opendynkvm/</a></h2>
+<h2 align="center">App: <a href="https://opendynkvm.smartapes.no/">https://opendynkvm.smartapes.no/</a></h2>
+<h2 align="center">User manual: <a href="docs/handbook/handbook.pdf">handbook.pdf</a></h2>
 
 # OpenDynKVM
 
@@ -130,7 +132,8 @@ Windows needs no drivers.
 
 ## Using the KVM
 
-- **Switch PCs:** tap the key on the KVM, double-tap Scroll Lock (the default hotkey, invisible to every PC), or
+- **Switch PCs:** tap the key on the KVM (the next PC in the rear panel's order), double-tap Scroll Lock (the default
+  hotkey, invisible to every PC: back to the PC active before), or
   `odkvmctl switch pc1|pc2|pc3|pc4|toggle|next|prev` (toggle: back to the PC active before; next / previous: the rear
   panel's order, PC1, PC3, PC4, PC2). Keys held during a switch are released on the old PC and stay hidden on the new one
   until you let go.
@@ -154,9 +157,10 @@ Windows needs no drivers.
   goes, and `odkvmctl config set profiles 1-8` sets how many are in use. The GUI has them on the Ports page (a tab per
   profile, a row per device with its mode and where its input goes) and in the sidebar. In passthrough the KVM can't see the keyboard, so the hotkey
   doesn't switch there: use the key or the software.
-- **The key's actions:** `odkvmctl config set key-tap|key-long toggle-pc|next-profile|aux2-port|none` and
-  `odkvmctl config set long-press-ms 800-3000` (GUI: Keyboard page). By default a tap switches PCs and a 1 s long
-  press selects the next profile.
+- **The key's actions:** `odkvmctl config set key-tap|key-long next-target|toggle-pc|next-profile|aux2-port|none`
+  and `odkvmctl config set long-press-ms 800-3000` (GUI: Keyboard page). By default a tap selects the next PC (the
+  rear panel's order PC1, PC3, PC4, PC2, then the Bluetooth hosts that are ready) and a 1 s long press the next
+  profile.
 - **Port modes** (`odkvmctl port keyboard|mouse|aux1|aux2 mode <mode>`, which changes the active profile; Aux 1 takes
   every mode but `passthrough`):
 
