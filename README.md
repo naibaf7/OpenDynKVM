@@ -12,6 +12,7 @@
 <h2 align="center">Product page: <a href="https://smartapes.no/opendynkvm/">https://smartapes.no/opendynkvm/</a></h2>
 <h2 align="center">App: <a href="https://opendynkvm.smartapes.no/">https://opendynkvm.smartapes.no/</a></h2>
 <h2 align="center">User manual: <a href="docs/handbook/handbook.pdf">handbook.pdf</a></h2>
+<h2 align="center">Downloads: <a href="https://github.com/naibaf7/OpenDynKVM/releases/latest">latest release</a></h2>
 
 # OpenDynKVM
 
