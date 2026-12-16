@@ -178,6 +178,11 @@ impl Merger {
         (keys, buttons)
     }
 
+    /// The gamepad buttons and d-pad directions (`GamepadInput::dpad` bits) `dev` holds now.
+    pub fn pad_held_by(&self, dev: Device) -> (u32, u8) {
+        self.pads.iter().filter(|(s, _)| s.dev == dev).fold((0, 0), |(b, d), (_, g)| (b | g.buttons, d | g.dpad()))
+    }
+
     fn recompute(&mut self) -> Merged {
         let mut out = Merged::default();
         let keys = self.keys.iter().fold(KeyState::EMPTY, |acc, (_, k)| acc.union(k));

@@ -13,7 +13,7 @@ pub const PAYLOAD_LEN: usize = REPORT_LEN - 2;
 /// The protocol's version. A host and the firmware talk only when theirs are the same: otherwise the host offers the
 /// firmware it came with, and nothing else (`GetInfo` and the `Fw*` requests are all it uses then). Raised with every
 /// change of a message, a config key or a value.
-pub const PROTOCOL_VERSION: u8 = 17;
+pub const PROTOCOL_VERSION: u8 = 18;
 
 /// Vendor usage page and usage of the control interface; hosts discover it by these, not by VID/PID.
 pub const USAGE_PAGE: u16 = 0xFF4B;
@@ -3083,6 +3083,10 @@ pub enum Request {
     /// Field override 0–7 of a device: `Response::Override`.
     GetOverride(Device, u8),
     SetOverride(Device, u8, Option<FieldOverride>),
+    /// A device's base layer: the keymap layer its controls are read on first, 0 for none of its own (software.md
+    /// §4.11; kept with the device, like its calibration): `Response::BaseLayer`.
+    GetBaseLayer(Device),
+    SetBaseLayer(Device, u8),
     /// What a host is offered and took: `Response::Outputs`.
     GetOutputs(Host),
     /// Where the asking PC's own cursor is, in its display arrangement's pixels. With screen hop, the KVM
@@ -3242,6 +3246,8 @@ pub mod req {
     pub const GET_BOX: u8 = 0x37;
     pub const BOX_SELECT: u8 = 0x38;
     pub const BOX_IDENTIFY: u8 = 0x39;
+    pub const GET_BASE_LAYER: u8 = 0x3A;
+    pub const SET_BASE_LAYER: u8 = 0x3B;
     pub const ERROR: u8 = 0xFF;
 }
 
@@ -3318,6 +3324,8 @@ impl Request {
             Request::MonitorDevice(..) => req::MONITOR_DEVICE,
             Request::GetOverride(..) => req::GET_OVERRIDE,
             Request::SetOverride(..) => req::SET_OVERRIDE,
+            Request::GetBaseLayer(_) => req::GET_BASE_LAYER,
+            Request::SetBaseLayer(..) => req::SET_BASE_LAYER,
             Request::GetOutputs(_) => req::GET_OUTPUTS,
             Request::BtPairDevice(_) => req::BT_PAIR_DEVICE,
             Request::BtForgetDevice(_) => req::BT_FORGET_DEVICE,
@@ -3353,6 +3361,7 @@ impl Request {
                 | Request::SetMapSetting(..)
                 | Request::MonitorDevice(_, true)
                 | Request::SetOverride(..)
+                | Request::SetBaseLayer(..)
         )
     }
 
@@ -3472,6 +3481,11 @@ impl Request {
                 w.u8(*n)?;
                 field_override(&mut w, o)?;
             }
+            Request::GetBaseLayer(d) => w.u8(*d as u8)?,
+            Request::SetBaseLayer(d, l) => {
+                w.u8(*d as u8)?;
+                w.u8(*l)?;
+            }
             Request::GetOutputs(h) => w.u8(*h as u8)?,
             Request::BtPasskey(v) => w.u32(*v)?,
             Request::PointerAt([x, y]) => {
@@ -3570,6 +3584,8 @@ impl Request {
             req::MONITOR_DEVICE => Request::MonitorDevice(device(&mut r)?, r.bool()?),
             req::GET_OVERRIDE => Request::GetOverride(device(&mut r)?, r.u8()?),
             req::SET_OVERRIDE => Request::SetOverride(device(&mut r)?, r.u8()?, read_field_override(&mut r)?),
+            req::GET_BASE_LAYER => Request::GetBaseLayer(device(&mut r)?),
+            req::SET_BASE_LAYER => Request::SetBaseLayer(device(&mut r)?, r.u8()?),
             req::GET_OUTPUTS => Request::GetOutputs(r.u8()?.try_into()?),
             req::BT_PAIR_DEVICE => Request::BtPairDevice(r.array()?),
             req::BT_FORGET_DEVICE => Request::BtForgetDevice(r.u8()?),
@@ -3649,6 +3665,7 @@ pub enum Response {
     },
     MapSetting(u16, u32),
     Override(Device, u8, Option<FieldOverride>),
+    BaseLayer(Device, u8),
     /// [`outputs`] bits: what the host is offered, and what it took (a Bluetooth host: the reports it subscribed to;
     /// a PC: everything offered while its link is up).
     Outputs {
@@ -3905,6 +3922,10 @@ impl Response {
                 w.u8(*d as u8)?;
                 w.u8(*n)?;
                 field_override(&mut w, o)?;
+            }
+            Response::BaseLayer(d, l) => {
+                w.u8(*d as u8)?;
+                w.u8(*l)?;
             }
             Response::Outputs { host, offered, taken } => {
                 w.u8(*host as u8)?;
@@ -4331,6 +4352,7 @@ impl DeviceMsg {
             },
             req::GET_MAP_SETTING => Response::MapSetting(r.u16()?, r.u32()?),
             req::GET_OVERRIDE => Response::Override(device(&mut r)?, r.u8()?, read_field_override(&mut r)?),
+            req::GET_BASE_LAYER => Response::BaseLayer(device(&mut r)?, r.u8()?),
             req::GET_OUTPUTS => Response::Outputs { host: r.u8()?.try_into()?, offered: r.u8()?, taken: r.u8()? },
             req::GET_MODULE_LOG => Response::ModuleLog {
                 first: r.u32()?,
@@ -4583,6 +4605,8 @@ mod tests {
                 Some(FieldOverride { iface: 3, report_id: 1, bit: 270, bits: 12, flags: field::SIGNED, target: 0x46 }),
             ),
             Request::SetOverride(Device::Keyboard, 0, None),
+            Request::GetBaseLayer(Device::Aux2),
+            Request::SetBaseLayer(Device::Wireless3, 5),
             Request::GetOutputs(Host::Bt3),
             Request::SetConfig(ConfigValue::ProfileFallback(5, Some(2))),
             Request::SetConfig(ConfigValue::HostLayout(Host::Bt2, 12)),
@@ -4798,6 +4822,7 @@ mod tests {
                 ),
             ),
             (req::GET_OVERRIDE, Response::Override(Device::Mouse, 0, None)),
+            (req::GET_BASE_LAYER, Response::BaseLayer(Device::Aux1, 7)),
             (
                 req::GET_OUTPUTS,
                 Response::Outputs { host: Host::Bt1, offered: 0x1F, taken: outputs::KEYBOARD | outputs::MOUSE },

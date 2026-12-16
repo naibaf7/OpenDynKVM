@@ -314,6 +314,10 @@ there (it tells the KVM where the cursor came to rest). `odkvmctl screens` shows
   word, the Repeat keys, auto shift, Grave Escape and the magic swaps. Macro text is typed as on a US layout. The keymap
   applies to keyboards in `normalized` mode, and the KVM sees what the keyboard sends, so a keyboard's own Fn key
   cannot be remapped. Details: [software.md §4.11](software.md).
+- **A second keyboard or a macro pad as a macro board:** give it a base layer of its own, e.g.
+  `odkvmctl base-layer aux2 5` or *Device layers* on the app's Keymaps page. Its keys are then read on layer 5 first
+  (what is transparent there types as usual) while the main keyboard stays as it is. Put the macros on layer 5 in Vial
+  or the app. The setting stays with the device, on any port.
 
 ## Known issues
 

@@ -229,6 +229,9 @@ impl Overrides {
 
 pub struct Remap {
     phys: PosSet,
+    /// Each position's base layer, taken from its device when it went down ([`Remap::input_with`]): 0, or a layer
+    /// that is on for that position's lookups on top of the shared ones.
+    base: [u8; POSITIONS],
     held: [Option<Held>; SLOTS],
     toggled: u32,
     /// Layers Layer Lock (or a one-shot tap toggle) turned on, also in `toggled`.
@@ -468,6 +471,7 @@ impl Remap {
     pub const fn new() -> Self {
         Self {
             phys: PosSet::EMPTY,
+            base: [0; POSITIONS],
             held: [None; SLOTS],
             toggled: 0,
             locked: 0,
@@ -506,12 +510,23 @@ impl Remap {
 
     /// The controls held down changed.
     pub fn input(&mut self, km: &mut Keymap, phys: &PosSet, now: u32) -> Steps {
+        self.input_with(km, phys, &[], now)
+    }
+
+    /// The controls held down changed; `bases` gives the controls of devices with a base layer of their own (layer,
+    /// the positions such a device holds). A control going down takes the first base layer whose set has it (else 0)
+    /// and keeps it until it comes up: its keycode is looked up with that layer on as well, so a macro pad set to
+    /// layer 5 reads layer 5 first, and what is transparent there falls through to the shared layers below.
+    pub fn input_with(&mut self, km: &mut Keymap, phys: &PosSet, bases: &[(u8, PosSet)], now: u32) -> Steps {
         self.now = now;
         self.steps.clear();
         // Releases first, then presses, each in position order; only what changed (a mouse moving changes nothing).
         let was = self.phys;
         for down in [false, true] {
             for pos in was.changes(phys, down) {
+                if down && let Some(b) = self.base.get_mut(pos as usize) {
+                    *b = bases.iter().find(|(_, set)| set.has(pos)).map_or(0, |(l, _)| *l % LAYERS as u8);
+                }
                 self.combo_event(km, Ev::key(pos, down, now));
             }
         }
@@ -667,7 +682,8 @@ impl Remap {
     }
 
     fn lookup(&self, km: &Keymap, pos: u16) -> u16 {
-        let bits = self.layers(km);
+        let base = self.base.get(pos as usize).copied().unwrap_or(0);
+        let bits = self.layers(km) | if base != 0 { 1u32 << base } else { 0 };
         (0..LAYERS)
             .rev()
             .filter(|l| bits & (1 << l) != 0)

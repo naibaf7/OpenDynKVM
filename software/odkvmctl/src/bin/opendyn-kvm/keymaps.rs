@@ -79,6 +79,7 @@ pub struct Editor {
     /// What was asked of the KVM and not answered yet: a keymap's layer, a device's controls.
     asked_layer: Option<(u8, u8)>,
     asked_pad: Option<Device>,
+    asked_bases: Option<Vec<Device>>,
     /// The other sections (`parts.rs`).
     parts: PartsState,
     /// Learning ends at this time (the window's clock) unless a control is used: it restarts with each one.
@@ -125,6 +126,7 @@ impl Editor {
         self.wizard = None;
         self.asked_layer = None;
         self.asked_pad = None;
+        self.asked_bases = None;
         let mut out = Vec::new();
         if std::mem::take(&mut self.watching) != 0 {
             out.push(UiCmd::Watch(0));
@@ -658,6 +660,7 @@ impl App {
                     ui.label(RichText::new(fl!("map-not-active")).color(ink(ui, WARN)));
                 }
                 self.keymap_header(ui, s);
+                self.device_layers(ui, s);
             });
             ui.add_space(8.0);
             if !layers {
@@ -792,6 +795,47 @@ impl App {
             }
         });
         ui.add_space(8.0);
+    }
+
+    /// Each device's base layer: a macro pad or a second keyboard has its keys read on a layer of its own first
+    /// (software.md §4.11). Shut by default; read when opened and when the devices change.
+    fn device_layers(&mut self, ui: &mut Ui, s: &Snapshot) {
+        let devices = pad_devices(s);
+        if devices.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(fl!("map-device-layers")).id_salt("device-layers").show(ui, |ui| {
+            if self.asked_bases_differ(&devices) {
+                self.keymaps.asked_bases = Some(devices.clone());
+                self.send(UiCmd::LoadBaseLayers(devices.clone()));
+            }
+            note(ui, fl!("map-device-layers-note"));
+            let bases = self.shared.lock().unwrap().base_layers.clone();
+            egui::Grid::new("device-layers-grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                for d in &devices {
+                    ui.label(names::device_title(*d));
+                    let now = bases.iter().find(|(x, _)| x == d).map_or(0, |(_, l)| *l);
+                    let text = |l: u8| match l {
+                        0 => fl!("map-device-layer-none"),
+                        l => fl!("map-device-layer-n", layer = u32::from(l)),
+                    };
+                    let mut pick = now;
+                    egui::ComboBox::from_id_salt(("device-layer", d.index())).selected_text(text(now)).show_ui(ui, |ui| {
+                        for l in 0..kvm_map::LAYERS as u8 {
+                            ui.selectable_value(&mut pick, l, text(l));
+                        }
+                    });
+                    if pick != now {
+                        self.send(UiCmd::SetBaseLayer(*d, pick));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn asked_bases_differ(&self, devices: &[Device]) -> bool {
+        self.keymaps.asked_bases.as_deref() != Some(devices)
     }
 
     /// The keymap, the profiles that use it, the layer, the virtual gamepad.

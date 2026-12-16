@@ -1,9 +1,10 @@
 //! What the KVM keeps per device rather than per profile (hid_mapping.md §8, §9): the calibration of its gamepad
-//! axes and its field overrides (bits of its reports made controls), applied to its reports before they are merged.
+//! axes and its field overrides (bits of its reports made controls), applied to its reports before they are merged,
+//! and its base layer (software.md §4.11: the keymap layer its controls are read on first, for a macro pad).
 //!
 //! A device's identity is a hash: of its VID, PID and serial number on a front port, of its address as a Bluetooth
 //! device. The KVM remembers [`MAX_DEVICES`]; one more takes the place of the one set longest ago. Each is a flash item
-//! of its own ([`ITEM`] + slot): a version, the identity, every axis's [`AxisCal`], then the overrides.
+//! of its own ([`ITEM`] + slot): a version, the identity, every axis's [`AxisCal`], the overrides, the base layer.
 
 use kvm_hid::gamepad::{self, AXES, GamepadInput};
 use kvm_proto::ctrl::{AxisCal, FieldOverride, MAX_OVERRIDES, field};
@@ -11,11 +12,12 @@ use kvm_proto::ctrl::{AxisCal, FieldOverride, MAX_OVERRIDES, field};
 pub const MAX_DEVICES: usize = 16;
 /// Store key of slot 0's item.
 pub const ITEM: u16 = 0x0200;
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const CAL_LEN: usize = 7;
 const OVERRIDE_LEN: usize = 7;
 const OVERRIDES_AT: usize = 5 + AXES * CAL_LEN;
-pub const ITEM_LEN: usize = OVERRIDES_AT + MAX_OVERRIDES * OVERRIDE_LEN;
+const BASE_AT: usize = OVERRIDES_AT + MAX_OVERRIDES * OVERRIDE_LEN;
+pub const ITEM_LEN: usize = BASE_AT + 1;
 
 /// FNV-1a: a device's identity from what names it.
 pub fn identity(parts: &[&[u8]]) -> u32 {
@@ -81,11 +83,13 @@ struct Entry {
     identity: u32,
     axes: [AxisCal; AXES],
     overrides: [Option<FieldOverride>; MAX_OVERRIDES],
+    /// The keymap layer the device's controls are read on first; 0: none of its own.
+    base_layer: u8,
 }
 
 impl Entry {
     const fn new(identity: u32) -> Entry {
-        Entry { identity, axes: [AxisCal::NONE; AXES], overrides: [None; MAX_OVERRIDES] }
+        Entry { identity, axes: [AxisCal::NONE; AXES], overrides: [None; MAX_OVERRIDES], base_layer: 0 }
     }
 }
 
@@ -168,6 +172,34 @@ impl KnownDevices {
             && e.overrides[n] != o
         {
             e.overrides[n] = o;
+            self.dirty |= 1 << s;
+        }
+        true
+    }
+
+    /// Whether any device has a base layer of its own (else the engine needn't look per device).
+    pub fn any_base_layer(&self) -> bool {
+        self.entries.iter().flatten().any(|e| e.base_layer != 0)
+    }
+
+    /// The device's base layer: 0 when it has none of its own.
+    pub fn base_layer(&self, identity: u32) -> u8 {
+        self.slot(identity).and_then(|s| self.entries[s]).map_or(0, |e| e.base_layer)
+    }
+
+    /// Sets the device's base layer (0 removes it); false for a layer past the keymap's last.
+    pub fn set_base_layer(&mut self, identity: u32, layer: u8) -> bool {
+        if layer as usize >= kvm_map::LAYERS || identity == 0 {
+            return false;
+        }
+        if layer == 0 && self.slot(identity).is_none() {
+            return true;
+        }
+        let s = self.slot_for(identity);
+        if let Some(e) = self.entries[s].as_mut()
+            && e.base_layer != layer
+        {
+            e.base_layer = layer;
             self.dirty |= 1 << s;
         }
         true
@@ -267,6 +299,7 @@ impl KnownDevices {
             let b = o.bit.to_le_bytes();
             out[at..at + OVERRIDE_LEN].copy_from_slice(&[o.iface, o.report_id, b[0], b[1], o.bits, o.flags, o.target]);
         }
+        out[BASE_AT] = e.base_layer;
         Some((ITEM + s as u16, ITEM_LEN))
     }
 
@@ -291,7 +324,8 @@ impl KnownDevices {
             }
         }
         let identity = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
-        self.entries[s] = Some(Entry { identity, axes, overrides });
+        let base_layer = d[BASE_AT] % kvm_map::LAYERS as u8;
+        self.entries[s] = Some(Entry { identity, axes, overrides, base_layer });
         self.next = ((s + 1) % MAX_DEVICES) as u8;
     }
 
@@ -378,5 +412,27 @@ mod tests {
         back.restore(key, &buf[..n]);
         assert_eq!((back.get_override(pad, 0), back.get_override(pad, 1)), (Some(contact), Some(x)));
         assert_eq!(field_value(&[0xFF], 4, 4, true), Some(-1));
+    }
+
+    #[test]
+    fn a_base_layer_follows_the_identity_and_round_trips() {
+        let mut k = KnownDevices::new();
+        let pad = identity(&[b"1234", b"5678", b"MACRO"]);
+        assert_eq!(k.base_layer(pad), 0);
+        // Clearing a device the KVM doesn't know takes no slot.
+        assert!(k.set_base_layer(pad, 0) && !k.is_dirty());
+        assert!(!k.set_base_layer(pad, kvm_map::LAYERS as u8));
+        assert!(k.set_base_layer(pad, 5));
+        assert_eq!(k.base_layer(pad), 5);
+        let mut buf = [0u8; ITEM_LEN];
+        let (key, n) = k.take_dirty(&mut buf).unwrap();
+        let mut back = KnownDevices::new();
+        back.restore(key, &buf[..n]);
+        assert_eq!(back.base_layer(pad), 5);
+        // An item of the version before (no base layer) is ignored.
+        buf[0] = VERSION - 1;
+        let mut old = KnownDevices::new();
+        old.restore(key, &buf[..n]);
+        assert_eq!(old.base_layer(pad), 0);
     }
 }

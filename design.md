@@ -272,6 +272,9 @@ is active. The modes and routings of every device are a profile, and the key on 
   QMK-style keymap on the keyboard state it already parses: 8 layers, mod-tap and layer-tap, one-shot keys, media and
   mouse keys, 16 macros, tap dances, combos, key overrides, caps word, the repeat keys and auto shift. One keymap
   serves every PC; it applies to keyboards in Normalized mode.
+  - **A base layer per device:** a device set to layer n has its keys and buttons read on layer n first, and what is
+    transparent there falls through to the shared layers. A second keyboard or a macro pad on its own layer is a macro
+    board; the main keyboard stays as it is. Kept with the device, as its calibration is.
   - The "matrix" is the HID keyboard page (one position per usage), so the KVM sees what the keyboard sends: its own
     Fn key stays invisible.
   - Vial talks to a raw HID interface of its own, which takes one IN endpoint. The setting is **Off** (default),

@@ -14,6 +14,7 @@
 //! - [`bonds`]: the four host slots in the last two sectors of the flash, the four device slots in the two before,
 //!   which the RP2354B's image never reaches.
 //! - [`radio`]: the controller as the stack's HCI.
+//! - [`romout`]: the ROM's printf (the controller's own lines) into the log.
 //! - [`stall`]: a report that doesn't go out for long restarts the module.
 //!
 //! IO9 (the BOOT strap) is on the RP2354B's TX line: it is never driven here. IO3 carries a plain-text log (UART1 TX,
@@ -30,6 +31,7 @@ mod devices;
 mod link;
 mod log;
 mod radio;
+mod romout;
 mod stall;
 
 use embassy_executor::Spawner;
@@ -145,6 +147,9 @@ async fn main(spawner: Spawner) {
         log::line(format_args!("the last run ended in a panic: {text}"));
     }
     log::stack_lines();
+    // The controller's own lines (an assert's place among them) into the log, the last run's first.
+    romout::hook();
+    spawner.spawn(romout::run().expect("ROM output task"));
 
     // The link: UART0 on the KVM's board, or the chip's USB serial port on a front port (software.md §4.13).
     // It runs one interrupt level above the Bluetooth side: pairing's P-256 maths and a bond being written can

@@ -2607,9 +2607,34 @@ impl Engine {
         self.apply_axes(&ax);
         self.axis_buttons = ax.buttons;
         let pos = self.positions(keys);
-        let steps = self.vial.remap.input(&mut self.vial.keymap, &pos, self.now);
+        let bases = self.base_positions();
+        let steps = self.vial.remap.input_with(&mut self.vial.keymap, &pos, &bases, self.now);
         self.apply_steps(&steps, keys);
         self.note_keymap_changes();
+    }
+
+    /// The controls held by devices with a base layer of their own (`KnownDevices::base_layer`), for the keymap
+    /// engine: a macro pad's keys read on its layer first. Empty, and nothing worked out, while no device has one.
+    fn base_positions(&self) -> Vec<(u8, kvm_map::PosSet), { ctrl::DEVICES }> {
+        use kvm_map::pos;
+        let mut out = Vec::new();
+        if !self.cal.any_base_layer() {
+            return out;
+        }
+        for d in (0..ctrl::DEVICES).filter_map(Device::from_index).filter(|d| self.norm.has(*d)) {
+            let layer = self.identity(d).map_or(0, |id| self.cal.base_layer(id));
+            if layer == 0 {
+                continue;
+            }
+            let (keys, buttons) = self.norm.held_by(d);
+            let (pad_buttons, dpad) = self.norm.pad_held_by(d);
+            let mut p = kvm_map::PosSet::from_keys(&keys);
+            p.add_mask(pos::MOUSE, buttons as u32, pos::MOUSE_BUTTONS);
+            p.add_mask(pos::PAD, pad_buttons, pos::PAD_BUTTONS);
+            p.add_mask(pos::HAT, dpad as u32, 4);
+            let _ = out.push((layer, p));
+        }
+        out
     }
 
     /// Every control of the normalized devices held down now, as keymap positions (`kvm_map::pos`).
@@ -3774,7 +3799,8 @@ impl Engine {
                 if ax.buttons != self.axis_buttons {
                     self.axis_buttons = ax.buttons;
                     let pos = self.positions(&keys);
-                    let steps = self.vial.remap.input(&mut self.vial.keymap, &pos, now);
+                    let bases = self.base_positions();
+                    let steps = self.vial.remap.input_with(&mut self.vial.keymap, &pos, &bases, now);
                     self.apply_steps(&steps, &keys);
                 }
             }
@@ -4564,6 +4590,18 @@ impl Engine {
             Request::SetOverride(d, n, o) => {
                 let id = self.identity(*d).ok_or(ErrorCode::NoDevice)?;
                 if !self.cal.set_override(id, *n as usize, *o) {
+                    return Err(ErrorCode::InvalidValue);
+                }
+                self.dirty_since = Some(self.now);
+                Response::Ok
+            }
+            Request::GetBaseLayer(d) => {
+                let id = self.identity(*d).ok_or(ErrorCode::NoDevice)?;
+                Response::BaseLayer(*d, self.cal.base_layer(id))
+            }
+            Request::SetBaseLayer(d, layer) => {
+                let id = self.identity(*d).ok_or(ErrorCode::NoDevice)?;
+                if !self.cal.set_base_layer(id, *layer) {
                     return Err(ErrorCode::InvalidValue);
                 }
                 self.dirty_since = Some(self.now);
@@ -5479,6 +5517,45 @@ mod tests {
         assert!(e.presentation().vial.is_some());
         e.set_config(ConfigValue::Vial(VialMode::Off), Origin::Software).unwrap();
         assert!(e.presentation().vial.is_none());
+    }
+
+    #[test]
+    fn a_second_keyboard_with_a_base_layer_is_a_macro_pad() {
+        const F13: u8 = 0x68;
+        let mut e = engine();
+        e.set_config(ConfigValue::ProfileKeymap(0, Some(0)), Origin::Software).unwrap();
+        e.port_attached(Port::Keyboard, &keyboard_and_mouse());
+        let mut pad = keyboard_and_mouse();
+        pad.device.pid = 0x9999;
+        e.port_attached(Port::Aux2, &pad);
+        // Keymaps run on normalized devices only (Auto would mirror this one).
+        e.set_config(ConfigValue::Mode(Device::Aux2, PortMode::Normalized), Origin::Software).unwrap();
+        drain(&mut e);
+        // Layer 5: A is F13. The pad on Aux 2 reads layer 5 first; the main keyboard doesn't.
+        let codes = Vec::from_slice(&[F13 as u16]).unwrap();
+        assert_eq!(ask(&mut e, Request::SetKeycodes { keymap: 0, layer: 5, first: 0x04, codes }), Response::Ok);
+        assert_eq!(ask(&mut e, Request::GetBaseLayer(Device::Aux2)), Response::BaseLayer(Device::Aux2, 0));
+        assert_eq!(ask(&mut e, Request::SetBaseLayer(Device::Aux2, 5)), Response::Ok);
+        assert_eq!(ask(&mut e, Request::GetBaseLayer(Device::Aux2)), Response::BaseLayer(Device::Aux2, 5));
+        assert_eq!(ask(&mut e, Request::SetBaseLayer(Device::Aux2, 8)), Response::Error(ErrorCode::InvalidValue));
+        assert_eq!(ask(&mut e, Request::GetBaseLayer(Device::Aux1)), Response::Error(ErrorCode::NoDevice));
+        drain(&mut e);
+        let typed = |e: &mut Engine, port: Port, t: u32| -> (bool, bool) {
+            e.device_report(port, 0, &[0, 0, 0x04, 0, 0, 0, 0, 0], t);
+            let r = reports(&drain(e));
+            let nkro = &r.iter().rev().find(|(_, _, d)| d.first() == Some(&normalized::NKRO_ID)).unwrap().2;
+            let has = |u: u8| nkro[2 + u as usize / 8] & (1 << (u % 8)) != 0;
+            let got = (has(0x04), has(F13));
+            e.device_report(port, 0, &[0; 8], t + 20);
+            drain(e);
+            got
+        };
+        assert_eq!(typed(&mut e, Port::Aux2, 100), (false, true), "the pad's A is F13");
+        assert_eq!(typed(&mut e, Port::Keyboard, 200), (true, false), "the keyboard's A stays A");
+        // Kept with the device: the next save writes its item.
+        assert!(e.cal.is_dirty());
+        assert_eq!(ask(&mut e, Request::SetBaseLayer(Device::Aux2, 0)), Response::Ok);
+        assert_eq!(typed(&mut e, Port::Aux2, 300), (true, false), "without its base layer, A again");
     }
 
     #[test]

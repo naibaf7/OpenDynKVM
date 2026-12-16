@@ -83,6 +83,13 @@ enum Cmd {
         #[arg(default_value_t = 20)]
         seconds: u32,
     },
+    #[command(about = fl!("cli-base-layer"))]
+    BaseLayer {
+        #[arg(help = fl!("cli-calibrate-device"))]
+        device: String,
+        #[arg(help = fl!("cli-base-layer-layer"))]
+        layer: Option<u8>,
+    },
     #[command(about = fl!("cli-field"))]
     Field {
         #[arg(help = fl!("cli-calibrate-device"))]
@@ -1625,6 +1632,25 @@ fn monitor(c: &mut Client, device: &str, seconds: u32) -> Result<()> {
 }
 
 /// `odkvmctl field <device> …`: the bits of its reports made controls (hid_mapping.md §9).
+/// `odkvmctl base-layer <device> [layer]`: the keymap layer the device's controls are read on first (software.md
+/// §4.11), shown, or set (0: none of its own).
+fn base_layer(c: &mut Client, device: &str, layer: Option<u8>) -> Result<()> {
+    let d = parse_device(device)?;
+    if let Some(l) = layer {
+        if l as usize >= kvm_map::LAYERS {
+            let last = kvm_map::LAYERS as u64 - 1;
+            anyhow::bail!(fl!("cli-base-layer-bad", value = l, last = last));
+        }
+        c.set_base_layer(d, l)?;
+    }
+    let device = names::device_title(d);
+    match c.base_layer(d)? {
+        0 => println!("{}", fl!("cli-base-layer-none", device = device)),
+        l => println!("{}", fl!("cli-base-layer-show", device = device, layer = l)),
+    }
+    Ok(())
+}
+
 fn field(c: &mut Client, device: &str, action: FieldAction) -> Result<()> {
     use kvm_proto::ctrl::{FieldOverride, MAX_OVERRIDES, field};
     let d = parse_device(device)?;
@@ -2540,6 +2566,7 @@ fn main() -> Result<()> {
         Cmd::Calibrate { device, action } => calibrate(&mut c, &device, action.unwrap_or(CalAction::Show))?,
         Cmd::Monitor { device, seconds } => monitor(&mut c, &device, seconds)?,
         Cmd::Field { device, action } => field(&mut c, &device, action.unwrap_or(FieldAction::List))?,
+        Cmd::BaseLayer { device, layer } => base_layer(&mut c, &device, layer)?,
         Cmd::Outputs => outputs(&mut c)?,
         Cmd::Layout { host, layout } => layout_cmd(&mut c, host.as_deref(), layout.as_deref())?,
         Cmd::Device { action } => {

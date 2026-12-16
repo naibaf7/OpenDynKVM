@@ -29,12 +29,21 @@ struct Rig {
     held: StdVec<u8>,
     /// Controls past the keyboard held down.
     controls: StdVec<u16>,
+    /// Devices with a base layer of their own: the layer, the keys such a device holds.
+    bases: StdVec<(u8, crate::PosSet)>,
     log: StdVec<Step>,
 }
 
 impl Rig {
     fn new() -> Self {
-        Rig { km: Keymap::new(), r: Remap::new(), held: StdVec::new(), controls: StdVec::new(), log: StdVec::new() }
+        Rig {
+            km: Keymap::new(),
+            r: Remap::new(),
+            held: StdVec::new(),
+            controls: StdVec::new(),
+            bases: StdVec::new(),
+            log: StdVec::new(),
+        }
     }
     fn control(&mut self, p: u16, down: bool, t: u32) {
         self.controls.retain(|c| *c != p);
@@ -61,8 +70,15 @@ impl Rig {
         for c in &self.controls {
             p.set(*c, true);
         }
-        let s = self.r.input(&mut self.km, &p, t);
+        let s = self.r.input_with(&mut self.km, &p, &self.bases, t);
         self.log.extend(s);
+    }
+    /// The device holding `k` has base layer `layer` (0: none): from the next input on.
+    fn from_device(&mut self, k: u8, layer: u8) {
+        self.bases.clear();
+        if layer != 0 {
+            self.bases.push((layer, crate::PosSet::from_keys(&keys(&[k]))));
+        }
     }
     fn tick(&mut self, t: u32) {
         let s = self.r.tick(&mut self.km, t);
@@ -158,6 +174,38 @@ fn remap_and_momentary_layer() {
     t.up(RALT, 4);
     t.up(A, 5);
     assert_eq!(t.take(), [(vec![], 0), (vec![LEFT], 0), (vec![], 0)]);
+}
+
+#[test]
+fn a_devices_base_layer_reads_its_keys_there_first() {
+    const F13: u8 = 0x68;
+    let mut t = Rig::new();
+    t.km.set(5, A as usize, F13 as u16); // the macro pad's layer: A is F13, B stays transparent
+    t.km.set(0, RALT as usize, 0x5221); // MO(1)
+    t.km.set(1, A as usize, 0x0050); // layer 1: A → Left arrow
+    // The pad (base layer 5) presses A: F13. Its B falls through to layer 0.
+    t.from_device(A, 5);
+    t.tap(A, 0);
+    t.from_device(B, 5);
+    t.tap(B, 10);
+    assert_eq!(t.take(), [(vec![F13], 0), (vec![], 0), (vec![B], 0), (vec![], 0)]);
+    // The main keyboard (no base layer) presses A: A, and with MO(1) held the arrow; the pad's A stays F13 (5 > 1).
+    t.from_device(A, 0);
+    t.tap(A, 20);
+    t.down(RALT, 30);
+    t.tap(A, 31);
+    t.from_device(A, 5);
+    t.tap(A, 40);
+    t.up(RALT, 50);
+    assert_eq!(
+        t.take(),
+        [(vec![A], 0), (vec![], 0), (vec![LEFT], 0), (vec![], 0), (vec![F13], 0), (vec![], 0)]
+    );
+    // A key keeps the layer it went down with: the pad's A held, the bases gone, released: F13 comes up.
+    t.down(A, 60);
+    t.from_device(A, 0);
+    t.up(A, 70);
+    assert_eq!(t.take(), [(vec![F13], 0), (vec![], 0)]);
 }
 
 #[test]

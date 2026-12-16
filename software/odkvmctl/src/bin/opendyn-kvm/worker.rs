@@ -78,6 +78,9 @@ pub enum UiCmd {
     /// A device's controls and its gamepad axes' calibration (`Shared::pad`), and setting one.
     LoadDevice(kvm_proto::ctrl::Device),
     SetCalibration(kvm_proto::ctrl::Device, u8, kvm_proto::ctrl::AxisCal),
+    /// These devices' base layers (`Shared::base_layers`), and setting one (0: none).
+    LoadBaseLayers(Vec<kvm_proto::ctrl::Device>),
+    SetBaseLayer(kvm_proto::ctrl::Device, u8),
     /// The keymaps' shared parts (`Shared::parts`): every tap dance, combo, key override and alternate repeat key, the
     /// macros, the QMK settings; and setting one.
     LoadParts,
@@ -202,6 +205,8 @@ pub struct Shared {
     /// The mapping editor: the layer shown, and the device its gamepad view shows.
     pub keymap: Option<KeymapLayer>,
     pub pad: Option<Result<DeviceView, String>>,
+    /// Each device's base layer, as the KVM has it (a device it knows nothing of yet: none).
+    pub base_layers: Vec<(kvm_proto::ctrl::Device, u8)>,
     pub parts: Option<MapParts>,
     pub monitor: Option<MonitorView>,
     /// Each host, what it is offered and what it took (`ctrl::outputs` bits).
@@ -860,6 +865,29 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
             shared.lock().unwrap().outputs = out;
             Ok(())
         }
+        UiCmd::LoadBaseLayers(devices) => {
+            let mut out = Vec::new();
+            for d in devices {
+                match c.base_layer(d).await {
+                    Ok(l) => out.push((d, l)),
+                    Err(e) if c.lost(&e) => return Err(e),
+                    // No identity yet: no layer of its own.
+                    Err(_) => out.push((d, 0)),
+                }
+            }
+            shared.lock().unwrap().base_layers = out;
+            wake();
+            Ok(())
+        }
+        UiCmd::SetBaseLayer(d, l) => {
+            c.set_base_layer(d, l).await?;
+            let mut sh = shared.lock().unwrap();
+            match sh.base_layers.iter_mut().find(|(x, _)| *x == d) {
+                Some(slot) => slot.1 = l,
+                None => sh.base_layers.push((d, l)),
+            }
+            Ok(())
+        }
         UiCmd::SetCalibration(d, a, cal) => {
             c.set_calibration(d, a, cal).await?;
             if let Some(Ok(v)) = shared.lock().unwrap().pad.as_mut().filter(|v| v.as_ref().is_ok_and(|v| v.device == d))
@@ -1016,6 +1044,8 @@ async fn command(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake
             | UiCmd::Watch(_)
             | UiCmd::LoadDevice(_)
             | UiCmd::SetCalibration(..)
+            | UiCmd::LoadBaseLayers(_)
+            | UiCmd::SetBaseLayer(..)
             | UiCmd::LoadParts
             | UiCmd::SetEntry(..)
             | UiCmd::SetMacros(..)

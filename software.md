@@ -640,6 +640,14 @@ only serve the interfaces. Since 0.1.51; before, the keymap was the keyboard's o
   PID and serial number on a front port, of the address of a Bluetooth device), 16 devices, one taking the place of
   the one set longest ago. Per axis: minimum, centre and maximum (the measured range onto the full one) and a deadzone
   around the centre, in 256ths; a trigger has no centre. Applied to the device's reports before they are merged.
+- **A base layer per device** (0.1.78, protocol 18): kept with the device's identity as its calibration is, 0 (none) or
+  layer 1–7. The devices are merged as before, but the engine (`Remap::input_with`) is told which positions each
+  device with a base layer holds (`Engine::base_positions`, from `Merger::held_by` and `pad_held_by`); a position
+  pressed from such a device is looked up with that layer added to the active ones, so it reads that layer first and
+  what is transparent there falls through as usual. The layer is fixed at the press, as the action is. Layer keys,
+  tap-hold and the rest stay shared, so a layer switched on from the main keyboard still sits above it. One control
+  held on two devices at once is one position: the first press decides. So a macro pad or a second keyboard does what
+  its layer says while the main keyboard stays as it is. Only Normalized devices go through the keymap.
 - **The KVM's actions** (0x7E0C–0x7E1F, `KVM_ACTION`, milestone 4): the hotkey list's actions as keycodes, in its
   order (the other PC, next and previous host, PC1, PC2, Bluetooth hosts 1–4, next and previous profile, profiles 0–7,
   the Aux 2 port's mode), so a mouse or gamepad button switches the PC as a hotkey does. They fill QMK's keyboard
@@ -719,8 +727,8 @@ The keyboard part, and the Vial app's view of it:
 - **Storage** (`keymap.rs`, `kvm_core::store`): keymap k's layer n at 0x0110 + 8k + n (version 2: the keycode of
   every position, 625 bytes; the keyboard-only layers of before 0.1.51 are not read), keymap k's axis rules at 0x0130 +
   k (673 bytes), the macros (0x0101), the settings (0x0100, 47 bytes), one item per kind of dynamic entry in Vial's own
-  layout (0x0102–0x0105, 321 bytes each, 193 for the alternate repeat keys), and each device's calibration at 0x0200 +
-  slot (`kvm-core::calibration`, 75 bytes).
+  layout (0x0102–0x0105, 321 bytes each, 193 for the alternate repeat keys), and each known device at 0x0200 + slot
+  (`kvm-core::known`, version 3, 132 bytes: its identity, calibration, field overrides and base layer).
 - **Interface:** usage page 0xFF60 / usage 0x61, 32-byte reports, IN endpoint only (EP7): the requests arrive as
   SET_REPORT on a `LOCAL_HID` interface, which the AT32F405 already forwards, so its firmware is unchanged. The serial
   number gets Vial's marker `vial:f64c2b3c` (also in identity mode, appended to the cloned serial).
@@ -929,7 +937,11 @@ dropped. Each connection has a task of its own and holds its slot from the momen
   Update Complete` says that the host's link layer doesn't know the request (`UNSUPPORTED_REMOTE_FEATURE`), after
   trouble-host has returned: its own fallback to L2CAP never ran, and such a host stayed on its own interval (a
   Windows handheld, 2026-12-09: the pointer stuttered). The vendored trouble-host passes that event on
-  (`ConnectionParamsFailed`, "OpenDynKVM:"), and the connection asks over L2CAP from then on (`ble::Asking`). Each
+  (`ConnectionParamsFailed`, "OpenDynKVM:"), and the connection asks over L2CAP from then on (`ble::Asking`). The
+  ESP32-C3 asks over L2CAP only (since 0.1.79): its controller's link-layer request asserted right after a phone's
+  pairing ("BLE assert llc_con_upd.c 299, param 00000004 00000003", 2026-12-16), the module restarted and the phone
+  never connected. On both chips the controller's own ROM output (its asserts' place) goes into the module's log
+  (`romout`), and a restart says what the last run printed ("before the restart, the controller printed"). Each
   host's interval goes into the log and its state from the connection on, the host's own choice first ("0.00 ms"
   before 0.1.69 for a host that never took a request).
 - **The controller's buffers are one pool.** trouble-host sends every connection's packets through one queue, in
@@ -1674,6 +1686,7 @@ yet); events use request id 0.
 | 0x36 `GetPc` | a PC (1–4): its link, the speed the PC runs the KVM at, what it advertises on CC, VBUS, link errors, its AT32F405's firmware, what the KVM found on a middle port, sink gate held, the KVM runs from it, remote wakeup; `NoDevice` for a PC the board doesn't have |
 | 0x37 `GetBox` | entry n of the LINK devices on the KVM's chains (a middle port, a front port): where (port, hop), UID, kind, firmware, hardware revision, whether it speaks this protocol, and a video switch's input, inputs with HPD, monitor and EDID; none past the last |
 | 0x38 `BoxSelect` / 0x39 `BoxIdentify` | a box by its entry: put its video switch on input n now, or on none, retraining as its settings say, until the next switch (`Locked` where switching from software isn't allowed); blink its LED for n seconds |
+| 0x3A `GetBaseLayer` / 0x3B `SetBaseLayer` | a device and its base layer (0: none, 1–7); kept with the device's identity (§4.11), `NoDevice` while nothing is there, `Set` is a configuration change |
 | 0x28 `GetCalibration` / 0x29 `SetCalibration` | a device and its gamepad axis 0–9: minimum, centre, maximum (i16) and deadzone (256ths); kept with the device's identity, `Set` is a configuration change |
 
 | Event | Body |
@@ -1845,6 +1858,8 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     its limits, then let go: the range seen and where it rests become the calibration), `calibrate <device> set
     <axis> <min> <centre> <max> [<deadzone>]`, `calibrate <device> reset`; a device is `keyboard`, `mouse`, `aux1`,
     `aux2` or `wireless1`–`4`, the calibration is kept with the device that is there (§4.11);
+  - `odkvmctl base-layer <device> [<layer>]`: the device's base layer, shown or set (0 none, 1–7), kept with the
+    device that is there (§4.11);
   - `odkvmctl config get [<name>]`, `config set <name> <value>`, `config save`, `config reset`. Turning
     `software-switching` or `software-config` off prints what stops working and, on a terminal, asks y/N; turning one
     on asks the KVM and waits for its key (`Client::allow_software`);
@@ -1947,7 +1962,8 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     on the device (meanwhile the controls reach no host); then its action from a list grouped by kind (mouse,
     gamepad, layers, media and system), typed as on the CLI, or *Press what it should do*: the next control pressed
     gives its own keycode. The axis rules of the layer in a table, each axis's live value beside it. The profiles
-    using the keymap (checkboxes), the virtual gamepad (off, HID, XInput), the gamepad drawn in its device's style
+    using the keymap (checkboxes), *Device layers* (each device's base layer, read when opened), the virtual gamepad
+    (off, HID, XInput), the gamepad drawn in its device's style
     (offset sticks and lettered buttons for an XInput pad, sticks side by side with shapes, Share, Options, Mute and
     a touch pad for a symmetric one, buttons by number for any other; *Drawn as* changes it, kept on this computer by
     the device's identity), and for a gamepad its calibration: a

@@ -96,6 +96,7 @@ fn only_reads(req: &Request) -> bool {
             | Request::GetMacros(_)
             | Request::GetMapSetting(_)
             | Request::GetOverride(..)
+            | Request::GetBaseLayer(_)
             | Request::GetOutputs(_)
     )
 }
@@ -1273,6 +1274,19 @@ impl Client {
 
     pub async fn set_field_override(&mut self, d: Device, n: u8, o: Option<FieldOverride>) -> Result<()> {
         self.ok(Request::SetOverride(d, n, o)).await
+    }
+
+    /// A device's base layer: the keymap layer its controls are read on first, 0 for none of its own.
+    pub async fn base_layer(&mut self, d: Device) -> Result<u8> {
+        self.expect(Request::GetBaseLayer(d), |r| match r {
+            Response::BaseLayer(_, l) => Some(l),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn set_base_layer(&mut self, d: Device, layer: u8) -> Result<()> {
+        self.ok(Request::SetBaseLayer(d, layer)).await
     }
 
     /// What host `h` is offered and took (`ctrl::outputs` bits).

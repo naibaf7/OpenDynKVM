@@ -629,6 +629,10 @@ type Conn = GattConnection<'static, 'static, DefaultPacketPool>;
 /// `LE Connection Update Complete` says the host didn't know it (`UNSUPPORTED_REMOTE_FEATURE`): trouble-host's own
 /// fallback to L2CAP never ran, and the host stayed on its own interval (a Windows handheld, 2026-12-09: the pointer
 /// stuttered). The ESP32-C3's controller refuses at once, and trouble-host falls back itself.
+///
+/// On the ESP32-C3 always over L2CAP: its controller's link-layer request asserted with a phone that took it
+/// ("BLE assert llc_con_upd.c 299, param 00000004 00000003", 2026-12-16), right after the pairing, and the module
+/// restarted. Over L2CAP the host's side runs the update, and the C3's controller only follows it.
 struct Asking {
     l2cap: bool,
     /// What was asked last, to ask again over L2CAP.
@@ -637,7 +641,7 @@ struct Asking {
 
 impl Asking {
     fn new() -> Self {
-        Self { l2cap: false, last: params(false) }
+        Self { l2cap: cfg!(target_arch = "riscv32"), last: params(false) }
     }
 
     async fn ask(&mut self, stack: &St, conn: &Conn, selected: bool) {
@@ -839,6 +843,12 @@ async fn connection(
                 }
                 GattConnectionEvent::ConnectionParamsUpdated { conn_interval, peripheral_latency, .. } => {
                     note_interval(host, slot, conn_interval, peripheral_latency, "");
+                }
+                GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
+                    log::line(format_args!("host {host}: PHY tx {tx_phy:?}, rx {rx_phy:?}"));
+                }
+                GattConnectionEvent::DataLengthUpdated { max_tx_octets, max_rx_octets, .. } => {
+                    log::line(format_args!("host {host}: data length tx {max_tx_octets}, rx {max_rx_octets} bytes"));
                 }
                 GattConnectionEvent::ConnectionParamsFailed { status } => {
                     // Once over L2CAP, which every LE central takes; from then on always that way (`Asking`).
