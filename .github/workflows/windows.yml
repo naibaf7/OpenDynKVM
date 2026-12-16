@@ -5,6 +5,11 @@ name: Windows
 
 on:
   workflow_dispatch:
+    inputs:
+      ssh:
+        description: "On failure, wait for an SSH session (tmate, your GitHub SSH keys only), up to 30 min"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,3 +36,11 @@ jobs:
             target/release/odkvmctl.exe
             target/release/opendyn-kvm.exe
           retention-days: 14
+      # Opt-in (Run workflow → *ssh*): a tmate session that only the GitHub account that started the run
+      # can join, with its SSH keys; the log shows the ssh command. `touch continue` in the session (or 30 min) ends it.
+      - name: On failure, SSH onto the runner
+        if: failure() && inputs.ssh
+        uses: mxschmitt/action-tmate@v3
+        timeout-minutes: 30
+        with:
+          limit-access-to-actor: true
