@@ -112,10 +112,10 @@ mod usb_side {
             }
             self.scanned = Some(Instant::now());
             if self.api.is_none() {
-                self.api = hidapi::HidApi::new().ok();
+                self.api = crate::transport::hid_api().ok();
             }
             let Some(api) = self.api.as_mut() else { return false };
-            if api.refresh_devices().is_err() {
+            if crate::transport::hid_refresh(api).is_err() {
                 return false;
             }
             let found: Vec<CString> = api

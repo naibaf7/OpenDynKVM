@@ -81,10 +81,53 @@ pub fn find() -> Result<Vec<Found>, String> {
     Ok(found)
 }
 
+/// Held by every hidapi enumeration ([`hid_api`], [`hid_refresh`]): hidapi's macOS backend shares one device manager
+/// between all its contexts, which two threads must not enumerate on at once.
+#[cfg(not(target_arch = "wasm32"))]
+static HID_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A hidapi context with the devices plugged in now; every one in this program comes from here.
+///
+/// On macOS hidapi schedules its device manager, for good, on the run loop of the thread that makes the first
+/// context. Once that thread ends its run loop is freed, and the next enumeration on any thread traps
+/// (`CFRunLoopAddSource` on the freed loop): seen on GitHub's Mac, where the tests' workers come and go, and possible
+/// in the program with the cursor placer's thread. So the first context is made on a thread of its own that never
+/// ends.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn hid_api() -> Result<hidapi::HidApi, String> {
+    let _held = HID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "macos")]
+    {
+        static HOME: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        HOME.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("hidapi".into())
+                .spawn(move || {
+                    let _ = tx.send(hidapi::HidApi::new().map(drop).map_err(|e| e.to_string()));
+                    loop {
+                        std::thread::park();
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            rx.recv().map_err(|e| e.to_string())?
+        })
+        .clone()?;
+    }
+    hidapi::HidApi::new().map_err(|e| e.to_string())
+}
+
+/// `api`'s device list made afresh, under the same lock as [`hid_api`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn hid_refresh(api: &mut hidapi::HidApi) -> Result<(), String> {
+    let _held = HID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    api.refresh_devices().map_err(|e| e.to_string())
+}
+
 /// The KVM control interfaces on USB.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn find_hid() -> Result<Vec<Found>, String> {
-    let api = hidapi::HidApi::new().map_err(|e| e.to_string())?;
+    let api = hid_api()?;
     Ok(api
         .device_list()
         .filter(|d| d.usage_page() == USAGE_PAGE && d.usage() == USAGE)
@@ -129,7 +172,7 @@ pub struct HidTransport {
 #[cfg(not(target_arch = "wasm32"))]
 impl HidTransport {
     pub fn open(f: &Found) -> Result<Self, String> {
-        let api = hidapi::HidApi::new().map_err(|e| e.to_string())?;
+        let api = hid_api()?;
         let dev = api.open_path(&f.path).map_err(|e| {
             if cfg!(target_os = "linux") { crate::fl!("hid-open-linux", error = e.to_string()) } else { e.to_string() }
         })?;
