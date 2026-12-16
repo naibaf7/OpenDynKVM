@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       ssh:
-        description: "On failure, wait for an SSH session (tmate, your GitHub SSH keys only), up to 30 min"
+        description: "On failure, wait for an SSH session (upterm, your GitHub SSH keys only)"
         type: boolean
         default: false
 
@@ -36,11 +36,15 @@ jobs:
           name: opendyn-kvm-linux-x86_64
           path: opendyn-kvm-linux-x86_64.tar.gz
           retention-days: 14
-      # Opt-in (Run workflow → *ssh*): a tmate session that only the GitHub account that started the run
-      # can join, with its SSH keys; the log shows the ssh command. `touch continue` in the session (or 30 min) ends it.
+      # Opt-in (Run workflow → *ssh*): an upterm session that only the GitHub account that started the run can join,
+      # with its SSH keys (full access: commands, file copies, VS Code's Remote-SSH); the log shows the ssh command.
+      # Nobody joining within 15 min, `cd $GITHUB_WORKSPACE && touch continue` in the session, or 60 min ends it.
+      # (tmate's action was switched off upstream on 2026-12-11.)
       - name: On failure, SSH onto the runner
         if: failure() && inputs.ssh
-        uses: mxschmitt/action-tmate@v3
-        timeout-minutes: 30
+        uses: owenthereal/action-upterm@v2
+        timeout-minutes: 60
         with:
           limit-access-to-actor: true
+          full-access: true
+          wait-timeout-minutes: 15
