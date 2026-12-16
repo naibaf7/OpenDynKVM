@@ -1,0 +1,33 @@
+# The host software on Linux (software.md §10), started by hand only (Actions → Linux → Run workflow): the unit tests
+# and a release build of odkvmctl and opendyn-kvm, kept as the run's artifact. That build needs the runner's glibc;
+# the .deb and .rpm (Debian 12's glibc) still come from `cargo xtask package`.
+name: Linux
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Unit tests and the x86_64 build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (shared crates, odkvmctl, xtask)
+        run: cargo test --locked
+      - name: Build odkvmctl and opendyn-kvm
+        run: |
+          cargo build --release --locked -p odkvmctl
+          tar -C target/release -czf opendyn-kvm-linux-x86_64.tar.gz odkvmctl opendyn-kvm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendyn-kvm-linux-x86_64
+          path: opendyn-kvm-linux-x86_64.tar.gz
+          retention-days: 14

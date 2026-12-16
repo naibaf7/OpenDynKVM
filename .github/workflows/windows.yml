@@ -1,0 +1,33 @@
+# The host software on Windows (software.md §10), started by hand only (Actions → Windows → Run workflow): the unit
+# tests and a release build of odkvmctl and opendyn-kvm (MSVC), kept as the run's artifact. The installer still comes
+# from `cargo xtask package` on Linux (MinGW-w64, makensis).
+name: Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Unit tests and the x86_64 build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (shared crates, odkvmctl, xtask)
+        run: cargo test --locked
+      - name: Build odkvmctl and opendyn-kvm
+        run: cargo build --release --locked -p odkvmctl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendyn-kvm-windows-x86_64
+          path: |
+            target/release/odkvmctl.exe
+            target/release/opendyn-kvm.exe
+          retention-days: 14

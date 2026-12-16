@@ -278,10 +278,31 @@ mod sys {
         Uuid::parse_str(s).expect("a UUID")
     }
 
+    /// How long an adapter that is not on yet gets: CoreBluetooth's `wait_available` waits for it to be switched on,
+    /// with no end, which with Bluetooth off (or none, as on a build machine) would hang every look for the KVM, USB
+    /// included.
+    const ADAPTER_WAIT: Duration = Duration::from_secs(1);
+
     async fn adapter() -> Result<Adapter, String> {
         let a = Adapter::default().await.ok_or_else(|| crate::fl!("ble-no-adapter"))?;
-        a.wait_available().await.map_err(err)?;
+        let on = or(async { Some(a.wait_available().await) }, async {
+            after(ADAPTER_WAIT).await;
+            None
+        })
+        .await;
+        on.ok_or_else(|| crate::fl!("ble-no-adapter"))?.map_err(err)?;
         Ok(a)
+    }
+
+    /// Ready once `d` has passed: a thread sleeps and wakes it (bluest's futures need no runtime, nor does this).
+    async fn after(d: Duration) {
+        let done = Arc::new(Stop::default());
+        let wake = done.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(d);
+            wake.stop();
+        });
+        done.wait().await;
     }
 
     async fn connected(a: &Adapter) -> Result<Vec<Device>, String> {

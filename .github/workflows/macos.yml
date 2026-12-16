@@ -1,31 +1,9 @@
-# The host software on a Mac (software.md §10): the unit tests and both Apple targets on every push that touches
-# them, and, started by hand, the release's .dmg (`cargo xtask release --upload`, which adds it to the draft release
-# that the Linux upload made for the same commit, with that release's firmware inside).
+# The host software on a Mac (software.md §10), started by hand only (Actions → macOS → Run workflow): the unit
+# tests and both Apple targets; with *release* ticked also the release's .dmg (`cargo xtask release --upload`, which
+# adds it to the draft release that the Linux upload made for the same commit, with that release's firmware inside).
 name: macOS
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "crates/**"
-      - "software/**"
-      - "xtask/**"
-      - "branding/**"
-      - "LICENSES/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".cargo/**"
-      - ".github/workflows/macos.yml"
-  pull_request:
-    paths:
-      - "crates/**"
-      - "software/**"
-      - "xtask/**"
-      - "branding/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".cargo/**"
-      - ".github/workflows/macos.yml"
   workflow_dispatch:
     inputs:
       release:

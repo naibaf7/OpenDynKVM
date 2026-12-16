@@ -2239,10 +2239,11 @@ The macOS app builds on a Mac (`aarch64-apple-darwin`, `x86_64-apple-darwin`; hi
 the host software is checked for macOS with `cargo clippy -p odkvmctl --target aarch64-apple-darwin --bins`, with
 `CC_aarch64_apple_darwin` set to a script that only writes the empty object its `-o` (or `-Fo`) names: nothing links.
 The same for `x86_64-apple-darwin` (`CC_x86_64_apple_darwin`) checks the Intel Macs' DDC/CI path, which the Apple
-silicon build leaves out. On GitHub, the workflow *macOS* (`.github/workflows/macos.yml`) runs `cargo test` and builds
-both Apple targets on a Mac for every push that touches the host software (universal binaries as the run's
-artifact); started by hand with *release* ticked, it builds the `.dmg` and adds it to the draft release of that commit
-(`cargo xtask release --upload`, §9).
+silicon build leaves out. On GitHub, the workflows *macOS*, *Windows* and *Linux*
+(`.github/workflows/`, each started by hand: Actions → Run workflow) run `cargo test` and a release build of the host
+software on that system, the binaries kept as the run's artifact (on the Mac universal binaries of both Apple targets).
+*macOS* with *release* ticked also builds the `.dmg` and adds it to the draft release of that commit (`cargo xtask
+release --upload`, §9).
 - Each firmware directory pins its target in `.cargo/config.toml` and lists it in `rust-toolchain.toml`.
 - A distribution `rustc` without these targets (Fedora's, for example) won't build the firmware: put `~/.cargo/bin`
   first in `PATH`, or call `~/.cargo/bin/cargo`.
