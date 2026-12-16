@@ -7,6 +7,9 @@
 //! | Linux | the firmware (`dist`), the `.deb`, the `.rpm` and the Windows installer | all of them, `SHA256SUMS-linux.txt` |
 //! | macOS | the `.dmg`, with the firmware files the release already has (or, before there is one, its own `dist`) | the `.dmg`, `SHA256SUMS-macos.txt` |
 //!
+//! Without a Mac at hand, GitHub's macOS runner is the Mac: the workflow *macOS* (`.github/workflows/macos.yml`), started
+//! by hand with *release* ticked on the commit of the draft release, runs `cargo xtask release --upload` there.
+//!
 //! Every installer carries the firmware (`package::FIRMWARE`), so no download needs a second one; on a Mac the
 //! release's own files go into the `.dmg`, so that every package holds the same bytes as the release's firmware files.
 //!

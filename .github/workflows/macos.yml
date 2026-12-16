@@ -1,0 +1,96 @@
+# The host software on a Mac (software.md §10): the unit tests and both Apple targets on every push that touches
+# them, and, started by hand, the release's .dmg (`cargo xtask release --upload`, which adds it to the draft release
+# that the Linux upload made for the same commit, with that release's firmware inside).
+name: macOS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "software/**"
+      - "xtask/**"
+      - "branding/**"
+      - "LICENSES/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "software/**"
+      - "xtask/**"
+      - "branding/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/workflows/macos.yml"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Build the .dmg and upload it to the draft release v<version> of this commit"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Unit tests and both Apple targets
+    runs-on: macos-latest # Apple silicon: the tests run natively, x86_64 is cross-built with the same SDK
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (shared crates, odkvmctl, xtask)
+        run: cargo test --locked
+      - name: Build odkvmctl and opendyn-kvm, Apple silicon and Intel
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p odkvmctl --target "$t"
+          done
+      - name: Universal binaries
+        run: |
+          mkdir -p out
+          for b in odkvmctl opendyn-kvm; do
+            lipo -create target/{aarch64,x86_64}-apple-darwin/release/$b -output out/$b
+          done
+          file out/*
+          tar -C out -czf opendyn-kvm-macos-universal.tar.gz odkvmctl opendyn-kvm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendyn-kvm-macos-universal
+          path: opendyn-kvm-macos-universal.tar.gz
+          retention-days: 14
+
+  release:
+    name: .dmg for the draft release
+    if: github.event_name == 'workflow_dispatch' && inputs.release
+    needs: test
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the release checks that the commit is on a branch of origin
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo xtask release --upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo xtask release --upload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendyn-kvm-macos-dmg
+          path: dist/release/*/OpenDynKVM-*.dmg
+          retention-days: 14
