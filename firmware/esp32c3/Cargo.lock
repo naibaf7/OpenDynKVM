@@ -1483,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-proto"
-version = "0.1.79"
+version = "0.1.80"
 dependencies = [
  "heapless 0.9.3",
 ]

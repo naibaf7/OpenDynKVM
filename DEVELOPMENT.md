@@ -135,7 +135,7 @@ nobody needs a second download. Each machine builds what only it can:
 # 1. Linux: the firmware, the .deb, the .rpm, the Windows installer → a draft release for this commit
 cargo xtask release --upload                  # --notes notes.md for your own release notes
 # 2. Mac (optional): the .dmg, with the release's own firmware files inside → added to the same draft
-cargo xtask release --upload
+cargo xtask release --upload                  # or, without a Mac: push, then the workflow "macOS" with "release" ticked
 # 3. either: make it public (GitHub makes the tag v<version> then)
 cargo xtask release --publish
 ```
@@ -171,7 +171,7 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 | Hardware | **0.21.0** ordered 2026-12-14 (the second prototype run, with Type B on one panel). **0.12.0** is the one board built so far (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports |
 | Extension boxes (Type A and Type B) | **0.2.0**: Type B ordered 2026-12-14 on the KVM's panel, Type A not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
 | Firmware, RP2354B and both AT32F405s alike | **0.1.79** | `kvm_proto::FIRMWARE_VERSION` |
-| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.79** | `version` in the root `Cargo.toml` |
+| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.80** | `version` in the root `Cargo.toml` |
 
 - **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, 2.0.0 a new design.
   Minor versions are revisions of the same board. When a board is ordered:
