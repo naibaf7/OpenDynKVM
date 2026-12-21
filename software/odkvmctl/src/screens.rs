@@ -50,8 +50,15 @@ pub struct Detection {
     pub units: Units,
 }
 
-/// How this computer's system maps an absolute pointer onto its screens.
-pub const MAPPING: Mapping = if cfg!(windows) { Mapping::MainScreen } else { Mapping::Desktop };
+/// How this computer's system maps an absolute pointer onto its screens: Windows onto its main screen, macOS onto the
+/// display its cursor is on, Linux across all of them.
+pub const MAPPING: Mapping = if cfg!(windows) {
+    Mapping::MainScreen
+} else if cfg!(target_os = "macos") {
+    Mapping::CursorScreen
+} else {
+    Mapping::Desktop
+};
 
 /// This computer's screens, the main one first, and its units.
 pub fn detect() -> Result<Detection, String> {

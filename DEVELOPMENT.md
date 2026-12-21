@@ -170,8 +170,8 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 |---|---|---|
 | Hardware | **0.21.0** ordered 2026-12-14 (the second prototype run, with Type B on one panel). **0.12.0** is the one board built so far (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports |
 | Extension boxes (Type A and Type B) | **0.2.0**: Type B ordered 2026-12-14 on the KVM's panel, Type A not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
-| Firmware, RP2354B and both AT32F405s alike | **0.1.79** | `kvm_proto::FIRMWARE_VERSION` |
-| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.80** | `version` in the root `Cargo.toml` |
+| Firmware, RP2354B and both AT32F405s alike | **0.1.81** | `kvm_proto::FIRMWARE_VERSION` |
+| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.81** | `version` in the root `Cargo.toml` |
 
 - **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, 2.0.0 a new design.
   Minor versions are revisions of the same board. When a board is ordered:
@@ -258,7 +258,11 @@ firmware 0.1.17 at its last check. Faults of the board itself, with their workar
   millisecond minimum of the PC-side chips, and how often a reboot shows as a dropout.
 - **macOS** (host software 0.1.27): compile-checked from Linux only. Still to run on a Mac: the app bundle, the KVM
   found over hidapi, the screens detected, the cursor placed (after Accessibility is allowed), the tray in the menu
-  bar, start at login, and how macOS maps the absolute pointer onto several displays without the app.
+  bar, start at login, and screen hop's `cursor-screen` mapping without the app (0.1.81; software.md §4.14
+  "Mapping"): two displays, the app quit; the pointer across onto the other display and back, quickly and slowly
+  (does one push of 50 counts always get across, however slow macOS's curve starts, and never past the next
+  display?), a drag of a window across, and the cursor taken to the other display with the trackpad, then the
+  pointer moved.
   - DDC/CI (0.1.28): the monitors found and named, their input read and set, the capability string, on Apple silicon
     (over USB-C/DisplayPort and over the HDMI port, which on some models takes chip address 0xB7) and on an Intel Mac
     (the `IOI2CRequest` layout, and AMD's reply wait).

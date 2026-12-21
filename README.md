@@ -195,7 +195,11 @@ Windows needs no drivers.
 - **Backups of the settings:** `odkvmctl backup` writes a human-readable mirror of everything the KVM keeps — the
   companion `kvm-settings.json` next to `settings.json`, and a timestamped copy in its `backups/` folder (the newest ten
   are kept). `odkvmctl restore [<backup>]` reads the backup, shows what it would change, and applies it again — with an
-  automatic pre-restore backup first. Bluetooth pairings are never part of this: only the KVM's own configuration.
+  automatic pre-restore backup first. Settings that make the PCs enumerate the KVM again (the absolute pointer, the
+  virtual gamepad, Vial, a device's mode) come last, and the restore opens the KVM again after each and goes on. The
+  app's Settings page does the same: *Restore a backup…* opens a window with the backups on the left, what the
+  one picked would change on the right and Restore at the bottom. In the browser that window is drawn inside the page,
+  a backup is a download and a restore a file picked in its chooser. Bluetooth pairings are never part of this: only the KVM's own configuration.
 - **Software control:** switching and configuration from software can be turned off, from any PC
   (`odkvmctl config set software-switching|software-config off`, or Settings → Software control, after an "are you
   sure"). Turning one back on needs the key on the KVM: ask for it (`… on`, or tick it in the GUI), then tap the key
@@ -292,7 +296,11 @@ speed setting.
 
 Windows puts an absolute pointer on its main screen only. The KVM reaches its other screens with relative motion, which
 Windows accelerates: turn off "Enhance pointer precision" on such a PC for exact edges, or keep `opendyn-kvm` running
-there (it tells the KVM where the cursor came to rest). `odkvmctl screens` shows the arrangements and the settings.
+there (it tells the KVM where the cursor came to rest). macOS puts it on the display its cursor is on: the KVM takes
+the cursor onto another display with a short push across the edge between them (*On the display its cursor is on*,
+which detecting a Mac's screens sets). A Mac's own trackpad that takes the cursor to another display misleads it until
+the next crossing, unless `opendyn-kvm` runs there. Each computer has its own setting, so a Mac, a Windows PC, a Linux
+PC and a tablet share one arrangement. `odkvmctl screens` shows the arrangements and the settings.
 
 ### Keymap with Vial
 

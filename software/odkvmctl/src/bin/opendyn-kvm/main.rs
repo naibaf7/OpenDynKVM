@@ -123,12 +123,14 @@ struct App {
     bt_erase_armed: bool,
     /// The port whose ESP32 board is about to be made the wireless module (its button pressed once).
     adopt_armed: Option<kvm_proto::ctrl::Port>,
-    /// The backup card (Settings): the backup picked to restore, and whether restoring one from another KVM is
+    /// The restore window (Settings, backups): the backup picked to restore, and whether restoring one from another KVM is
     /// confirmed.
     mirror_backup: Option<std::path::PathBuf>,
     mirror_confirmed: bool,
-    /// The backups folder's copies as the card lists them, read again only when its files change.
+    /// The backups folder's copies as the window lists them, read again only when its files change.
     backup_rows: Vec<odkvmctl::mirror::Listed>,
+    /// The restore window is open.
+    backup_window: bool,
     /// A wireless host's "may control the KVM" just turned on here: the KVM waits for its key until then.
     bt_allow_asked: Option<(u8, odkvmctl::time::Instant)>,
     hotkeys_loaded: bool,
@@ -310,6 +312,7 @@ impl App {
             mirror_backup: None,
             mirror_confirmed: false,
             backup_rows: Vec::new(),
+            backup_window: false,
             fw: install::Files::new(),
             keymaps: keymaps::Editor::default(),
             diag_asked: None,
@@ -610,6 +613,7 @@ impl App {
                 (Page::Screens, Some(s)) => self.screens(ui, s),
             });
         });
+        self.backup_window(ui.ctx(), snap.as_ref());
     }
 }
 
@@ -938,7 +942,7 @@ mod tests {
         Some(egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32))
     }
 
-    /// The backup card (Settings): a backup picked shows what restoring it changes and the restore button, and the
+    /// The restore window (Settings, backups): a backup picked shows what restoring it changes and the restore button, and the
     /// button stays put for the frames after the worker has answered.
     #[test]
     fn the_restore_button_stays_put_after_the_worker_answers() {
@@ -960,6 +964,7 @@ mod tests {
         // The live simulator now differs from the backup, so the diff is not empty.
         let (ctx, mut app, shared) = simulated();
         app.page = Page::Settings;
+        app.backup_window = true;
         app.send(UiCmd::Config(ConfigValue::LedBrightness(200)));
         let deadline = odkvmctl::time::Instant::now() + odkvmctl::time::Duration::from_secs(10);
         while shared.lock().unwrap().snap.as_ref().is_none_or(|s| {
@@ -985,7 +990,10 @@ mod tests {
             out
         };
         // Pick the backup from the list.
-        let at = row_at(&run(&mut app, vec![]), &name).unwrap_or_else(|| panic!("no backup label {name:?}"));
+        // A window of egui's is laid out unseen in its first frame.
+        let at = (0..5)
+            .find_map(|_| row_at(&run(&mut app, vec![]), &name))
+            .unwrap_or_else(|| panic!("no backup label {name:?}"));
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,
@@ -1408,6 +1416,9 @@ mod tests {
             // The Ports page down to the Aux 2 port (OPENDYN_SIM_BT=dongle: the wireless module on it).
             app.page = Page::Ports;
             shot(&mut app, format!("{theme_name}-ports-full.ppm"), 1300);
+            // The Settings page down to the backup card.
+            app.page = Page::Settings;
+            shot(&mut app, format!("{theme_name}-settings-full.ppm"), 1300);
             // The mapping editor, each picture whole, a control selected (OPENDYN_SIM_PAD=1: a gamepad on Aux 2).
             app.page = Page::Keymaps;
             for (kind, name, sel) in [
@@ -1645,7 +1656,7 @@ mod tests {
             std::fs::write(path, data).unwrap();
         }
     }
-    /// The backup card with a backup picked: what restoring it changes and the restore button, rendered to a PNG.
+    /// The restore window with a backup picked: the list, what restoring it changes and the buttons, rendered to an image.
     #[test]
     #[ignore = "writes images; run by hand"]
     fn restore_section_shot() {
@@ -1681,11 +1692,12 @@ mod tests {
         assert!(backup_path.exists());
         let (ctx, mut app, shared) = simulated();
         app.page = Page::Settings;
+        app.backup_window = true;
         app.send(UiCmd::Config(ConfigValue::LedBrightness(200)));
         ctx.enable_accesskit();
         let mut frame = eframe::Frame::_new_kittest();
         let mut time = 0.0;
-        let (w, h) = (900, 2300);
+        let (w, h) = (1100, 760);
         let mut canvas = Canvas::new(w, h);
         let mut run = |app: &mut App, events: Vec<egui::Event>| {
             time += 0.05;
@@ -1699,10 +1711,14 @@ mod tests {
             ctx.run_ui(input, |ui| app.ui(ui, &mut frame))
         };
         let at = {
-            let mut o = run(&mut app, vec![]);
-            canvas.textures(&o.textures_delta);
-            o.textures_delta.clear();
-            row_at(&o, &name).expect("no backup row")
+            (0..5)
+                .find_map(|_| {
+                    let mut o = run(&mut app, vec![]);
+                    canvas.textures(&o.textures_delta);
+                    o.textures_delta.clear();
+                    row_at(&o, &name)
+                })
+                .expect("no backup row")
         };
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
@@ -1748,7 +1764,7 @@ mod tests {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("opendyn-kvm-shots"));
         std::fs::create_dir_all(&shots).unwrap();
-        canvas.save(&shots.join("restore-section.ppm"));
+        canvas.save(&shots.join("restore-window.ppm"));
         unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         let _ = std::fs::remove_dir_all(&dir);
     }

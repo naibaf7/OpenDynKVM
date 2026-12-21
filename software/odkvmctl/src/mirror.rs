@@ -979,6 +979,21 @@ pub fn load_from(p: &Path) -> Option<Envelope> {
     serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
 
+/// A backup as its file holds it (the browser build offers it as a download).
+pub fn to_text(env: &Envelope) -> String {
+    serde_json::to_string_pretty(env).unwrap_or_default()
+}
+
+/// A backup from its file's text (the browser build reads a file picked in its chooser); None when it isn't one.
+pub fn from_text(text: &str) -> Option<Envelope> {
+    serde_json::from_str(text).ok()
+}
+
+/// The name of a backup's file: why it was made and when, `kvm-settings-20261221-033350.json`.
+pub fn file_name(env: &Envelope) -> String {
+    format!("{}-{}.json", env.reason.prefix(), timestamp(now_secs()))
+}
+
 /// The time in a backup's file name (`yyyymmdd-hhmmss`), for ordering; None for another file.
 fn file_time(p: &Path) -> Option<String> {
     let name = p.file_name()?.to_str()?.strip_suffix(".json")?;
@@ -1054,7 +1069,7 @@ fn rotate(folder: &Path) {
 pub fn save_backup(env: &Envelope, folder: Option<&Path>) -> io::Result<PathBuf> {
     let own = backups_dir().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no folder for backups"))?;
     let folder = folder.map_or(own.clone(), Path::to_path_buf);
-    let mut p = folder.join(format!("{}-{}.json", env.reason.prefix(), timestamp(now_secs())));
+    let mut p = folder.join(file_name(env));
     // Two in the same second (a restore right after an export): the second one doesn't overwrite the first.
     let mut n = 1;
     while p.exists() {
@@ -1651,20 +1666,82 @@ pub async fn restore(
     }
     restore_arrangements(c, backup, &live, &mut r).await?;
     let block = profile_block();
-    let rest = backup.settings.config.keys().filter(|n| !block.contains(n) && !last(n)).cloned().collect::<Vec<_>>();
+    // Those that make the PCs enumerate the KVM again come after the others (alphabetical within each).
+    let mut rest =
+        backup.settings.config.keys().filter(|n| !block.contains(n) && !last(n)).cloned().collect::<Vec<_>>();
+    rest.sort_by_key(|n| reenumerates(n));
+    let mut moved = false;
     for name in block.iter().chain(&rest) {
-        restore_setting(c, backup, &live, name, &mut r, &mut waiting).await;
+        moved |= apply(c, backup, &live, name, &mut r, &mut waiting).await? && reenumerates(name);
+    }
+    if moved {
+        settle(c).await?;
     }
     restore_devices(c, backup, &mut r).await;
     c.save().await?;
     let late = backup.settings.config.keys().filter(|n| last(n)).cloned().collect::<Vec<_>>();
     for name in &late {
-        restore_setting(c, backup, &live, name, &mut r, &mut waiting).await;
+        apply(c, backup, &live, name, &mut r, &mut waiting).await?;
     }
     Ok(r)
 }
 
-/// One setting, if the backup has it and it differs from the KVM's.
+/// A setting whose change can make the PCs enumerate the KVM again, which takes away the handle this program has open
+/// to it: the absolute pointer, the virtual gamepad, the polling rate and Vial change its interfaces, and so can a
+/// device's mode (mirrored or not), also through the active profile. A restore that went on over the old handle lost
+/// every setting after the first of these (2026-12-21: hotkeys, layouts, screen hop's resistance and corner).
+fn reenumerates(name: &str) -> bool {
+    matches!(name, "abs-pointer" | "gamepad" | "polling" | "vial" | "profile")
+        || name.starts_with("mode-")
+        || name.strip_prefix("profile").is_some_and(|rest| rest.ends_with("-modes"))
+}
+
+/// How long [`settle`] waits for the link to drop after a setting that may make the PCs enumerate the KVM again. It
+/// went within 0.4 s on the first board (2026-12-21).
+const SETTLE: crate::time::Duration = crate::time::Duration::from_millis(1500);
+
+/// After settings that may make the PCs enumerate the KVM again ([`reenumerates`]): waits up to [`SETTLE`] for the
+/// link to drop, and opens the KVM again once it has, before the next request finds the handle gone. One that
+/// presents the same as before keeps its link: then the wait is all. Over USB only; the wireless module's link stays.
+#[maybe_async::maybe_async]
+async fn settle(c: &mut Client) -> Result<(), Error> {
+    if c.link() != crate::transport::Link::Usb {
+        return Ok(());
+    }
+    let until = crate::time::Instant::now() + SETTLE;
+    while crate::time::Instant::now() < until {
+        crate::time::pause(crate::time::Duration::from_millis(100)).await;
+        match c.status().await {
+            Ok(_) => {}
+            Err(e) if c.lost(&e) => return c.reopen().await,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// One setting ([`restore_setting`]). If the link was lost before it arrived, the KVM having enumerated again after an
+/// earlier one, the KVM is opened again and the setting sent once more. Ok(true): it was set.
+#[maybe_async::maybe_async]
+async fn apply(
+    c: &mut Client,
+    backup: &Envelope,
+    live: &Envelope,
+    name: &str,
+    r: &mut RestoreReport,
+    waiting: &mut impl FnMut(),
+) -> Result<bool, Error> {
+    match restore_setting(c, backup, live, name, r, waiting).await {
+        Err(lost) => {
+            c.reopen().await.map_err(|_| lost)?;
+            restore_setting(c, backup, live, name, r, waiting).await
+        }
+        done => done,
+    }
+}
+
+/// One setting, if the backup has it and it differs from the KVM's: set, or skipped with the reason (both in `r`).
+/// Ok(true): it was set. Err: the link to the KVM was lost ([`Client::lost`]), nothing in `r`.
 #[maybe_async::maybe_async]
 async fn restore_setting(
     c: &mut Client,
@@ -1673,18 +1750,21 @@ async fn restore_setting(
     name: &str,
     r: &mut RestoreReport,
     waiting: &mut impl FnMut(),
-) {
-    let Some(text) = backup.settings.config.get(name) else { return };
+) -> Result<bool, Error> {
+    let Some(text) = backup.settings.config.get(name) else { return Ok(false) };
     if live.settings.config.get(name) == Some(text) {
-        return;
+        return Ok(false);
     }
     let Some(key) = names::config_key(name) else {
         r.skipped.push((name.to_string(), fl!("backup-skip-unknown-setting")));
-        return;
+        return Ok(false);
     };
     let v = match names::parse_value(key, text) {
         Ok(v) => v,
-        Err(why) => return r.skipped.push((name.to_string(), why)),
+        Err(why) => {
+            r.skipped.push((name.to_string(), why));
+            return Ok(false);
+        }
     };
     let done = match v {
         ConfigValue::SwSwitchAllowed(true) | ConfigValue::SwConfigAllowed(true) => {
@@ -1694,8 +1774,15 @@ async fn restore_setting(
         _ => c.set_config(v).await.map(|_| ()),
     };
     match done {
-        Ok(()) => r.restored.push(format!("{name} = {text}")),
-        Err(e) => r.skipped.push((name.to_string(), refused(e))),
+        Ok(()) => {
+            r.restored.push(format!("{name} = {text}"));
+            Ok(true)
+        }
+        Err(e) if c.lost(&e) => Err(e),
+        Err(e) => {
+            r.skipped.push((name.to_string(), refused(e)));
+            Ok(false)
+        }
     }
 }
 
@@ -2042,6 +2129,84 @@ mod tests {
         assert!(file_time(&before).is_some() && load_from(&before).unwrap().settings == live.settings);
         assert_eq!(diff(&backup, &capture(&mut c, Source::Cli, Reason::Manual).unwrap()), vec![]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Setting the absolute pointer or the virtual gamepad makes the PCs enumerate the KVM again, and the handle this
+    /// program had open is gone ("No such device"). The restore opens the KVM again and goes on; until 0.1.80 every
+    /// setting after the first of these was skipped (2026-12-21: hotkeys, layouts, screen hop's resistance and
+    /// corner, a wireless host's pointer).
+    #[test]
+    fn a_restore_goes_on_after_the_kvm_enumerates_again() {
+        use crate::transport::{Link, Report, Transport};
+        use kvm_proto::ctrl::{DeviceMsg, Request};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// The simulator on a PC port, gone after it answers a setting that changes its interfaces, until reopened.
+        struct Replugging {
+            sim: crate::sim::SimTransport,
+            /// Answered a setting that changes the interfaces: gone after the answer is read.
+            going: bool,
+            gone: bool,
+            reopens: Arc<AtomicUsize>,
+        }
+        impl Transport for Replugging {
+            fn write(&mut self, r: &Report) -> Result<(), String> {
+                if self.gone {
+                    return Err("No such device (os error 19)".into());
+                }
+                if let Ok((_, Request::SetConfig(v))) = Request::decode(r) {
+                    self.going |= matches!(v, ConfigValue::Gamepad(_) | ConfigValue::AbsPointer(_));
+                }
+                self.sim.write(r)
+            }
+            fn read(&mut self, timeout: std::time::Duration) -> Result<Option<Report>, String> {
+                if self.gone {
+                    return Err("No such device (os error 19)".into());
+                }
+                let r = self.sim.read(timeout)?;
+                if r.is_some_and(|r| matches!(DeviceMsg::decode(&r), Ok(DeviceMsg::Response { .. }))) && self.going {
+                    self.going = false;
+                    self.gone = true;
+                }
+                Ok(r)
+            }
+            fn describe(&self) -> String {
+                self.sim.describe()
+            }
+            fn link(&self) -> Link {
+                Link::Usb
+            }
+            fn reopen(&mut self) -> Result<(), String> {
+                self.gone = false;
+                self.reopens.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let reopens = Arc::new(AtomicUsize::new(0));
+        let t =
+            Replugging { sim: crate::sim::SimTransport::new(), going: false, gone: false, reopens: reopens.clone() };
+        let mut c = Client::new(Box::new(t));
+        let mut backup = capture(&mut c, Source::Cli, Reason::Manual).unwrap();
+        let config = &mut backup.settings.config;
+        let flip = |v: &str, a: &str, b: &str| if v == a { b.to_string() } else { a.to_string() };
+        let gamepad = flip(&config["gamepad"], "off", "hid");
+        let abs = flip(&config["abs-pointer"], "off", "on");
+        config.insert("gamepad".into(), gamepad);
+        config.insert("abs-pointer".into(), abs);
+        // Alphabetically after both: these were lost.
+        config.insert("hop-corner".into(), "77".into());
+        config.insert("hop-units-pc2".into(), "logical".into());
+        config.insert("hop-mapping-pc1".into(), "main-screen".into());
+        config.insert("led-brightness".into(), "5".into());
+        let r = restore(&mut c, &backup, Source::Cli, Before::Skip, || panic!("no key")).unwrap();
+        assert_eq!(r.skipped, vec![]);
+        assert_eq!(r.restored.len(), 6, "{:?}", r.restored);
+        // The ones that change the interfaces last, each followed by the KVM coming back.
+        assert!(r.restored[4..].iter().all(|x| x.starts_with("abs-pointer") || x.starts_with("gamepad")));
+        assert_eq!(reopens.load(Ordering::SeqCst), 2);
+        assert_eq!(diff(&backup, &capture(&mut c, Source::Cli, Reason::Manual).unwrap()), vec![]);
     }
 
     #[test]

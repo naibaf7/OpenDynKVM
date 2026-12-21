@@ -13,7 +13,7 @@ pub const PAYLOAD_LEN: usize = REPORT_LEN - 2;
 /// The protocol's version. A host and the firmware talk only when theirs are the same: otherwise the host offers the
 /// firmware it came with, and nothing else (`GetInfo` and the `Fw*` requests are all it uses then). Raised with every
 /// change of a message, a config key or a value.
-pub const PROTOCOL_VERSION: u8 = 18;
+pub const PROTOCOL_VERSION: u8 = 19;
 
 /// Vendor usage page and usage of the control interface; hosts discover it by these, not by VID/PID.
 pub const USAGE_PAGE: u16 = 0xFF4B;
@@ -1044,6 +1044,9 @@ wire_enum! {
         /// On its main screen only, the one at 0,0 of its own arrangement (Windows 10 and later). The KVM reaches its
         /// other screens with relative motion.
         MainScreen = 1,
+        /// On the display its cursor is on, whichever that is (macOS). The KVM takes the cursor onto another display
+        /// with a push of relative motion across the edge between them.
+        CursorScreen = 2,
     }
 }
 
@@ -1052,6 +1055,7 @@ impl Mapping {
         match self {
             Mapping::Desktop => "desktop",
             Mapping::MainScreen => "main-screen",
+            Mapping::CursorScreen => "cursor-screen",
         }
     }
 
@@ -1128,7 +1132,8 @@ wire_enum! {
         /// The screens its mapping reaches with relative motion only (Windows' screens other than its main one); the
         /// absolute pointer keeps the others.
         Others = 1,
-        /// All of them (macOS, whose mapping of an absolute pointer onto several displays isn't known).
+        /// All of them (macOS: exact, whatever its acceleration does with the push from one display to the next of
+        /// [`Mapping::CursorScreen`]).
         All = 2,
     }
 }

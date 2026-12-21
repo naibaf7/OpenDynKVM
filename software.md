@@ -1301,9 +1301,6 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   - Nothing there: a wall.
 - **Mapping** (`hop-mapping-pc1/-pc2`; `hop-mapping-host1`–`4`): where a host puts 0–32767. `desktop`:
   across the bounding box of all its screens' `desk` rectangles, those off for hop included (Linux: X11, GNOME, KDE).
-  macOS (host software 0.1.27 on) detects as `desktop` in logical pixels (points); how it maps an absolute pointer
-  onto several displays isn't measured yet (a community project reports it on the display the cursor is on,
-  2026), so its host software places the cursor on all of them (below), and `desktop` alone is only sure for one display.
   `main-screen`: on its main screen only, the one at `desk` 0,0 (Windows 10 and later map an absolute HID mouse onto the
   primary monitor). Its other screens get relative motion instead: the KVM knows where it last put the cursor (an
   absolute report puts it exactly there) and sends the difference to where the pointer is, in the PC's pixels; back on
@@ -1322,6 +1319,26 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   (Enhance pointer precision off: Windows moves one of its pixels per count) the difference goes, in its pixels. What
   still differs (another slider position, another curve) drifts until the cursor rests (cursor sync, below) or
   returns to the main screen.
+  `cursor-screen` (0.1.81, protocol 19): on the display its cursor is on, whichever that is (macOS, whose host
+  software detects it, in logical pixels: points). The KVM keeps that display (`Pointer::cursor`, where it last put the
+  cursor; not known after a reset: the main screen, where macOS starts it; the host software's `PointerAt` corrects
+  it). On it, an absolute report scaled to that display alone. Onto another (`Pointer::place_on_display`): an
+  absolute report onto the edge of the display the cursor is on, at the point nearest to the pointer; a relative push
+  of `hop::DISPLAY_PUSH` (50 counts, before macOS's acceleration) across that edge; and an absolute report onto the
+  display beyond it, at the point nearest to the pointer: the pointer itself where that is its display, the next one
+  on the way otherwise, and the next report goes on from there (a row of three, one display a report). Three reports,
+  as a PC's AT32F405 queues four an endpoint and drops the oldest. The buttons stay on the absolute pointer and the
+  push carries none, so a drag goes across and is let go there. A Mac paired over Bluetooth the same: the push on its
+  mouse report, also without buttons, and the motion coalescing on the way to the module (`link::bt::Motion`) keeps
+  the three in order, as a report of the other kind sends the waiting one first. A trackpad or mouse on the Mac that takes the cursor to
+  another display misleads the KVM until the next crossing, unless the host software runs (`PointerAt`); with its
+  placement on (below) the cursor goes exactly where the pointer is anyway. Apple documents none of this, and its open
+  HID code stops short of the display: `IOHIDEventService::dispatchAbsolutePointerEvent` only scales the report to
+  0–1, and the display is WindowServer's choice. The display-under-the-cursor rule is what tools that map a USB
+  touchscreen onto its own display report and work around (mac-touchscreen-mapper, tested on macOS 26, also finds that
+  making the panel the main display changes nothing; touch-bridge, macOS 11.7 and 15.7; touchscreen-display-mapper,
+  macOS 27; one, macTouchScreen, says the main display). Not measured here yet (DEVELOPMENT.md). Each host has its own mapping: a Mac, a
+  Windows PC, a Linux PC and a Bluetooth host each get theirs in one arrangement.
   - Tried and dropped (0.1.26, first board, 2026-11-16): an external pen instead (page Digitizer, usage Digitizer),
     which Windows maps onto its whole virtual desktop where it puts an absolute mouse on its main screen only. It
     hovered on every screen exactly once the host's `desk` places were Windows' own, but no click came through: not
@@ -1357,8 +1374,8 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   Wayland (and isn't needed: the whole desktop is absolute).
 - **Placed by the PC** (`PlaceCursor`; optional): a PC's host software may put its cursor where the KVM's
   pointer is itself, on the screens it names (`Placement`): Windows those its mapping reaches only with relative
-  motion (`others`: all but its main screen, which keeps the absolute pointer), macOS all of them (`all`: how macOS
-  maps an absolute pointer onto several displays isn't known, below). It holds a lease of `PLACE_LEASE_MS` (1 s) and
+  motion (`others`: all but its main screen, which keeps the absolute pointer), macOS all of them (`all`: exact whatever
+  macOS's acceleration does with the push across, `cursor-screen` above). It holds a lease of `PLACE_LEASE_MS` (1 s) and
   asks again every 300 ms while it may; meanwhile the KVM sends it the place on those screens, in its own pixels
   (`Event::PlaceCursor`, to that PC only, at most one a millisecond and then the latest: the control interface takes
   one report a millisecond, a mouse may send eight; `Engine::place_cursor`), and nothing on the pointer interfaces
@@ -2167,8 +2184,16 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   small JS snippet keeps each link's reports until they are read and sends one write at a time, which Web Bluetooth
   needs). A banner offers *Connect over USB…* and *Connect over the wireless link…* (the browser's chooser, which needs
   the click), and *Back to the simulator*; a KVM the page was given before is taken again at the start, without
-  asking. A KVM that goes away leaves the simulator in its place, with a line saying so. No files, tray, single copy
-  or DDC/CI.
+  asking. A KVM that goes away leaves the simulator in its place, with a line saying so. No files (but backups,
+  below), tray, single copy or DDC/CI.
+  - **Backups:** the Settings page's backup card without the backups folder: *Back up now* offers the backup to the
+    browser's downloads (`webio::download`, `mirror::to_text`). The restore window (on a computer a window of its own,
+    `show_viewport_immediate`; a canvas has no second window, so egui draws it inside the page) has no list there:
+    *Restore from a file…* reads one picked in the browser's chooser (`webio::pick_file`, `UiCmd::MirrorInfoText`) and
+    shows what restoring it changes on the right, as on a computer. The copy to
+    undo a restore with goes to the downloads first; without it, no restore. A restore that makes the PC enumerate
+    the KVM again (the absolute pointer, the gamepad) takes the device back as the new object WebHID gives it
+    (`WebLink::reopen`; the page keeps its permission), as `HidTransport::reopen` does on a computer.
   - **Firmware** (0.1.76): the page names its release (`OPENDYN_FIRMWARE_URL`, a folder relative to the page:
     `kvm-rp2354.bin`, `kvm-module-esp32c3.bin`, `kvm-module-esp32.bin`, published beside the app's WebAssembly, so the
     two always change together). The app fetches it as it starts and keeps it in memory (`firmware::web`), taking only

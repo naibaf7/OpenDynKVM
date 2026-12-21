@@ -73,6 +73,9 @@ pub struct Client {
 /// window let go of the KVM on a switch (2026-11-24).
 const MISSED_LOST: u8 = 3;
 
+/// How often [`Client::reopen`] opens the KVM again before it gives up: the first may find the device still going away.
+const REOPEN_TRIES: usize = 3;
+
 /// A request that only reads: asked again, it does nothing twice.
 fn only_reads(req: &Request) -> bool {
     matches!(
@@ -488,6 +491,23 @@ impl Client {
             Error::Timeout => self.t.link() != Link::Bluetooth || self.missed >= MISSED_LOST,
             _ => false,
         }
+    }
+
+    /// The same KVM opened again after its link was lost ([`Client::lost`]): it enumerates again on the PCs when what it
+    /// presents changes, and the handle open before is gone then. Ok once it answers on the new one; a handle found
+    /// while the old device was still going away is given up and looked for again.
+    pub async fn reopen(&mut self) -> Result<()> {
+        let mut last = Error::Transport(fl!("no-kvm-found"));
+        for _ in 0..REOPEN_TRIES {
+            self.t.reopen().await.map_err(Error::Transport)?;
+            self.missed = 0;
+            match self.request(&Request::GetInfo).await {
+                Ok(_) => return Ok(()),
+                Err(e) if self.lost(&e) => last = e,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
     }
 
     /// Over the wireless link, a read whose answer didn't come is asked once more.

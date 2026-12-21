@@ -14,7 +14,9 @@
 //! - **Reports:** what the active host gets is an absolute position, mapped onto its screens as it maps the absolute
 //!   pointer ([`Map`]): across all of them, those off for hop included (Linux), or onto its main screen only
 //!   (Windows), whose other screens the KVM reaches with relative motion from where it last put the cursor (counts
-//!   for the host's own acceleration where it accelerates, [`Raw`]). A host's
+//!   for the host's own acceleration where it accelerates, [`Raw`]), or onto the display its cursor is on (macOS),
+//!   whose cursor the KVM takes onto another display itself: onto the edge of the one it is on, a push of
+//!   [`DISPLAY_PUSH`] across, and there absolutely again. A host's
 //!   desktop counts physical pixels (Windows, X11) or logical ones (Wayland, [`Units`]), which decides how a screen's
 //!   arrangement size relates to its place there. A Bluetooth host that takes no absolute pointer ([`Map::relative`])
 //!   gets relative motion only: when the pointer comes onto it, its cursor is pushed into the top-left corner of its
@@ -38,6 +40,12 @@ pub type Layout = [Screen; MAX_SCREENS];
 
 /// The push into a relative host's top-left corner (its pixels, before its own acceleration): further than any desktop.
 pub const PARK: i32 = 30_000;
+
+/// The relative push that takes a Mac's cursor from the edge of one display across onto the next
+/// ([`Mapping::CursorScreen`]), in counts, before macOS's acceleration: well over the edge however slow its curve is
+/// at the start, and still far short of a display's width. One report: a PC's chip keeps four reports an endpoint,
+/// and the crossing must fit (edge, push, place). Not measured on a Mac yet.
+pub const DISPLAY_PUSH: i32 = 50;
 
 /// A push against an edge to the other PC that pauses this long starts over.
 pub const PUSH_PAUSE_MS: u32 = 400;
@@ -77,6 +85,7 @@ impl Map {
     pub const DESKTOP: Map =
         Map { mapping: Mapping::Desktop, units: Units::Physical, relative: false, placed: Placement::Off };
     pub const MAIN_SCREEN: Map = Map { mapping: Mapping::MainScreen, ..Map::DESKTOP };
+    pub const CURSOR_SCREEN: Map = Map { mapping: Mapping::CursorScreen, units: Units::Logical, ..Map::DESKTOP };
     pub const RELATIVE: Map = Map { relative: true, ..Map::DESKTOP };
 }
 
@@ -210,11 +219,24 @@ fn desk_rect(s: &Screen, units: Units) -> ([f32; 2], [f32; 2]) {
     (min, [min[0] + w as f32, min[1] + h as f32])
 }
 
+/// The host's screen (those off for hop included) that `desk` (its own pixels) is on.
+fn display_at(layout: &Layout, host: Host, desk: [f32; 2], units: Units) -> Option<usize> {
+    desktop_of(layout, host)
+        .find(|(_, s)| {
+            let (min, max) = desk_rect(s, units);
+            in_span(desk[0], min[0], max[0]) && in_span(desk[1], min[1], max[1])
+        })
+        .map(|(i, _)| i)
+}
+
 /// What 0–[`ABS_MAX`] spans on `host`, on its desktop: its main screen (Windows), or the bounding box of all its
-/// screens, those off for hop included (Linux).
+/// screens, those off for hop included (Linux). On a Mac the display its cursor is on, which [`Pointer::place`] knows;
+/// here its main screen, where macOS starts the cursor.
 fn abs_area(layout: &Layout, host: Host, map: Map) -> Option<([f32; 2], [f32; 2])> {
     match map.mapping {
-        Mapping::MainScreen => main_screen(layout, host).map(|m| desk_rect(&layout[m], map.units)),
+        Mapping::MainScreen | Mapping::CursorScreen => {
+            main_screen(layout, host).map(|m| desk_rect(&layout[m], map.units))
+        }
         Mapping::Desktop => desktop_of(layout, host)
             .map(|(_, s)| desk_rect(s, map.units))
             .reduce(|(a0, a1), (b0, b1)| ([a0[0].min(b0[0]), a0[1].min(b0[1])], [a1[0].max(b1[0]), a1[1].max(b1[1])])),
@@ -404,7 +426,7 @@ impl Pointer {
             self.cursor[h] = Some(target);
             return out;
         }
-        let absolute = map.mapping == Mapping::Desktop || main_screen(layout, host) == Some(slot);
+        let absolute = map.mapping != Mapping::MainScreen || main_screen(layout, host) == Some(slot);
         let placed = match map.placed {
             Placement::Off => false,
             Placement::Others => !absolute,
@@ -417,6 +439,9 @@ impl Pointer {
             self.cursor[h] = Some(target);
             self.rest = [0.0; 2];
             return out;
+        }
+        if map.mapping == Mapping::CursorScreen {
+            return self.place_on_display(layout, host, map, slot, desk);
         }
         if absolute {
             if let Some(area) = abs_area(layout, host, map) {
@@ -442,6 +467,41 @@ impl Pointer {
         let d = raw.unwrap_or([(target[0] - from[0]) as i32, (target[1] - from[1]) as i32]);
         let _ = out.push(Report::Rel(d));
         self.cursor[h] = Some(target);
+        out
+    }
+
+    /// [`Pointer::place`] on a host that maps the absolute pointer onto the display its cursor is on (macOS): there
+    /// at once where the cursor is on screen `slot` already; otherwise onto the edge of the display it is on, at the
+    /// point nearest to `desk`, a push of [`DISPLAY_PUSH`] across that edge, and onto the display beyond it, at the
+    /// point nearest to `desk` there: `desk` itself where that is `slot`, the next display on the way otherwise (the
+    /// next report goes on from there). Where the cursor is isn't known (after a reset), it is taken to be on the main
+    /// screen, where macOS starts it; its host software's `PointerAt` corrects that ([`Pointer::sync`]).
+    fn place_on_display(&mut self, layout: &Layout, host: Host, map: Map, slot: usize, desk: [f32; 2]) -> Reports {
+        let mut out = Reports::new();
+        let h = host.index();
+        let on =
+            self.cursor[h].and_then(|c| display_at(layout, host, c, map.units)).or_else(|| main_screen(layout, host));
+        let Some(on) = on else { return out };
+        let nearest = |i: usize| {
+            let (min, max) = desk_rect(&layout[i], map.units);
+            let p = [clamp_in(desk[0], min[0], max[0]), clamp_in(desk[1], min[1], max[1])].map(round);
+            (p, (min, max))
+        };
+        let mut to = slot;
+        if on != slot {
+            let (edge, area) = nearest(on);
+            let dir = [0, 1].map(|a| (desk[a] - edge[a]).signum() as i32 * (desk[a] != edge[a]) as i32);
+            let _ = out.push(Report::Abs(to_abs(edge, area)));
+            let _ = out.push(Report::Rel(dir.map(|d| d * DISPLAY_PUSH)));
+            // The display beyond that edge point: the one the push takes the cursor onto. None beyond it (the
+            // arrangement isn't the Mac's own): taken to have gone across all the same.
+            let beyond = [edge[0] + dir[0] as f32, edge[1] + dir[1] as f32];
+            to = display_at(layout, host, beyond, map.units).unwrap_or(slot);
+        }
+        let (at, area) = nearest(to);
+        let _ = out.push(Report::Abs(to_abs(at, area)));
+        self.cursor[h] = Some(at);
+        self.rest = [0.0; 2];
         out
     }
 
@@ -934,6 +994,115 @@ mod tests {
             p.here(&l, Host::Pc1, Map::MAIN_SCREEN).as_slice(),
             &[Report::Abs([0, 16490]), Report::Rel([-551, 0])]
         );
+    }
+
+    /// A Mac's two displays side by side (its own arrangement as the KVM's): the main one at 0,0, the other to its
+    /// right.
+    fn mac() -> Layout {
+        layout(&[
+            Screen::new(Host::Pc1, 1920, 1080, [0, 0]),
+            Screen { desk: [1920, 0], ..Screen::new(Host::Pc1, 1920, 1080, [1920, 0]) },
+        ])
+    }
+
+    fn abs_on(l: &Layout, slot: usize, desk: [f32; 2]) -> Report {
+        Report::Abs(to_abs(desk, desk_rect(&l[slot], Units::Logical)))
+    }
+
+    #[test]
+    fn a_mac_gets_the_absolute_pointer_on_the_display_its_cursor_is_on_and_a_push_across_to_the_next() {
+        let l = mac();
+        let mut r = rules(0);
+        r.maps = [Map::CURSOR_SCREEN; HOSTS];
+        let mut p = Pointer::NEW;
+        p.enter(&l, Host::Pc1);
+        // Where its cursor is isn't known: on the main display, where macOS starts it.
+        assert_eq!(p.here(&l, Host::Pc1, Map::CURSOR_SCREEN).as_slice(), &[abs_on(&l, 0, [960.0, 540.0])]);
+        // 1000 right: 40 pixels onto the second display. Onto the main one's right edge at the same height, a push
+        // across, and there on the second one.
+        let s = p.motion(&l, Host::Pc1, [1000.0, 0.0], 0, &r);
+        assert_eq!(p.screen(), Some(1));
+        assert_eq!(
+            s.reports.as_slice(),
+            &[
+                Report::Abs([ABS_MAX, to_abs([0.0, 540.0], desk_rect(&l[0], Units::Logical))[1]]),
+                Report::Rel([DISPLAY_PUSH, 0]),
+                abs_on(&l, 1, [1960.0, 540.0]),
+            ]
+        );
+        // On that display: absolute alone, onto it.
+        let s = p.motion(&l, Host::Pc1, [10.0, 20.0], 1, &r);
+        assert_eq!(s.reports.as_slice(), &[abs_on(&l, 1, [1970.0, 560.0])]);
+        // And back: onto its left edge, a push to the left, and on the main display.
+        let s = p.motion(&l, Host::Pc1, [-100.0, 0.0], 2, &r);
+        assert_eq!(
+            s.reports.as_slice(),
+            &[abs_on(&l, 1, [1920.0, 560.0]), Report::Rel([-DISPLAY_PUSH, 0]), abs_on(&l, 0, [1870.0, 560.0])]
+        );
+        // Its host software says the cursor is on the second display (a trackpad moved it): from there.
+        assert!(p.sync(&l, Host::Pc1, Map::CURSOR_SCREEN, [2500, 100], 1000, false));
+        let s = p.motion(&l, Host::Pc1, [-10.0, 0.0], 1001, &r);
+        assert_eq!(s.reports.as_slice()[1], Report::Rel([-DISPLAY_PUSH, 0]));
+        assert_eq!(s.reports.as_slice()[2], abs_on(&l, 0, [1860.0, 560.0]));
+    }
+
+    #[test]
+    fn a_mac_cursor_goes_display_by_display_across_a_row_of_three() {
+        let l = layout(&[
+            Screen::new(Host::Pc1, 1920, 1080, [0, 0]),
+            Screen { desk: [1920, 0], ..Screen::new(Host::Pc1, 1920, 1080, [1920, 0]) },
+            Screen { desk: [3840, 0], ..Screen::new(Host::Pc1, 1920, 1080, [3840, 0]) },
+        ]);
+        let mut r = rules(0);
+        r.maps = [Map::CURSOR_SCREEN; HOSTS];
+        let mut p = Pointer::NEW;
+        p.enter(&l, Host::Pc1);
+        p.here(&l, Host::Pc1, Map::CURSOR_SCREEN);
+        p.motion(&l, Host::Pc1, [1500.0, 0.0], 0, &r);
+        p.motion(&l, Host::Pc1, [2000.0, 0.0], 1, &r);
+        assert_eq!(p.screen(), Some(2));
+        let at = p.position().map(|v| v as f32);
+        // The Mac was reset: its cursor is taken to be on the main display, two away. One push takes it onto the
+        // middle display, to its point nearest the pointer...
+        p.forget_cursor(Host::Pc1);
+        assert_eq!(
+            p.here(&l, Host::Pc1, Map::CURSOR_SCREEN).as_slice(),
+            &[abs_on(&l, 0, [1919.0, 540.0]), Report::Rel([DISPLAY_PUSH, 0]), abs_on(&l, 1, [3839.0, 540.0])]
+        );
+        // ...and the next report on across.
+        assert_eq!(
+            p.here(&l, Host::Pc1, Map::CURSOR_SCREEN).as_slice(),
+            &[abs_on(&l, 1, [3839.0, 540.0]), Report::Rel([DISPLAY_PUSH, 0]), abs_on(&l, 2, at)]
+        );
+        assert_eq!(p.here(&l, Host::Pc1, Map::CURSOR_SCREEN).as_slice(), &[abs_on(&l, 2, at)]);
+    }
+
+    #[test]
+    fn a_mac_and_a_windows_pc_each_get_their_own_mapping() {
+        // PC1 a Mac with two displays, PC2 a Windows PC with one screen to the right of them.
+        let mut l = mac();
+        l[2] = Screen::new(Host::Pc2, 1920, 1080, [3840, 0]);
+        let mut r = rules(0);
+        r.maps[Host::Pc1.index()] = Map::CURSOR_SCREEN;
+        r.maps[Host::Pc2.index()] = Map::MAIN_SCREEN;
+        let mut p = Pointer::NEW;
+        p.enter(&l, Host::Pc1);
+        p.here(&l, Host::Pc1, Map::CURSOR_SCREEN);
+        p.motion(&l, Host::Pc1, [1000.0, 0.0], 0, &r);
+        // Off the Mac's second display onto the PC: the Mac's cursor stays at that edge, the PC gets its main screen.
+        let s = p.motion(&l, Host::Pc1, [2000.0, 0.0], 1, &r);
+        assert_eq!(s.hop, Some(Host::Pc2));
+        assert_eq!(s.reports.as_slice(), &[abs_on(&l, 1, [3839.0, 540.0])]);
+        assert_eq!(p.here(&l, Host::Pc2, Map::MAIN_SCREEN).as_slice(), &[Report::Abs([0, 16399])]);
+        // Back onto the Mac: its cursor is still on its second display, so no push.
+        let s = p.motion(&l, Host::Pc2, [-10.0, 0.0], 2, &r);
+        assert_eq!(s.hop, Some(Host::Pc1));
+        assert_eq!(p.here(&l, Host::Pc1, Map::CURSOR_SCREEN).as_slice(), &[abs_on(&l, 1, [3839.0, 540.0])]);
+        // A reset of the Mac: its cursor is taken to be on its main display again, and pushed across from there.
+        p.forget_cursor(Host::Pc1);
+        let s = p.here(&l, Host::Pc1, Map::CURSOR_SCREEN);
+        assert_eq!(s.as_slice()[0], abs_on(&l, 0, [1919.0, 540.0]));
+        assert_eq!(s.as_slice()[1], Report::Rel([DISPLAY_PUSH, 0]));
     }
 
     #[test]

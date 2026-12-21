@@ -2852,6 +2852,11 @@ impl Engine {
                 }
             }
             hop::Report::Rel(mut d) => {
+                // A push from one of a Mac's displays to the next (`Mapping::CursorScreen`): the buttons stay on the
+                // absolute pointer, so a drag goes across and is let go there; on the mouse they would stay held.
+                let pushed = self.config.mapping(host) == ctrl::Mapping::CursorScreen
+                    && self.config.bt_pointer(host) != BtPointer::Relative;
+                let buttons = if pushed { 0 } else { buttons };
                 // The mouse report carries ±32767 each way: a longer move (a park) takes several.
                 let (mut wheel, mut pan) = (wheel, pan);
                 loop {
@@ -6945,6 +6950,39 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_gets_its_cursor_pushed_across_onto_its_other_display_with_a_drag_held_on_the_absolute_pointer() {
+        let mut e = hopping();
+        // PC1 a Mac: logical pixels, the absolute pointer on the display its cursor is on; its second display left.
+        let second = ctrl::Screen { desk: [-1920, 0], ..ctrl::Screen::new(Host::Pc1, 1920, 1080, [-1920, 0]) };
+        for v in [
+            ConfigValue::HopMapping(Host::Pc1, ctrl::Mapping::CursorScreen),
+            ConfigValue::HopUnits(Host::Pc1, ctrl::Units::Logical),
+            ConfigValue::Screen(0, 2, second),
+        ] {
+            e.set_config(v, Origin::Software).unwrap();
+        }
+        drain(&mut e);
+        // A press, held: on the absolute pointer.
+        e.device_report(Port::Mouse, 1, &[0x01, 0, 0], T0 + 1);
+        drain(&mut e);
+        // 1000 to the left with it held: 40 into the second display.
+        for t in 0..10 {
+            e.device_report(Port::Mouse, 1, &[0x01, (-100i8) as u8, 0], T0 + 2 + t);
+        }
+        let out = reports(&drain(&mut e));
+        // The crossing: three reports, within what a PC's chip queues an endpoint (four). The push carries no
+        // button, so the drag stays on the absolute pointer, which lets it go on the second display.
+        let rel =
+            normalized::mouse_rel_report(&MouseInput { x: -hop::DISPLAY_PUSH, ..Default::default() }, false, false);
+        let i = out.iter().position(|r| r.2 == rel.to_vec()).expect("no push across");
+        assert_eq!(out[i - 1], (Pc::Pc1, 0x82, abs(1, [0, 16399])));
+        assert_eq!(out[i + 1], (Pc::Pc1, 0x82, abs(1, [32101, 16399])));
+        assert_eq!(out.len(), i + 2, "the crossing is the last motion's reports");
+        e.device_report(Port::Mouse, 1, &[0x00, 0, 0], T0 + 20);
+        assert_eq!(reports(&drain(&mut e)), [(Pc::Pc1, 0x82, abs(0, [32101, 16399]))]);
+    }
+
+    #[test]
     fn a_pc_whose_software_places_its_cursor_gets_the_place_instead_of_relative_motion() {
         let mut e = hopping();
         // PC1 maps its main screen only (Windows); its second screen is left of it.
@@ -7075,6 +7113,42 @@ mod tests {
             kvm_proto::link::bt::pointer_report(0, 32767, at, 0, 0).to_vec()
         )));
         assert_eq!(reports(&out).last(), Some(&(Pc::Pc1, 0x82, abs(0, [0, 16399]))));
+    }
+
+    #[test]
+    fn a_mac_over_bluetooth_gets_its_cursor_pushed_across_its_displays_and_a_drag_let_go_there() {
+        let mut e = hopping_with_a_tablet(ctrl::BtPointer::Absolute);
+        // Bluetooth host 2 a Mac: its main display (the tablet's slot, left of PC1) and a second one left of that.
+        let second = ctrl::Screen { desk: [-1024, 0], ..ctrl::Screen::new(Host::Bt2, 1024, 768, [-2048, 0]) };
+        for v in [
+            ConfigValue::Screen(0, 3, second),
+            ConfigValue::HopMapping(Host::Bt2, ctrl::Mapping::CursorScreen),
+            ConfigValue::HopUnits(Host::Bt2, ctrl::Units::Logical),
+        ] {
+            e.set_config(v, Origin::Software).unwrap();
+        }
+        drain(&mut e);
+        push_until(&mut e, -100, T0 + 1, |e| e.bt_active() == Some(2));
+        // A press on the Mac, held, and 1100 to the left: across onto its second display.
+        e.device_report(Port::Mouse, 1, &[0x01, 0, 0], T0 + 100);
+        drain(&mut e);
+        let mut out = std::vec::Vec::new();
+        for t in 0..11 {
+            e.device_report(Port::Mouse, 1, &[0x01, (-100i8) as u8, 0], T0 + 101 + t);
+            out.extend(bt_inputs(&drain(&mut e)));
+        }
+        let push = kvm_proto::link::bt::mouse_report(0, -hop::DISPLAY_PUSH, 0, 0, 0).to_vec();
+        let i = out.iter().position(|r| r.1 == btreport::MOUSE).expect("no push across");
+        assert_eq!(out[i], (2, btreport::MOUSE, push));
+        let at = (540.0f32 / 767.0 * 32767.0 + 0.5) as u16;
+        assert_eq!(out[i - 1], (2, btreport::POINTER, kvm_proto::link::bt::pointer_report(1, 0, at, 0, 0).to_vec()));
+        assert_eq!(out[i + 1].1, btreport::POINTER);
+        assert_eq!(out[i + 1].2[..2], [1, 0], "the drag goes on on the absolute pointer");
+        // Only that one push on the mouse, and never a button on it.
+        assert_eq!(out.iter().filter(|r| r.1 == btreport::MOUSE).count(), 1);
+        e.device_report(Port::Mouse, 1, &[0x00, 0, 0], T0 + 200);
+        let out = bt_inputs(&drain(&mut e));
+        assert!(out.iter().all(|r| r.1 == btreport::POINTER && r.2[..2] == [0, 0]), "{out:?}");
     }
 
     #[test]

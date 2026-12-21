@@ -889,6 +889,24 @@ mod tests {
         assert!(m.is_empty());
     }
 
+    #[test]
+    fn a_push_from_one_display_to_the_next_keeps_its_place_between_two_positions() {
+        // A Mac's crossing (`Mapping::CursorScreen`): onto the edge, a push across, onto the next display. A position
+        // waiting before it may be replaced, but the three go out in order, none merged into another.
+        let mut m = Motion::default();
+        m.add(2, report::POINTER, &pointer_report(1, 900, 500, 0, 0));
+        assert_eq!(m.add(2, report::POINTER, &pointer_report(1, 0, 500, 0, 0)), None);
+        assert_eq!(
+            m.add(2, report::MOUSE, &mouse_report(0, -50, 0, 0, 0)),
+            Some((2, report::POINTER, pointer_report(1, 0, 500, 0, 0)))
+        );
+        assert_eq!(
+            m.add(2, report::POINTER, &pointer_report(1, 32000, 500, 0, 0)),
+            Some((2, report::MOUSE, mouse_report(0, -50, 0, 0, 0)))
+        );
+        assert_eq!(m.take(), Some((2, report::POINTER, pointer_report(1, 32000, 500, 0, 0))));
+    }
+
     fn roundtrip(m: BtMsg) {
         let mut buf = [0u8; MAX_MSG];
         let n = m.encode(&mut buf).unwrap();

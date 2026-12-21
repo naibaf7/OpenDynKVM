@@ -38,7 +38,6 @@ pub enum UiCmd {
     BoxIdentify(u8),
     Redetect(Port),
     Config(ConfigValue),
-    Save,
     FactoryReset,
     Identify,
     /// Install the RP2354B firmware of a release (a file, or its folder); its module's firmware follows once the KVM
@@ -98,7 +97,9 @@ pub enum UiCmd {
     MirrorExport(Option<PathBuf>),
     /// Read the backup at this path, and what restoring it would change (`Shared::mirror_info`).
     MirrorInfo(PathBuf),
-    /// Restore the backup at this path.
+    /// The same for a backup picked in the browser's chooser (the web build): its file's name and text.
+    MirrorInfoText(PathBuf, String),
+    /// Restore the backup at this path: the one `Shared::mirror_info` holds for it, as shown, else read from the file.
     MirrorRestore(PathBuf),
 }
 
@@ -270,6 +271,9 @@ pub struct Shared {
 pub enum MirrorPick {
     Folder(PathBuf),
     Backup(PathBuf),
+    /// Picked in the browser's chooser: the file's name and text.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    Text(PathBuf, String),
 }
 
 /// A backup picked to restore.
@@ -342,10 +346,15 @@ impl CursorSync {
     }
 }
 
-/// A backup picked to restore: read, checked, and compared with the KVM.
+/// A backup picked to restore (the file at `path`, or `text` when the browser read it): read, checked, and compared
+/// with the KVM.
 #[maybe_async::maybe_async]
-async fn mirror_info(c: &mut Client, path: &std::path::Path) -> Result<MirrorInfo, String> {
-    let backup = mirror::load_from(path).ok_or_else(|| fl!("backup-unreadable"))?;
+async fn mirror_info(c: &mut Client, path: &std::path::Path, text: Option<&str>) -> Result<MirrorInfo, String> {
+    let read = match text {
+        Some(text) => mirror::from_text(text),
+        None => mirror::load_from(path),
+    };
+    let backup = read.ok_or_else(|| fl!("backup-unreadable"))?;
     if !backup.format_known() {
         return Err(fl!("backup-format", format = backup.format));
     }
@@ -357,6 +366,15 @@ async fn mirror_info(c: &mut Client, path: &std::path::Path) -> Result<MirrorInf
     let info = c.info().await.map_err(|e| e.to_string())?;
     let other_kvm = backup.kvm.serial != mirror::serial(&info);
     Ok(MirrorInfo { path: path.to_path_buf(), backup, diff, other_kvm })
+}
+
+/// The KVM's settings offered to the browser's downloads (the web build's backups). Returns the file's name.
+#[cfg(target_arch = "wasm32")]
+async fn download(c: &mut Client, reason: mirror::Reason) -> Result<PathBuf, String> {
+    let env = mirror::capture(c, mirror::Source::Window, reason).await.map_err(|e| e.to_string())?;
+    let name = mirror::file_name(&env);
+    odkvmctl::webio::download(&name, &mirror::to_text(&env));
+    Ok(PathBuf::from(name))
 }
 
 /// An event as the Overview's list shows it; None for the Bluetooth events, which [`bt_changes`] tells with names.
@@ -585,7 +603,6 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
             Err(Error::Device(ErrorCode::NeedsKeyPress)) => Ok(()),
             r => r.map(|_| ()),
         },
-        UiCmd::Save => c.save().await,
         UiCmd::BtPair(on) => c.bt_pair(on).await,
         UiCmd::BtForget(n) => c.bt_forget(n).await,
         UiCmd::BtEraseAll => c.bt_erase_all().await,
@@ -810,17 +827,32 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
         UiCmd::MirrorExport(folder) => {
             // The simulated KVM's settings go only into a folder picked for them, never among the real backups.
             let simulated = c.info().await?.caps & kvm_proto::ctrl::caps::SIMULATED != 0;
+            #[cfg(not(target_arch = "wasm32"))]
             let r = if simulated && folder.is_none() {
                 Ok(Vec::new())
             } else {
                 mirror::export(c, mirror::Source::Window, folder).await.map_err(|e| e.to_string())
+            };
+            // In a browser: offered as a download (there are no backups among which the simulator's could mix).
+            #[cfg(target_arch = "wasm32")]
+            let r = {
+                let _ = (folder, simulated);
+                download(c, mirror::Reason::Manual).await.map(|name| vec![name])
             };
             shared.lock().unwrap().mirror_export = Some(r);
             wake();
             Ok(())
         }
         UiCmd::MirrorInfo(path) => {
-            let r = mirror_info(c, &path).await;
+            let r = mirror_info(c, &path, None).await;
+            let mut s = shared.lock().unwrap();
+            s.mirror_report = None;
+            s.mirror_info = Some(r);
+            wake();
+            Ok(())
+        }
+        UiCmd::MirrorInfoText(path, text) => {
+            let r = mirror_info(c, &path, Some(&text)).await;
             let mut s = shared.lock().unwrap();
             s.mirror_report = None;
             s.mirror_info = Some(r);
@@ -830,17 +862,41 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
         UiCmd::MirrorRestore(path) => {
             shared.lock().unwrap().mirror_busy = true;
             wake();
-            let r = match mirror::load_from(&path) {
-                None => Err(fl!("backup-unreadable")),
-                Some(backup) => {
-                    let simulated = c.info().await?.caps & kvm_proto::ctrl::caps::SIMULATED != 0;
-                    let before = if simulated { mirror::Before::Skip } else { mirror::Before::Backups };
-                    let waiting = || {
-                        shared.lock().unwrap().mirror_waiting = true;
-                        wake();
-                    };
+            // The backup as the card showed it and what it would change; a file only if the card holds none for it.
+            let held = {
+                let sh = shared.lock().unwrap();
+                sh.mirror_info
+                    .as_ref()
+                    .and_then(|i| i.as_ref().ok())
+                    .filter(|i| i.path == path)
+                    .map(|i| i.backup.clone())
+            };
+            let simulated = c.info().await?.caps & kvm_proto::ctrl::caps::SIMULATED != 0;
+            // The copy to undo it with: among the backups here; in a browser, in the downloads (no copy, no restore).
+            #[cfg(not(target_arch = "wasm32"))]
+            let before: Result<_, String> =
+                Ok((if simulated { mirror::Before::Skip } else { mirror::Before::Backups }, None));
+            #[cfg(target_arch = "wasm32")]
+            let before = match simulated {
+                true => Ok((mirror::Before::Skip, None)),
+                false => {
+                    download(c, mirror::Reason::BeforeRestore).await.map(|name| (mirror::Before::Skip, Some(name)))
+                }
+            };
+            let waiting = || {
+                shared.lock().unwrap().mirror_waiting = true;
+                wake();
+            };
+            let r = match (held.or_else(|| mirror::load_from(&path)), before) {
+                (None, _) => Err(fl!("backup-unreadable")),
+                (_, Err(why)) => Err(why),
+                (Some(backup), Ok((before, copy))) => {
                     mirror::restore(c, &backup, mirror::Source::Window, before, waiting)
                         .await
+                        .map(|mut r| {
+                            r.before = r.before.or(copy);
+                            r
+                        })
                         .map_err(|e| e.to_string())
                 }
             };

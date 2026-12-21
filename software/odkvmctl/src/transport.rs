@@ -43,7 +43,20 @@ pub trait Transport: MaybeSend {
     fn simulated_keyboard(&self) -> Option<std::sync::mpsc::Sender<[u8; 8]>> {
         None
     }
+    /// The same KVM opened again, waiting up to [`REOPEN_WAIT`] for it to come back. A PC sees the KVM leave and come
+    /// back when what it presents changes (the absolute pointer, the virtual gamepad, Vial, a mirrored device): the
+    /// handle opened before is gone then (`No such device` on Linux). Err: it didn't come back, or this link has no
+    /// such moment (Bluetooth, the simulator).
+    async fn reopen(&mut self) -> Result<(), String> {
+        Err(crate::fl!("no-kvm-found"))
+    }
 }
+
+/// How long [`Transport::reopen`] waits for the KVM to come back: enumerating on a PC again takes it about a second.
+pub const REOPEN_WAIT: Duration = Duration::from_secs(10);
+
+/// How often [`Transport::reopen`] looks for it meanwhile.
+pub const REOPEN_POLL: Duration = Duration::from_millis(250);
 
 /// How a KVM's control protocol reaches this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +180,8 @@ pub fn open_first() -> Result<Box<dyn Transport>, String> {
 pub struct HidTransport {
     dev: hidapi::HidDevice,
     desc: String,
+    /// The control interface's serial number, to find the same KVM again ([`Transport::reopen`]).
+    serial: String,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -176,7 +191,11 @@ impl HidTransport {
         let dev = api.open_path(&f.path).map_err(|e| {
             if cfg!(target_os = "linux") { crate::fl!("hid-open-linux", error = e.to_string()) } else { e.to_string() }
         })?;
-        Ok(Self { dev, desc: format!("{} {:04x}:{:04x} {}", f.product, f.vid, f.pid, f.path.to_string_lossy()) })
+        Ok(Self {
+            dev,
+            desc: format!("{} {:04x}:{:04x} {}", f.product, f.vid, f.pid, f.path.to_string_lossy()),
+            serial: f.serial.clone(),
+        })
     }
 
     /// The first control interface on USB (the cursor placer's: it needs a PC's).
@@ -207,5 +226,26 @@ impl Transport for HidTransport {
 
     fn describe(&self) -> String {
         self.desc.clone()
+    }
+
+    /// The control interface with the same serial number, or the only one there is: turning Vial on or off changes the
+    /// serial number (Vial finds its interface by a mark in it).
+    fn reopen(&mut self) -> Result<(), String> {
+        let until = std::time::Instant::now() + REOPEN_WAIT;
+        let mut why = crate::fl!("no-kvm-found");
+        while std::time::Instant::now() < until {
+            std::thread::sleep(REOPEN_POLL);
+            let Ok(found) = find_hid() else { continue };
+            let same = found.iter().find(|f| f.serial == self.serial);
+            let Some(f) = same.or_else(|| (found.len() == 1).then(|| &found[0])) else { continue };
+            match Self::open(f) {
+                Ok(t) => {
+                    *self = t;
+                    return Ok(());
+                }
+                Err(e) => why = e,
+            }
+        }
+        Err(why)
     }
 }

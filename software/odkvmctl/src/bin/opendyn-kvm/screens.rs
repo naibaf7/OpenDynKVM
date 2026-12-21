@@ -621,9 +621,20 @@ impl App {
                     }
                     // This computer runs Windows, which puts the absolute pointer on its main screen alone: across all
                     // screens, every position lands off and the other screens can't be reached (2026-11-12).
-                    if cfg!(windows) && s.this_pc().map(Host::pc) == Some(h) && m == Mapping::Desktop {
+                    if cfg!(windows) && s.this_pc().map(Host::pc) == Some(h) && m != Mapping::MainScreen {
                         ui.label("");
                         ui.label(RichText::new(fl!("hop-mapping-windows")).color(ink(ui, WARN)));
+                        ui.end_row();
+                    }
+                    // This computer is a Mac: its coordinates are points (logical pixels), and macOS puts an absolute
+                    // pointer on the display its cursor is on (touchscreen tools find so; Apple doesn't
+                    // document it), what Detect sets (`odkvmctl::screens`).
+                    if cfg!(target_os = "macos")
+                        && s.this_pc().map(Host::pc) == Some(h)
+                        && (m != odkvmctl::screens::MAPPING || u != Units::Logical)
+                    {
+                        ui.label("");
+                        ui.label(RichText::new(fl!("hop-mapping-macos")).color(ink(ui, WARN)));
                         ui.end_row();
                     }
                 }
@@ -633,6 +644,7 @@ impl App {
                 self.placement(ui);
             }
             note(ui, fl!("hop-mapping-note"));
+            note(ui, fl!("hop-macos-note"));
             if screens.iter().any(|x| x.host.is_some_and(|h| h.bt_slot().is_some())) {
                 note(ui, fl!("hop-bt-pointer-note"));
             }

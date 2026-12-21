@@ -15,9 +15,7 @@ use odkvmctl::client::{DeviceSlot, Snapshot};
 use odkvmctl::{autostart, fl, i18n, local, names};
 
 use crate::look::{self, BAD, GOOD, WARN, card, chip, ink, note};
-use crate::worker::UiCmd;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::worker::{MirrorInfo, MirrorPick};
+use crate::worker::{MirrorInfo, MirrorPick, UiCmd};
 use crate::{App, accent_of, config, pc_colors, pcs_per_row, switch_target};
 
 /// How often the Firmware page reads the diagnostics while it is shown.
@@ -25,7 +23,6 @@ const DIAG_EVERY: Duration = Duration::from_secs(2);
 
 /// How long ago a backup was made (`secs` ago), in words: no time zone is known here for a clock time, which the
 /// list's tooltip gives in UTC.
-#[cfg(not(target_arch = "wasm32"))]
 fn age(secs: u64) -> String {
     let (m, h, d) = (secs / 60, secs / 3600, secs / 86_400);
     if m < 1 {
@@ -1143,71 +1140,46 @@ impl App {
                 }
             });
         });
+        // The KVM writes a change 5 s after the last one (software.md §"What is written, when"): no button for it.
+        if flags & status_flags::CONFIG_DIRTY != 0 {
+            note(ui, fl!("unsaved-changes"));
+        }
         ui.add_space(8.0);
         // Outside the locked part: turning configuration back on is asked for from here.
         self.software_control(ui, flags);
         ui.add_space(8.0);
+        self.backup_card(ui, s);
+        ui.add_space(8.0);
+        // Last, after the backups: the one button here that throws settings away.
         ui.add_enabled_ui(!locked, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(fl!("save-now")).clicked() {
-                    self.send(UiCmd::Save);
-                }
-                if ui.button(fl!("factory-settings")).clicked() {
-                    self.hotkeys_loaded = false;
-                    self.send(UiCmd::FactoryReset);
-                }
-                if flags & status_flags::CONFIG_DIRTY != 0 {
-                    note(ui, fl!("unsaved-changes"));
-                }
-            });
+            if ui.button(fl!("factory-settings")).clicked() {
+                self.hotkeys_loaded = false;
+                self.send(UiCmd::FactoryReset);
+            }
         });
-        // The browser build keeps no files, so no backups.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ui.add_space(8.0);
-            self.backup_card(ui, s, locked);
-        }
     }
 
-    /// Backups of the KVM's settings (software.md §9): make one; restore one picked from the list of the backups
-    /// folder's copies (newest first) or from a file, after seeing what it would change.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn backup_card(&mut self, ui: &mut Ui, s: &Snapshot, locked: bool) {
-        let (exported, info, report, picking, picked, busy, waiting) = {
-            let mut sh = self.shared.lock().unwrap();
-            let picked = sh.mirror_picked.take();
-            (
-                sh.mirror_export.clone(),
-                sh.mirror_info.clone(),
-                sh.mirror_report.clone(),
-                sh.mirror_picking,
-                picked,
-                sh.mirror_busy,
-                sh.mirror_waiting,
-            )
+    /// Backups of the KVM's settings (software.md §9): make one here; restoring one goes through its own window
+    /// ([`Self::backup_window`]). In a browser, which keeps no files, a backup is a download.
+    fn backup_card(&mut self, ui: &mut Ui, s: &Snapshot) {
+        let (exported, report, picking, busy) = {
+            let sh = self.shared.lock().unwrap();
+            (sh.mirror_export.clone(), sh.mirror_report.clone(), sh.mirror_picking, sh.mirror_busy)
         };
-        match picked {
-            Some(MirrorPick::Folder(f)) => self.send(UiCmd::MirrorExport(Some(f))),
-            Some(MirrorPick::Backup(f)) => self.pick_backup(f),
-            None => {}
-        }
-        // The folder is listed every frame (cheap); its files are read only when they change.
-        let paths = odkvmctl::mirror::list_backups();
-        if !self.backup_rows.iter().map(|r| &r.path).eq(paths.iter()) {
-            self.backup_rows = odkvmctl::mirror::describe(&paths);
-        }
+        let web = cfg!(target_arch = "wasm32");
         let simulated = s.info.caps & caps::SIMULATED != 0;
-        let this_kvm = odkvmctl::mirror::serial(&s.info);
         card(ui, &fl!("backup-title"), |ui| {
             note(ui, fl!("backup-note"));
             ui.add_space(6.0);
-            // Making one.
             ui.horizontal(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new(RichText::new(fl!("backup-now")).strong())).clicked() {
                     self.send(UiCmd::MirrorExport(None));
                 }
-                if ui.add_enabled(!busy && !picking, egui::Button::new(fl!("backup-to-folder"))).clicked() {
+                if !web && ui.add_enabled(!busy && !picking, egui::Button::new(fl!("backup-to-folder"))).clicked() {
                     self.backup_dialog(false);
+                }
+                if ui.button(fl!("backup-choose")).clicked() {
+                    self.backup_window = true;
                 }
             });
             match &exported {
@@ -1230,67 +1202,235 @@ impl App {
                 }
                 None => {}
             }
-            note(ui, fl!("backup-auto"));
-            ui.add_space(12.0);
-            // Restoring one: the list, a file, and the one picked.
-            ui.label(RichText::new(fl!("backup-restore")).strong());
-            ui.add_space(2.0);
-            if self.backup_rows.is_empty() {
-                note(ui, fl!("backup-none"));
-            } else {
-                let rows = std::mem::take(&mut self.backup_rows);
-                if let Some(p) = self.backup_list(ui, &rows, &this_kvm, !busy) {
-                    self.pick_backup(p);
-                }
-                self.backup_rows = rows;
-            }
-            ui.add_space(2.0);
-            if ui.add_enabled(!busy && !picking, egui::Button::new(fl!("backup-open"))).clicked() {
-                self.backup_dialog(true);
-            }
-            self.backup_picked(ui, info.as_ref(), locked, busy, waiting);
-            match &report {
-                Some(Ok(r)) => {
-                    ui.add_space(6.0);
-                    let (n, skipped) = (r.restored.len(), r.skipped.len());
-                    ui.label(
-                        RichText::new(fl!("backup-restored", count = n, skipped = skipped))
-                            .color(ink(ui, GOOD))
-                            .strong(),
-                    );
-                    if r.before.is_some() {
-                        note(ui, fl!("backup-undo", why = odkvmctl::mirror::Reason::BeforeRestore.text()));
-                    }
-                    for (what, why) in &r.skipped {
-                        note(ui, fl!("backup-skipped", what = what.as_str(), why = why.as_str()));
-                    }
-                }
-                Some(Err(why)) => {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(fl!("backup-restore-failed", reason = why.as_str())).color(ink(ui, BAD)));
-                }
-                None => {}
+            note(ui, if web { fl!("backup-auto-web") } else { fl!("backup-auto") });
+            // The last restore's outcome stays here once its window is closed.
+            if !self.backup_window {
+                Self::restore_report(ui, report.as_ref());
             }
         });
     }
 
+    /// What the last restore did: how many settings changed, the way back, and what was left out.
+    fn restore_report(ui: &mut Ui, report: Option<&Result<odkvmctl::mirror::RestoreReport, String>>) {
+        match report {
+            Some(Ok(r)) => {
+                ui.add_space(6.0);
+                let (n, skipped) = (r.restored.len(), r.skipped.len());
+                ui.label(
+                    RichText::new(fl!("backup-restored", count = n, skipped = skipped)).color(ink(ui, GOOD)).strong(),
+                );
+                match &r.before {
+                    Some(file) if cfg!(target_arch = "wasm32") => {
+                        note(ui, fl!("backup-undo-web", file = file.display().to_string()))
+                    }
+                    Some(_) => note(ui, fl!("backup-undo", why = odkvmctl::mirror::Reason::BeforeRestore.text())),
+                    None => {}
+                }
+                for (what, why) in &r.skipped {
+                    note(ui, fl!("backup-skipped", what = what.as_str(), why = why.as_str()));
+                }
+            }
+            Some(Err(why)) => {
+                ui.add_space(6.0);
+                ui.label(RichText::new(fl!("backup-restore-failed", reason = why.as_str())).color(ink(ui, BAD)));
+            }
+            None => {}
+        }
+    }
+
+    /// Called every frame, whatever the page: takes a file picked in a chooser and, while it is open, shows the
+    /// restore window. That is a window of its own on a desktop, and one drawn inside the page in a browser (a
+    /// canvas has no second window: egui falls back to its own there). The backups are on the left, what the one
+    /// picked would change on the right, Restore and Close at the bottom.
+    pub(crate) fn backup_window(&mut self, ctx: &egui::Context, s: Option<&Snapshot>) {
+        let picked = self.shared.lock().unwrap().mirror_picked.take();
+        match picked {
+            Some(MirrorPick::Folder(f)) => self.send(UiCmd::MirrorExport(Some(f))),
+            Some(MirrorPick::Backup(f)) => self.pick_backup(f),
+            Some(MirrorPick::Text(name, text)) => {
+                self.mirror_backup = Some(name.clone());
+                self.mirror_confirmed = false;
+                self.send(UiCmd::MirrorInfoText(name, text));
+            }
+            None => {}
+        }
+        if !self.backup_window {
+            return;
+        }
+        // The folder is listed every frame while the window is open (cheap); its files are read only when they
+        // change.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let paths = odkvmctl::mirror::list_backups();
+            if !self.backup_rows.iter().map(|r| &r.path).eq(paths.iter()) {
+                self.backup_rows = odkvmctl::mirror::describe(&paths);
+            }
+        }
+        let builder = egui::ViewportBuilder::default()
+            .with_title(fl!("backup-restore"))
+            .with_inner_size([920.0, 600.0])
+            .with_min_inner_size([640.0, 420.0])
+            .with_minimize_button(false);
+        let mut open = true;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("backups"), builder, |ui, class| {
+            if class != egui::ViewportClass::EmbeddedWindow {
+                if ui.input(|i| i.viewport().close_requested()) {
+                    open = false;
+                }
+                // Its own window: the page's background, and the margin a page has.
+                let fill = ui.visuals().panel_fill;
+                egui::CentralPanel::no_frame()
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::same(16)))
+                    .show(ui, |ui| open &= self.backup_window_body(ui, s));
+            } else {
+                // Inside the page: a window of egui's, kept to the size the builder asks for.
+                ui.set_min_size(egui::vec2(820.0, 520.0));
+                open &= self.backup_window_body(ui, s);
+            }
+        });
+        if !open {
+            self.backup_window = false;
+            self.mirror_backup = None;
+            self.mirror_confirmed = false;
+        }
+    }
+
+    /// The restore window's content. Returns false once Close is pressed.
+    fn backup_window_body(&mut self, ui: &mut Ui, s: Option<&Snapshot>) -> bool {
+        let (info, report, picking, busy, waiting) = {
+            let sh = self.shared.lock().unwrap();
+            (sh.mirror_info.clone(), sh.mirror_report.clone(), sh.mirror_picking, sh.mirror_busy, sh.mirror_waiting)
+        };
+        let web = cfg!(target_arch = "wasm32");
+        let locked = s.is_none_or(|s| s.status.flags & status_flags::SW_CONFIG_ALLOWED == 0);
+        let this_kvm = s.map(|s| odkvmctl::mirror::serial(&s.info)).unwrap_or_default();
+        // The backup picked, once the worker has read it and compared it with the KVM.
+        let shown = match &info {
+            Some(Ok(i)) if self.mirror_backup.as_ref() == Some(&i.path) => Some(i.clone()),
+            _ => None,
+        };
+        let mut open = true;
+        // Bottom: what restoring does, Restore and Close.
+        egui::Panel::bottom("backup-buttons").resizable(false).show_separator_line(true).show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(fl!("backup-close")).clicked() {
+                        open = false;
+                    }
+                    let ready = !busy
+                        && !locked
+                        && shown
+                            .as_ref()
+                            .is_some_and(|i| !i.diff.is_empty() && (!i.other_kvm || self.mirror_confirmed));
+                    if ui
+                        .add_enabled(ready, egui::Button::new(RichText::new(fl!("backup-restore-it")).strong()))
+                        .clicked()
+                        && let Some(i) = &shown
+                    {
+                        self.mirror_confirmed = false;
+                        self.mirror_backup = None;
+                        self.send(UiCmd::MirrorRestore(i.path.clone()));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if s.is_none() {
+                            note(ui, fl!("not-connected"));
+                        } else if locked {
+                            note(ui, fl!("backup-locked"));
+                        } else if shown.as_ref().is_some_and(|i| !i.diff.is_empty()) {
+                            note(ui, fl!("backup-restore-first"));
+                        }
+                    });
+                });
+            });
+        });
+        // Left: the backups folder's copies (none in a browser) and a file from elsewhere.
+        egui::Panel::left("backup-list")
+            .resizable(true)
+            .default_size(if web { 220.0 } else { 500.0 })
+            .size_range(200.0..=700.0)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                let enabled = !busy && !picking;
+                let button = ui.add_enabled(enabled, egui::Button::new(fl!("backup-open")));
+                if button.clicked() {
+                    self.backup_dialog(true);
+                }
+                ui.add_space(6.0);
+                if !web && self.backup_rows.is_empty() {
+                    note(ui, fl!("backup-none"));
+                } else if !web {
+                    let rows = std::mem::take(&mut self.backup_rows);
+                    let height = ui.available_height() - 4.0;
+                    if let Some(p) = self.backup_list(ui, &rows, &this_kvm, !busy, height) {
+                        self.pick_backup(p);
+                    }
+                    self.backup_rows = rows;
+                }
+            });
+        // Right: the one picked and what restoring it changes; while restoring, how it goes; then what it did.
+        egui::CentralPanel::no_frame().frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 4))).show(
+            ui,
+            |ui| {
+                egui::ScrollArea::vertical().id_salt("backup-diff").auto_shrink(false).show(ui, |ui| {
+                    if busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(if waiting { fl!("backup-waiting") } else { fl!("backup-restoring") });
+                        });
+                    } else if self.mirror_backup.is_some() {
+                        match (&info, &shown) {
+                            (_, Some(i)) => self.backup_picked(ui, i),
+                            (Some(Err(why)), None) => {
+                                ui.label(RichText::new(why).color(ink(ui, BAD)));
+                            }
+                            // Until the worker has read it and compared it with the KVM.
+                            _ => {
+                                ui.spinner();
+                            }
+                        }
+                    } else if report.is_some() {
+                        Self::restore_report(ui, report.as_ref());
+                    } else {
+                        note(ui, if web { fl!("backup-pick-web") } else { fl!("backup-pick") });
+                    }
+                });
+            },
+        );
+        open
+    }
+
     /// The backups folder's copies, newest first: when, why, the firmware, and a mark on those from another KVM or
-    /// unreadable. Returns the one clicked.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// unreadable, in a list `height` high. Returns the one clicked.
     fn backup_list(
         &self,
         ui: &mut Ui,
         rows: &[odkvmctl::mirror::Listed],
         this_kvm: &str,
         enabled: bool,
+        height: f32,
     ) -> Option<std::path::PathBuf> {
         let now = odkvmctl::mirror::now_secs();
         let (weak, text) = (look::palette(ui).weak, ui.visuals().text_color());
         let accent = ui.visuals().selection.bg_fill;
         let mut clicked = None;
         let width = ui.available_width();
-        // Columns: when, why, firmware, the mark.
-        let cols = [0.0, 0.25, 0.62, 0.78].map(|f| 10.0 + f * (width - 10.0));
+        // Columns: when, why, firmware, the mark; each as wide as its widest text (rows and heading) and a gap.
+        let measure = |t: String, size: f32| {
+            ui.fonts_mut(|f| f.layout_no_wrap(t, egui::FontId::proportional(size), text).size().x)
+        };
+        let widest = |texts: Vec<String>, heading: String| {
+            texts.into_iter().map(|t| measure(t, 14.0)).fold(measure(heading, 12.0), f32::max)
+        };
+        let whens =
+            rows.iter().map(|r| r.made.map_or_else(|| fl!("backup-age-unknown"), |t| age(now.saturating_sub(t))));
+        let whys = rows.iter().map(|r| r.reason.text());
+        let fws = rows.iter().map(|r| r.kvm.as_ref().map_or(String::new(), |k| k.rp_fw.clone()));
+        let gap = 16.0;
+        let mut cols = [10.0; 4];
+        cols[1] = cols[0] + widest(whens.collect(), fl!("backup-col-made")) + gap;
+        cols[2] = cols[1] + widest(whys.collect(), fl!("backup-col-why")) + gap;
+        cols[3] = cols[2] + widest(fws.collect(), fl!("backup-col-firmware")) + gap;
         let header = |ui: &mut Ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
             for (x, t) in cols.iter().zip([fl!("backup-col-made"), fl!("backup-col-why"), fl!("backup-col-firmware")]) {
@@ -1304,164 +1444,115 @@ impl App {
             }
         };
         header(ui);
-        egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
-            for r in rows {
-                let when = r.made.map_or_else(|| fl!("backup-age-unknown"), |t| age(now.saturating_sub(t)));
-                let why = r.reason.text();
-                let fw = r.kvm.as_ref().map_or(String::new(), |k| k.rp_fw.clone());
-                let mark = match &r.kvm {
-                    None => Some((fl!("backup-unreadable-short"), BAD)),
-                    Some(k) if k.serial != this_kvm => Some((fl!("backup-other-kvm-short"), WARN)),
-                    Some(_) => None,
-                };
-                let selected = self.mirror_backup.as_ref() == Some(&r.path);
-                let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 26.0), sense);
-                let label = [when.as_str(), why.as_str(), fw.as_str()].join(", ");
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, &label));
-                let p = ui.painter();
-                if selected {
-                    p.rect_filled(rect, egui::CornerRadius::same(6), accent.gamma_multiply(0.35));
-                } else if resp.hovered() && enabled {
-                    p.rect_filled(rect, egui::CornerRadius::same(6), ui.visuals().widgets.hovered.weak_bg_fill);
+        egui::ScrollArea::vertical().id_salt("backup-rows").max_height(height).auto_shrink([false, true]).show(
+            ui,
+            |ui| {
+                for r in rows {
+                    let when = r.made.map_or_else(|| fl!("backup-age-unknown"), |t| age(now.saturating_sub(t)));
+                    let why = r.reason.text();
+                    let fw = r.kvm.as_ref().map_or(String::new(), |k| k.rp_fw.clone());
+                    let mark = match &r.kvm {
+                        None => Some((fl!("backup-unreadable-short"), BAD)),
+                        Some(k) if k.serial != this_kvm => Some((fl!("backup-other-kvm-short"), WARN)),
+                        Some(_) => None,
+                    };
+                    let selected = self.mirror_backup.as_ref() == Some(&r.path);
+                    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 26.0), sense);
+                    let label = [when.as_str(), why.as_str(), fw.as_str()].join(", ");
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, &label));
+                    let p = ui.painter();
+                    if selected {
+                        p.rect_filled(rect, egui::CornerRadius::same(6), accent.gamma_multiply(0.35));
+                    } else if resp.hovered() && enabled {
+                        p.rect_filled(rect, egui::CornerRadius::same(6), ui.visuals().widgets.hovered.weak_bg_fill);
+                    }
+                    let font = egui::FontId::proportional(14.0);
+                    let y = rect.center().y;
+                    for (x, t, c) in [(cols[0], &when, text), (cols[1], &why, text), (cols[2], &fw, weak)] {
+                        p.text(egui::pos2(rect.left() + x, y), egui::Align2::LEFT_CENTER, t, font.clone(), c);
+                    }
+                    if let Some((m, c)) = &mark {
+                        p.text(
+                            egui::pos2(rect.left() + cols[3], y),
+                            egui::Align2::LEFT_CENTER,
+                            m,
+                            egui::FontId::proportional(12.5),
+                            ink(ui, *c),
+                        );
+                    }
+                    let file = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let exact = r.made.map(odkvmctl::mirror::format_minutes).unwrap_or_default();
+                    let resp = resp.on_hover_text(format!("{exact}\n{file}").trim().to_string());
+                    if resp.clicked() {
+                        clicked = Some(r.path.clone());
+                    }
                 }
-                let font = egui::FontId::proportional(14.0);
-                let y = rect.center().y;
-                for (x, t, c) in [(cols[0], &when, text), (cols[1], &why, text), (cols[2], &fw, weak)] {
-                    p.text(egui::pos2(rect.left() + x, y), egui::Align2::LEFT_CENTER, t, font.clone(), c);
-                }
-                if let Some((m, c)) = &mark {
-                    p.text(
-                        egui::pos2(rect.left() + cols[3], y),
-                        egui::Align2::LEFT_CENTER,
-                        m,
-                        egui::FontId::proportional(12.5),
-                        ink(ui, *c),
-                    );
-                }
-                let file = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let exact = r.made.map(odkvmctl::mirror::format_minutes).unwrap_or_default();
-                let resp = resp.on_hover_text(format!("{exact}\n{file}").trim().to_string());
-                if resp.clicked() {
-                    clicked = Some(r.path.clone());
-                }
-            }
-        });
+            },
+        );
         clicked
     }
 
     /// A backup picked: the worker reads it and compares it with the KVM.
-    #[cfg(not(target_arch = "wasm32"))]
     fn pick_backup(&mut self, path: std::path::PathBuf) {
         self.mirror_backup = Some(path.clone());
         self.mirror_confirmed = false;
         self.send(UiCmd::MirrorInfo(path));
     }
 
-    /// The backup picked, in a box under the list: what it is, what restoring it changes, and Restore / Cancel.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn backup_picked(
-        &mut self,
-        ui: &mut Ui,
-        info: Option<&Result<MirrorInfo, String>>,
-        locked: bool,
-        busy: bool,
-        waiting: bool,
-    ) {
-        if self.mirror_backup.is_none() && !busy {
-            return;
-        }
-        let info = match info {
-            Some(Ok(info)) if self.mirror_backup.as_ref() == Some(&info.path) => Some(info),
-            Some(Err(why)) => {
-                ui.add_space(6.0);
-                ui.label(RichText::new(why).color(ink(ui, BAD)));
-                return;
-            }
-            _ => None,
+    /// The backup picked, on the right of the restore window: what it is, and what restoring it changes.
+    fn backup_picked(&mut self, ui: &mut Ui, info: &MirrorInfo) {
+        let b = &info.backup;
+        // When: as the list has it (the file name's time); a file picked elsewhere by what it says inside.
+        let listed = self.backup_rows.iter().find(|r| r.path == info.path).and_then(|r| r.made);
+        let (when, made) = match listed {
+            Some(t) => (age(odkvmctl::mirror::now_secs().saturating_sub(t)), odkvmctl::mirror::format_minutes(t)),
+            None => (b.written_at.clone(), b.written_at.clone()),
         };
+        ui.label(RichText::new(fl!("backup-picked", why = b.reason.text(), when = when)).strong().size(16.0));
+        let computer = if b.computer.is_empty() { "?" } else { b.computer.as_str() };
+        note(
+            ui,
+            fl!(
+                "backup-picked-made",
+                date = made,
+                computer = computer,
+                fw = b.kvm.rp_fw.as_str(),
+                board = b.kvm.hw.as_str()
+            ),
+        );
+        let file = info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        note(ui, file);
+        if info.other_kvm {
+            ui.add_space(6.0);
+            ui.label(RichText::new(fl!("backup-other-kvm", serial = b.kvm.serial.as_str())).color(ink(ui, WARN)));
+            ui.checkbox(&mut self.mirror_confirmed, fl!("backup-confirm"));
+        }
         ui.add_space(8.0);
-        let p = look::palette(ui);
-        egui::Frame::new()
-            .stroke(egui::Stroke::new(1.0, p.card_stroke))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(if waiting { fl!("backup-waiting") } else { fl!("backup-restoring") });
-                    });
-                    return;
-                }
-                // Until the worker has read it and compared it with the KVM.
-                let Some(info) = info else {
-                    ui.spinner();
-                    return;
-                };
-                let b = &info.backup;
-                // When: as the list has it (the file name's time); a file picked elsewhere by what it says inside.
-                let listed = self.backup_rows.iter().find(|r| r.path == info.path).and_then(|r| r.made);
-                let (when, made) = match listed {
-                    Some(t) => {
-                        (age(odkvmctl::mirror::now_secs().saturating_sub(t)), odkvmctl::mirror::format_minutes(t))
-                    }
-                    None => (b.written_at.clone(), b.written_at.clone()),
-                };
-                ui.label(RichText::new(fl!("backup-picked", why = b.reason.text(), when = when)).strong());
-                let computer = if b.computer.is_empty() { "?" } else { b.computer.as_str() };
-                note(
-                    ui,
-                    fl!(
-                        "backup-picked-made",
-                        date = made,
-                        computer = computer,
-                        fw = b.kvm.rp_fw.as_str(),
-                        board = b.kvm.hw.as_str()
-                    ),
-                );
-                if info.other_kvm {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(fl!("backup-other-kvm", serial = b.kvm.serial.as_str())).color(ink(ui, WARN)),
-                    );
-                    ui.checkbox(&mut self.mirror_confirmed, fl!("backup-confirm"));
-                }
-                ui.add_space(4.0);
-                if info.diff.is_empty() {
-                    note(ui, fl!("backup-nothing"));
-                } else {
-                    ui.label(fl!("backup-diff", count = info.diff.len()));
-                    egui::ScrollArea::vertical().id_salt("backup-diff").max_height(180.0).show(ui, |ui| {
-                        for d in &info.diff {
-                            note(ui, format!("• {}", d.line()));
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-                if locked {
-                    note(ui, fl!("backup-locked"));
-                }
-                ui.horizontal(|ui| {
-                    let ready = !locked && !info.diff.is_empty() && (!info.other_kvm || self.mirror_confirmed);
-                    if ui
-                        .add_enabled(ready, egui::Button::new(RichText::new(fl!("backup-restore-it")).strong()))
-                        .clicked()
-                    {
-                        self.mirror_confirmed = false;
-                        self.mirror_backup = None;
-                        self.send(UiCmd::MirrorRestore(info.path.clone()));
-                    }
-                    if ui.button(fl!("cancel")).clicked() {
-                        self.mirror_backup = None;
-                        self.mirror_confirmed = false;
-                    }
-                });
-                if !info.diff.is_empty() && !locked {
-                    note(ui, fl!("backup-restore-first"));
-                }
-            });
+        if info.diff.is_empty() {
+            note(ui, fl!("backup-nothing"));
+        } else {
+            ui.label(RichText::new(fl!("backup-diff", count = info.diff.len())).strong());
+            ui.add_space(2.0);
+            for d in &info.diff {
+                note(ui, format!("• {}", d.line()));
+            }
+        }
+    }
+
+    /// The browser's file chooser: a backup to restore (the web build has no folders to back up into).
+    #[cfg(target_arch = "wasm32")]
+    fn backup_dialog(&mut self, _restore: bool) {
+        self.shared.lock().unwrap().mirror_picking = true;
+        let (shared, wake) = (self.shared.clone(), self.wake.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let picked = odkvmctl::webio::pick_file().await;
+            let mut sh = shared.lock().unwrap();
+            sh.mirror_picking = false;
+            sh.mirror_picked = picked.map(|(name, text)| MirrorPick::Text(name.into(), text));
+            drop(sh);
+            wake();
+        });
     }
 
     /// The file dialog: a folder to back up into, or a backup to restore.

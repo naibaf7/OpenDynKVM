@@ -398,6 +398,7 @@ pub fn mapping(m: Mapping) -> String {
     match m {
         Mapping::Desktop => fl!("mapping-desktop"),
         Mapping::MainScreen => fl!("mapping-main-screen"),
+        Mapping::CursorScreen => fl!("mapping-cursor-screen"),
     }
 }
 
@@ -1182,7 +1183,7 @@ pub fn parse_value(k: u16, s: &str) -> Result<ConfigValue, String> {
         k if let Some(h) = Host::ALL.iter().copied().find(|h| key::hop_mapping(*h) == k) => ConfigValue::HopMapping(
             h,
             Mapping::from_name(s.trim())
-                .ok_or_else(|| fl!("parse-one-of", value = s, choices = "desktop, main-screen"))?,
+                .ok_or_else(|| fl!("parse-one-of", value = s, choices = "desktop, main-screen, cursor-screen"))?,
         ),
         k if let Some(h) = Host::ALL.iter().copied().find(|h| key::hop_units(*h) == k) => ConfigValue::HopUnits(
             h,

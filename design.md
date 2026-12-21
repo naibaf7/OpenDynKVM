@@ -754,7 +754,7 @@ During firmware *development*, a debug probe still helps for stepping through co
 
 ## 13. Leaner alternative (not recommended)
 Drop the three hubs and the three switches. Use 2× RP2354, each a Full-Speed device to its PC and each running a PIO-USB
-host (the DeskHop approach).
+host.
 - **Cost:** about $10 less.
 - **Trade-offs:**
   - about 0.5 ms more average latency;
