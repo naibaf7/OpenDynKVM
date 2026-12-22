@@ -13,7 +13,7 @@ pub const PAYLOAD_LEN: usize = REPORT_LEN - 2;
 /// The protocol's version. A host and the firmware talk only when theirs are the same: otherwise the host offers the
 /// firmware it came with, and nothing else (`GetInfo` and the `Fw*` requests are all it uses then). Raised with every
 /// change of a message, a config key or a value.
-pub const PROTOCOL_VERSION: u8 = 19;
+pub const PROTOCOL_VERSION: u8 = 20;
 
 /// Vendor usage page and usage of the control interface; hosts discover it by these, not by VID/PID.
 pub const USAGE_PAGE: u16 = 0xFF4B;

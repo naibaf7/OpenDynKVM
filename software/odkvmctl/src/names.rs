@@ -1103,7 +1103,7 @@ pub fn parse_value(k: u16, s: &str) -> Result<ConfigValue, String> {
         }
         k if (key::BT_POLICY_BASE..key::BT_POLICY_BASE + BT_HOSTS as u16).contains(&k) => ConfigValue::BtPolicy(
             (k - key::BT_POLICY_BASE) as u8,
-            BtPolicy::from_name(s).ok_or_else(|| fl!("parse-one-of", value = s, choices = "stay, on-select"))?,
+            BtPolicy::from_name(s).ok_or_else(|| fl!("parse-one-of", value = s, choices = "stay, stay-fast, on-select"))?,
         ),
         k if (key::BT_CONTROL_BASE..key::BT_CONTROL_BASE + BT_HOSTS as u16).contains(&k) => {
             ConfigValue::BtControl((k - key::BT_CONTROL_BASE) as u8, parse_bool(s)?)

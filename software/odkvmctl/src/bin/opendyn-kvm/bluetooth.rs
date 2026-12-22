@@ -274,14 +274,13 @@ impl App {
         card(ui, &fl!("hosts"), |ui| {
             note(ui, fl!("hosts-note"));
             ui.add_space(4.0);
-            egui::Grid::new("bt-hosts").num_columns(6).spacing([12.0, 8.0]).show(ui, |ui| {
+            // Two lines a host: name, policy and state; then whether it may control the KVM, and Forget.
+            egui::Grid::new("bt-hosts").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
                 for h in &s.bt {
                     let i = h.slot as usize - 1;
                     ui.label(RichText::new(format!("{}", h.slot)).strong().color(ink(ui, violet())));
                     if !h.bonded() {
                         ui.label(RichText::new(fl!("slot-free")).color(look::palette(ui).weak));
-                        ui.label("");
-                        ui.label("");
                         ui.label("");
                         ui.label("");
                         ui.end_row();
@@ -303,15 +302,6 @@ impl App {
                         optimistic(&self.shared, v);
                         self.set(v);
                     }
-                    let (state, color) = state_text(h);
-                    let mut line = state;
-                    if st.bt_active == h.slot {
-                        line += &format!(" · {}", fl!("active"));
-                    }
-                    let r = ui.label(RichText::new(line).color(ink(ui, color)));
-                    if h.connected() {
-                        r.on_hover_text(link_text(h));
-                    }
                     let mut policy = h.policy;
                     ui.add_enabled_ui(!locked, |ui| {
                         egui::ComboBox::from_id_salt(("bt-policy", h.slot))
@@ -319,23 +309,36 @@ impl App {
                             .width(170.0)
                             .show_ui(ui, |ui| {
                                 for p in BtPolicy::ALL {
-                                    ui.selectable_value(&mut policy, *p, policy_text(*p));
+                                    ui.selectable_value(&mut policy, *p, policy_text(*p)).on_hover_text(policy_hover(*p));
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text(policy_hover(policy));
                     });
                     if policy != h.policy {
                         let v = ConfigValue::BtPolicy(i as u8, policy);
                         optimistic(&self.shared, v);
                         self.set(v);
                     }
-                    // Whether its software may control the KVM over the module: on only with a tap on the KVM's key.
-                    let mut allow = h.may_control;
-                    let mut label = fl!("host-may-control-check");
-                    if h.may_control && h.in_session() {
-                        label += &format!(" · {}", fl!("host-controls-now"));
+                    // The state last: it grows and shrinks ("active", the software connected), and moves nothing.
+                    let (state, color) = state_text(h);
+                    let mut line = state;
+                    if st.bt_active == h.slot {
+                        line += &format!(" · {}", fl!("active"));
                     }
+                    if h.may_control && h.in_session() {
+                        line += &format!(" · {}", fl!("host-controls-now"));
+                    }
+                    let r = ui.label(RichText::new(line).color(ink(ui, color)));
+                    if h.connected() {
+                        r.on_hover_text(link_text(h));
+                    }
+                    ui.end_row();
+                    // Whether its software may control the KVM over the module: on only with a tap on the KVM's key.
+                    ui.label("");
+                    let mut allow = h.may_control;
                     let r = ui
-                        .add_enabled(!locked, egui::Checkbox::new(&mut allow, label))
+                        .add_enabled(!locked, egui::Checkbox::new(&mut allow, fl!("host-may-control-check")))
                         .on_hover_text(fl!("host-may-control-hover"));
                     if r.changed() {
                         let v = ConfigValue::BtControl(i as u8, allow);
@@ -534,5 +537,14 @@ fn policy_text(p: BtPolicy) -> String {
     match p {
         BtPolicy::StayConnected => fl!("policy-stay"),
         BtPolicy::ConnectWhenSelected => fl!("policy-on-select"),
+        BtPolicy::StayFast => fl!("policy-stay-fast"),
+    }
+}
+
+fn policy_hover(p: BtPolicy) -> String {
+    match p {
+        BtPolicy::StayConnected => fl!("policy-stay-hover"),
+        BtPolicy::ConnectWhenSelected => fl!("policy-on-select-hover"),
+        BtPolicy::StayFast => fl!("policy-stay-fast-hover"),
     }
 }

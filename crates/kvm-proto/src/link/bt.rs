@@ -249,11 +249,17 @@ pub mod report {
 wire_enum! {
     /// What the coprocessor does with a bonded host while another target is active.
     pub enum Policy {
-        /// Keep the link: switching to it takes effect at its next connection event (PCs).
+        /// Keep the link: switching to it takes effect at its next connection event (PCs). While not in use it is
+        /// asked for a long connection interval (30–50 ms, latency 4), and until it has taken the short one again
+        /// after a switch (up to about a second) the pointer moves in steps.
         StayConnected = 0,
         /// Disconnect while not selected, reconnect when selected: many phones and tablets hide their on-screen
         /// keyboard while a hardware keyboard is connected (design.md §13).
         ConnectWhenSelected = 1,
+        /// Keep the link on the short connection interval (7.5–15 ms) even while not in use, so that the pointer
+        /// moves smoothly from the first report after a switch or a screen hop onto it, for some of the host's
+        /// battery and the module's radio time.
+        StayFast = 2,
     }
 }
 
@@ -262,6 +268,7 @@ impl Policy {
         match self {
             Policy::StayConnected => "stay",
             Policy::ConnectWhenSelected => "on-select",
+            Policy::StayFast => "stay-fast",
         }
     }
 
@@ -269,6 +276,7 @@ impl Policy {
         match s {
             "stay" | "stay-connected" => Some(Policy::StayConnected),
             "on-select" | "connect-when-selected" => Some(Policy::ConnectWhenSelected),
+            "stay-fast" => Some(Policy::StayFast),
             _ => None,
         }
     }
@@ -960,6 +968,7 @@ mod tests {
         roundtrip(BtMsg::Passkey { host: 3, value: Some(123456) });
         roundtrip(BtMsg::Passkey { host: 3, value: None });
         roundtrip(BtMsg::Policy { host: 4, policy: Policy::ConnectWhenSelected });
+        roundtrip(BtMsg::Policy { host: 2, policy: Policy::StayFast });
         roundtrip(BtMsg::RequestState);
         roundtrip(BtMsg::EnterRom);
         roundtrip(BtMsg::Host(HostState {

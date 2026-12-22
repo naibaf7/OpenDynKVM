@@ -12,6 +12,8 @@
 //!   bonded host that forgot the KVM pairs anew into its own slot, and both only while pairing is open.
 //! - **Connection interval:** the selected host is asked for 7.5–15 ms, the others for 30–50 ms with latency 4, so
 //!   their connection events take little of the radio's time (they may refuse; some hosts only accept multiples of 15 ms).
+//!   A host whose policy is `StayFast` is asked for the short one all the time: the long one makes the pointer move in
+//!   steps after a switch or a screen hop onto the host, until it has taken the short one (up to about a second).
 //! - **TX power:** +9 dBm at most: 190 mA peaks (datasheet table 6-5) instead of 340 mA at +20 dBm, for the board's
 //!   power budget (design.md §6.1); a desk is a few metres.
 //! - **Pinned hosts:** a host devices are pinned to ([`BtMsg::Select`]'s `pinned`) takes input as the selected one
@@ -332,7 +334,12 @@ fn in_use(s: &State, slot: usize) -> bool {
 
 /// The hosts the module should be connected to now: bonded, and either always connected or in use.
 fn wanted(s: &State, slot: usize) -> bool {
-    s.hosts[slot].bonded() && (s.policies[slot] == Policy::StayConnected || in_use(s, slot))
+    s.hosts[slot].bonded() && (s.policies[slot] != Policy::ConnectWhenSelected || in_use(s, slot))
+}
+
+/// The hosts asked for the short connection interval: those in use, and those whose policy keeps it.
+fn fast(s: &State, slot: usize) -> bool {
+    in_use(s, slot) || s.policies[slot] == Policy::StayFast
 }
 
 /// Pairing closed (ran out, closed by the RP2354B, or a host bonded): a connection without a bond that hasn't started
@@ -894,7 +901,7 @@ async fn connection(
                         // Pairing is closed now: other hosts let in to pair go, and keys left from earlier attempts.
                         drop_unpaired();
                         tidy_keys(stack);
-                        let selected = with(|s| in_use(s, slot));
+                        let selected = with(|s| fast(s, slot));
                         asking.ask(stack, &conn, selected).await;
                     } else if !with(|s| s.hosts[slot].bonded()) {
                         // Paired without a bond (the host didn't ask for one): nothing to reconnect with, so not a host.
@@ -935,7 +942,7 @@ async fn connection(
                     // A pairing exchanges its keys from here on: the parameters wait for its end (`PairingComplete`),
                     // so that this task keeps taking the stack's events meanwhile.
                     if with(|s| s.pairing_peer[slot].is_none()) {
-                        let selected = with(|s| in_use(s, slot));
+                        let selected = with(|s| fast(s, slot));
                         asking.ask(stack, &conn, selected).await;
                     }
                 }
@@ -987,7 +994,7 @@ async fn connection(
                     }
                     // The software asks in bursts: the short interval while they come.
                     if requested {
-                        let was_fast = fast_until.is_some() || with(|s| in_use(s, slot));
+                        let was_fast = fast_until.is_some() || with(|s| fast(s, slot));
                         fast_until = Some(Instant::now() + CONTROL_FAST);
                         if !was_fast {
                             asking.ask(stack, &conn, true).await;
@@ -1079,7 +1086,7 @@ async fn connection(
             }
             Either4::Third(Ctl::Disconnect) => conn.raw().disconnect(),
             Either4::Third(Ctl::Params) => {
-                let selected = with(|s| in_use(s, slot));
+                let selected = with(|s| fast(s, slot));
                 asking.ask(stack, &conn, selected || fast_until.is_some()).await;
             }
             Either4::Fourth(Either3::Second(())) => {
@@ -1090,7 +1097,7 @@ async fn connection(
             Either4::Fourth(Either3::Third(())) => {
                 // The host's software went quiet: back to the interval its place says.
                 fast_until = None;
-                if !with(|s| in_use(s, slot)) {
+                if !with(|s| fast(s, slot)) {
                     asking.ask(stack, &conn, false).await;
                 }
             }
@@ -1156,16 +1163,21 @@ async fn control(stack: &'static St) {
             BtMsg::Select { host, pinned } => {
                 let (old, old_pinned) =
                     with(|s| (core::mem::replace(&mut s.selected, host), core::mem::replace(&mut s.pinned, pinned)));
+                if host != old && host != 0 {
+                    // When the switch was asked for: the interval the host then takes is logged as it comes.
+                    log::line(format_args!("host {host}: selected"));
+                }
                 for (slot, ctl) in CTL.iter().enumerate() {
                     let n = slot as u8 + 1;
                     let bit = 1 << slot;
                     if n != old && n != host && (old_pinned ^ pinned) & bit == 0 {
                         continue;
                     }
-                    let (connected, keep) = with(|s| (s.hosts[slot].connected(), wanted(s, slot)));
+                    let (connected, keep, stays_fast) =
+                        with(|s| (s.hosts[slot].connected(), wanted(s, slot), s.policies[slot] == Policy::StayFast));
                     if connected && !keep {
                         ctl.signal(Ctl::Disconnect);
-                    } else if connected {
+                    } else if connected && !stays_fast {
                         ctl.signal(Ctl::Params);
                     }
                 }
@@ -1214,10 +1226,13 @@ async fn control(stack: &'static St) {
             }
             BtMsg::Policy { host, policy } => {
                 if let Some(slot) = (host as usize).checked_sub(1).filter(|i| *i < MAX_HOSTS) {
-                    with(|s| s.policies[slot] = policy);
+                    let before = with(|s| core::mem::replace(&mut s.policies[slot], policy));
                     let (connected, keep) = with(|s| (s.hosts[slot].connected(), wanted(s, slot)));
                     if connected && !keep {
                         CTL[slot].signal(Ctl::Disconnect);
+                    } else if connected && (before == Policy::StayFast) != (policy == Policy::StayFast) {
+                        // Into or out of `StayFast`: the interval it now calls for.
+                        CTL[slot].signal(Ctl::Params);
                     }
                     ADVERTISE.signal(());
                 }

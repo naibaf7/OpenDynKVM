@@ -825,7 +825,7 @@ The RP2354B side runs on core 0 (`bt::run`); core 1 keeps to the AT32F405 links.
 | 0x62 | RP → BT | `Pair`: open or close pairing, seconds |
 | 0x63 | RP → BT | `Forget`: a host's bond, 0xFF = all |
 | 0x64 | RP → BT | `Passkey`: the six digits typed for a pairing host, or cancel |
-| 0x65 | RP → BT | `Policy`: stay connected, or connect only while selected |
+| 0x65 | RP → BT | `Policy`: stay connected, stay connected on the short interval, or connect only while selected |
 | 0x66 | RP → BT | `RequestState`: every slot's `Host` now |
 | 0x67 | RP → BT | `EnterRom`: restart into the ROM bootloader |
 | 0x68 | RP → BT | `Scan`: look for devices to pair, seconds, or stop |
@@ -932,7 +932,8 @@ dropped. Each connection has a task of its own and holds its slot from the momen
   PC "connected" for a moment and then never again, and the KVM didn't show it). A new pairing also asks for its
   connection parameters only once it is complete, so the connection's task keeps taking events while the keys go
   across.
-- **Connection parameters:** the selected host is asked for 7.5–15 ms, the others for 30–50 ms with latency 4 (`params`).
+- **Connection parameters:** the selected host is asked for 7.5–15 ms, the others for 30–50 ms with latency 4 (`params`),
+  but for a `stay-fast` host the short interval all the time (`fast`).
   The request goes over the link layer first. The ESP32's 4.2 controller takes the command and only its `LE Connection
   Update Complete` says that the host's link layer doesn't know the request (`UNSUPPORTED_REMOTE_FEATURE`), after
   trouble-host has returned: its own fallback to L2CAP never ran, and such a host stayed on its own interval (a
@@ -959,7 +960,13 @@ dropped. Each connection has a task of its own and holds its slot from the momen
   removed on the host too (the app's *Forget* says so). Until then it tries to reconnect with its old keys while the
   module advertises, and the stack turns it away (no key for it).
 
-The selected host is asked for a 7.5–15 ms connection interval, the others for 30–50 ms with latency 4.
+The selected host is asked for a 7.5–15 ms connection interval, the others for 30–50 ms with latency 4. A host on the
+long interval takes the short one only some time after a switch or a screen hop onto it: the request goes out at one of
+its slow connection events, and the host sets the change a few events ahead. Until then the pointer moves in steps
+(the Legion Go, 2026-12-22: up to about a second at 40 ms; the module's log notes each selection and each interval
+taken, `odkvmctl device log`). A host whose policy is *Stay connected, fast* (`stay-fast`) is asked for the short
+interval all the time, and a hop onto it is smooth from the first report, for some of its battery and the module's
+radio time.
 Transmit power is capped at +9 dBm (190 mA peaks, design.md §6.1). Bonds live in the last two flash sectors, which
 the RP2354B never writes (A/B records with a CRC). A save erases one of them, so the module saves only when a slot
 really changes (paired with new keys, forgotten here or by the host; forgetting several is one save): reconnecting
@@ -1750,7 +1757,7 @@ yet); events use request id 0.
 | 0x0080–0x0087 | every device's mode in profile 0–7 (7 bytes, as 0x0030–0x0036); defaults: 0 all Auto; 1 the ports Passthrough, the Bluetooth devices Auto; 2–7 all Auto |
 | 0x0088–0x008F | name of profile 0–7, UTF-8, at most 12 bytes; defaults: work, gaming, profile 2 … profile 7 |
 | 0x0090–0x0093 | name of Bluetooth host slot 1–4 (empty: "BT n") |
-| 0x0098–0x009B | policy of Bluetooth host slot 1–4: stay connected (default), or connect only while selected |
+| 0x0098–0x009B | policy of Bluetooth host slot 1–4: stay connected (default), stay connected on the short interval (`stay-fast`, 0.1.82, protocol 20), or connect only while selected |
 | 0x009C–0x009F | Bluetooth host slot 1–4 may control the KVM over the module (default off; on only with a tap on the key, §8.1) |
 | 0x00A0 | absolute pointer on the KVM's mouse interface (default off; changing it re-enumerates every PC, §4.14) |
 | 0x00A1 | screen hop's acceleration: flat, precision (default), adaptive |
@@ -1823,7 +1830,7 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   - `odkvmctl switch pc1|pc2|pc3|pc4|toggle|next|prev|host1…host4` (PC3 and PC4 on boards from 0.21.0; toggle: the
     host active before; next / previous: the rear panel's order PC1, PC3, PC4, PC2, then the wireless hosts);
   - `odkvmctl wireless` (the four host slots), `wireless pair [stop]`, `wireless passkey <digits>`,
-    `wireless forget <slot|all>`, `wireless name <slot> [<name>]`, `wireless policy <slot> stay|on-select`,
+    `wireless forget <slot|all>`, `wireless name <slot> [<name>]`, `wireless policy <slot> stay|stay-fast|on-select`,
     `wireless erase` (every pairing the module holds, hosts and devices, and a restart of the module), `wireless
     allow <slot>` (from a PC: that host may control the KVM over the module, once the key is tapped), `wireless
     disallow <slot>`, and on a host that reaches the KVM over the module `wireless allow` alone (asks for itself;
