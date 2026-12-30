@@ -533,12 +533,19 @@ async fn run_device(index: usize, handle: &Handle, info: &EnumerationInfo) {
     }
 }
 
-/// Sets a sound card up to play: its stream, 48 kHz, not muted.
+/// Sets a sound card up to play: its stream and its microphone's, 48 kHz, not muted.
 async fn open_card<P: UsbPipe<pipe::Control, pipe::InOut>>(
     ctl: &mut P,
     card: &kvm_audio::uac1::Card,
 ) -> Result<(), PipeError> {
     use kvm_audio::uac1;
+    // Off first, as a PC does. A card that was streaming when it was reset or changed hosts, but kept its power, may not
+    // know that it starts afresh: a Sound Blaster G8's microphone then gave nothing but zeros (2026-12-30).
+    for s in card.capture.iter().chain([&card.playback]) {
+        let off = uac1::select(s, false);
+        let _ = ctl.control_out(&off.setup, off.data()).await;
+    }
+    Timer::after_millis(50).await;
     let on = uac1::select(&card.playback, true);
     ctl.control_out(&on.setup, on.data()).await?;
     // Some cards stall what they have at one setting only: the rate they list and a mute they lack work anyway.
@@ -558,7 +565,7 @@ async fn open_card<P: UsbPipe<pipe::Control, pipe::InOut>>(
             let _ = ctl.control_out(&rate.setup, rate.data()).await;
         }
     }
-    for r in card.mute.iter().flat_map(uac1::unmute) {
+    for r in card.mute.iter().chain(&card.capture_mute).flat_map(uac1::unmute) {
         let _ = ctl.control_out(&r.setup, r.data()).await;
     }
     Ok(())

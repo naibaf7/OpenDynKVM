@@ -192,7 +192,7 @@ Windows needs no drivers.
   port, set it to `normalized`). `odkvmctl config set sound-card on`, or the app's Audio page, then gives every PC a
   sound card that plays there, all PCs at once, each with its own volume. If the DAC has a microphone,
   `odkvmctl config set mic-route active` gives it to the PC that has the keyboard, `pc1` to `pc4` to one PC for good; it
-  takes one of the 3 endpoints above. Playing works, tried with two PCs; the microphone is not tried on hardware yet.
+  takes one of the 3 endpoints above. Tried on hardware: playing with two PCs, the microphone with one.
 
   **Bluetooth hosts can't use DAC Share:** the KVM carries no sound over Bluetooth, neither from laptops, tablets and
   phones paired with it nor to Bluetooth headphones. A paired host keeps playing on its own output; to share the DAC,
@@ -365,7 +365,7 @@ fixed in the 0.21.0 design:
 
 Bluetooth works on the 0.12.0 board with an ESP32-C3 board on a front port (pairing, switching, screen hop onto a
 wireless host), and the PS5 controller with an ESP32 one. Not yet tried on a board: anything of 0.21.0 (PC3 / PC4, Aux 1,
-the power muxes, the Bluetooth module on the board, the switch boxes), DAC Share's microphone, standby with
+the power muxes, the Bluetooth module on the board, the switch boxes), standby with
 remote wakeup, switching monitor inputs over DDC/CI, and the AT32F405 recovery paths; the full list is in
 [DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status). The Windows installer and the Linux packages are not signed yet.
 

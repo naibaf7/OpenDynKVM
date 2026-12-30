@@ -118,8 +118,8 @@ async fn sound(mut ep: synopsys::Endpoint<'static, synopsys::Out>, dev: Dev) -> 
 }
 
 /// EP5 IN: the microphone, a packet every millisecond while the PC records; or a mirrored device's reports
-/// while the microphone is off. Odd and even (micro)frames as in [`sound`]: here the packet waits, and goes out as soon
-/// as its kind is right.
+/// while the microphone is off. A packet waits until the PC asks for it, in whichever (micro)frame that is
+/// ([`otg::Port::iso_in_next`]).
 #[embassy_executor::task(pool_size = 2)]
 async fn microphone(mut ep: synopsys::Endpoint<'static, synopsys::In>, dev: Dev) -> ! {
     const EP: usize = MIC_EP as usize;
@@ -136,25 +136,20 @@ async fn microphone(mut ep: synopsys::Endpoint<'static, synopsys::In>, dev: Dev)
         }
         ep.wait_enabled().await;
         let mut feed = Feed::new();
-        let mut odd = false;
         let mut buf = [0u8; MAX_BYTES];
         let mut n = feed.packet(&link::MIC[dev as usize], &mut buf);
+        port.iso_in_abort(EP);
         while port.is_isochronous(addr) {
             // Waits until the packet before has gone.
-            match select(ep.write(&buf[..n]), Timer::after_millis(4)).await {
+            match select(ep.write(&buf[..n]), Timer::after_millis(10)).await {
                 Either::First(Ok(())) => {
-                    if !port.is_high_speed() {
-                        odd = port.frame_number() & 1 == 0;
-                    }
-                    port.set_iso_in_odd(EP, odd);
+                    port.iso_in_next(EP);
                     n = feed.packet(&link::MIC[dev as usize], &mut buf);
                 }
                 // Switched off.
                 Either::First(Err(_)) => break,
-                Either::Second(()) => {
-                    odd = !odd;
-                    port.set_iso_in_odd(EP, odd);
-                }
+                // The PC hasn't asked for a while, or the endpoint is stuck: afresh.
+                Either::Second(()) => port.iso_in_abort(EP),
             }
         }
     }

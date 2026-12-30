@@ -156,17 +156,85 @@ impl Port {
         ty == Eptyp::ISOCHRONOUS
     }
 
-    /// The (micro)frames, odd or even, in which isochronous IN endpoint `ep` sends its packet.
-    pub fn set_iso_in_odd(self, ep: usize, odd: bool) {
+    /// The packet just written to isochronous IN endpoint `ep` goes out in the next (micro)frame; if the PC doesn't ask
+    /// in that one, [`Port::iso_in_incomplete`] moves it on to the one after, until it does.
+    pub fn iso_in_next(self, ep: usize) {
         critical_section::with(|_| {
-            let reg = self.regs().diepctl(ep);
-            reg.modify(|w| if odd { w.set_soddfrm_sd1pid(true) } else { w.set_sd0pid_sevnfrm(true) });
+            self.iso_in_move_on(ep);
+            // Set again for each packet: the driver writes the whole mask when the bus is reset, suspended or resumed.
+            self.regs().gintmsk().modify(|w| w.set_iisoixfrm(true));
         });
     }
 
-    /// The driver's handler moves an unsent isochronous packet to the other kind of (micro)frame whenever the flag "end
-    /// of periodic frame" is up, and it never clears it: every interrupt for anything else would move the microphone's
-    /// packet out of the microframe the PC asks in. The `microphone` task does that itself, when it is needed.
+    fn iso_in_move_on(self, ep: usize) {
+        let odd = self.regs().dsts().read().fnsof() & 1 != 0;
+        self.regs().diepctl(ep).modify(|w| {
+            // Only ever set by writing 1: a packet that has gone meanwhile must not be started once more.
+            w.set_epena(false);
+            w.set_epdis(false);
+            if odd { w.set_sd0pid_sevnfrm(true) } else { w.set_soddfrm_sd1pid(true) }
+        });
+    }
+
+    /// The end of a (micro)frame in which an isochronous packet was due and the PC didn't ask for it (RM v2.02
+    /// §21.5.4.17). At high speed it asks in one microframe of eight.
+    fn iso_in_incomplete(self) {
+        let regs = self.regs();
+        if !regs.gintsts().read().iisoixfr() {
+            return;
+        }
+        regs.gintsts().write(|w| w.set_iisoixfr(true));
+        let odd = regs.dsts().read().fnsof() & 1 != 0;
+        for ep in 1..ENDPOINTS {
+            let ctl = regs.diepctl(ep).read();
+            if ctl.eptyp() == Eptyp::ISOCHRONOUS && ctl.epena() && ctl.eonum_dpid() == odd {
+                self.iso_in_move_on(ep);
+            }
+        }
+    }
+
+    /// Takes back what isochronous IN endpoint `ep` still has to send, as the manual wants it (RM v2.02 §21.5.4.19):
+    /// NAK, wait, off, wait, and the FIFO emptied. The driver waits for neither, which is enough for an endpoint with
+    /// nothing to send; this one always has a packet waiting when the PC stops recording.
+    pub fn iso_in_abort(self, ep: usize) {
+        // A few cycles of the controller's; without the PC's clock (suspended) it may not answer. No longer than this: the
+        // link's interrupt waits meanwhile.
+        const SPINS: usize = 200;
+        let regs = self.regs();
+        critical_section::with(|_| {
+            let int = regs.diepint(ep);
+            if regs.diepctl(ep).read().epena() {
+                int.write(|w| {
+                    w.set_inepne(true);
+                    w.set_epdisd(true);
+                });
+                regs.diepctl(ep).modify(|w| {
+                    w.set_epena(false);
+                    w.set_snak(true);
+                });
+                let _ = (0..SPINS).any(|_| int.read().inepne());
+                regs.diepctl(ep).modify(|w| {
+                    w.set_epena(false);
+                    w.set_snak(true);
+                    w.set_epdis(true);
+                });
+                let _ = (0..SPINS).any(|_| int.read().epdisd());
+                int.write(|w| {
+                    w.set_inepne(true);
+                    w.set_epdisd(true);
+                });
+            }
+            regs.grstctl().write(|w| {
+                w.set_txfflsh(true);
+                w.set_txfnum(ep as _);
+            });
+            let _ = (0..SPINS).any(|_| !regs.grstctl().read().txfflsh());
+        });
+    }
+
+    /// The driver's handler would do the work of [`Port::iso_in_incomplete`] too, whenever it finds the flag "end of
+    /// periodic frame" up. It never clears it, so every interrupt for anything else would move the packet out of the
+    /// microframe the PC asks in.
     fn no_end_of_frame(self) {
         self.regs().gintsts().write(|w| w.set_eopf(true));
     }
@@ -287,6 +355,7 @@ fn host_state() -> HostState<'static> {
 
 #[interrupt]
 fn OTGHS() {
+    Port::Hs.iso_in_incomplete();
     Port::Hs.no_end_of_frame();
     // SAFETY: the driver's own interrupt handler, with its state.
     unsafe { otg::on_interrupt(Port::Hs.regs(), &HS_STATE.as_state()) }
@@ -297,6 +366,7 @@ fn OTGFS() {
     match fs_role() {
         // SAFETY: the drivers' own interrupt handlers, with their state.
         FsRole::Device => unsafe {
+            Port::Fs.iso_in_incomplete();
             Port::Fs.no_end_of_frame();
             otg::on_interrupt(Port::Fs.regs(), &FS_STATE.as_state())
         },
@@ -462,6 +532,9 @@ impl embassy_usb_driver::Bus for Bus {
     }
 
     fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
+        if !enabled && ep_addr.direction() == Direction::In && self.port.is_isochronous(ep_addr) {
+            self.port.iso_in_abort(ep_addr.index());
+        }
         self.inner.endpoint_set_enabled(ep_addr, enabled)
     }
 

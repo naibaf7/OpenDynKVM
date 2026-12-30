@@ -1620,9 +1620,12 @@ from source.
   frame after each packet; at high speed the packets come 8 microframes apart, so it keeps the setting that works, and
   tries the other while no packet comes. **Unverified on hardware.**
 - **The microphone**: alternate setting 1 of its stream switches EP5 IN on. The link's interrupt handler puts the samples
-  into a buffer, and the `microphone` task sends 47, 48 or 49 of them every millisecond, or silence. Odd and even as
-  above. The driver would move an unsent packet to the other kind of microframe at every interrupt, so the handlers clear
-  the flag it goes by (`no_end_of_frame`). **Unverified on hardware.**
+  into a buffer, and the `microphone` task sends 47, 48 or 49 of them every millisecond, or silence. A packet is meant
+  for the next (micro)frame; at the end of each one the PC didn't ask in, the interrupt "incomplete isochronous IN" moves
+  it on to the one after (`iso_in_incomplete`), as at high speed the PC asks in one of eight. The driver would move it at
+  every other interrupt too, so the handlers clear the flag it goes by (`no_end_of_frame`). When the stream is switched
+  off, or a packet stays for 10 ms, the endpoint is stopped and its FIFO emptied the way the manual asks for
+  (`iso_in_abort`), which the driver doesn't do. Verified at high speed (PC1, Linux, 2026-12-30), not at full speed.
 
 ### 5.3 SPI slave link
 

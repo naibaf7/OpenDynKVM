@@ -64,7 +64,7 @@ pub struct Stream {
     terminal: u8,
 }
 
-/// The mute switch of the playback path.
+/// The mute switch of the playback path, or of the microphone's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Mute {
@@ -82,6 +82,7 @@ pub struct Card {
     /// The card's microphone (mono or stereo), if it has one the KVM can read.
     pub capture: Option<Stream>,
     pub mute: Option<Mute>,
+    pub capture_mute: Option<Mute>,
 }
 
 /// Why the KVM can't play to a device.
@@ -221,25 +222,39 @@ pub fn find(config: &[u8]) -> Result<Card, Unusable> {
     let Some(playback) = playback else {
         return Err(if class2 && why == Unusable::NoOutput { Unusable::Class2 } else { why });
     };
-    Ok(Card { playback, capture, mute: find_mute(config, playback.terminal) })
+    let capture_mute = capture.and_then(|c| find_capture_mute(config, c.terminal));
+    Ok(Card { playback, capture, mute: find_mute(config, playback.terminal), capture_mute })
+}
+
+/// The AudioControl interface's own descriptors, with its number.
+fn control(config: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let (mut iface, mut on) = (0, false);
+    descriptors(config).filter_map(move |d| {
+        if d[1] == INTERFACE && d.len() >= 9 {
+            (iface, on) = (d[2], d[5] == AUDIO && d[6] == AUDIOCONTROL);
+        }
+        (on && d[1] == CS_INTERFACE && d.len() >= 3).then_some((iface, d))
+    })
 }
 
 /// The feature unit right behind the stream's terminal, or right before an output that isn't USB.
 fn find_mute(config: &[u8], terminal: u8) -> Option<Mute> {
-    let control = || {
-        let (mut iface, mut on) = (0, false);
-        descriptors(config).filter_map(move |d| {
-            if d[1] == INTERFACE && d.len() >= 9 {
-                (iface, on) = (d[2], d[5] == AUDIO && d[6] == AUDIOCONTROL);
-            }
-            (on && d[1] == CS_INTERFACE && d.len() >= 3).then_some((iface, d))
-        })
-    };
-    let speaker = control()
+    let speaker = control(config)
         .find(|(_, d)| d[2] == OUTPUT_TERMINAL && d.len() >= 9 && u16_at(d, 4) != USB_STREAMING)
         .map(|(_, d)| d[7]);
-    control()
-        .filter(|(_, d)| d[2] == FEATURE_UNIT && d.len() >= 7 && (d[4] == terminal || Some(d[3]) == speaker))
+    mute_of(config, |d| d[4] == terminal || Some(d[3]) == speaker)
+}
+
+/// The feature unit right before the microphone's stream, whose `terminal` is an output of the card's insides.
+fn find_capture_mute(config: &[u8], terminal: u8) -> Option<Mute> {
+    let (_, t) = control(config).find(|(_, d)| d[2] == OUTPUT_TERMINAL && d.len() >= 9 && d[3] == terminal)?;
+    mute_of(config, |d| d[3] == t[7])
+}
+
+/// The first feature unit `is` picks that has a mute.
+fn mute_of(config: &[u8], is: impl Fn(&[u8]) -> bool) -> Option<Mute> {
+    control(config)
+        .filter(|(_, d)| d[2] == FEATURE_UNIT && d.len() >= 7 && is(d))
         .find_map(|(iface, d)| {
             let size = d[5].max(1) as usize;
             // one control map per channel, the master's first; the string index ends the descriptor
@@ -363,6 +378,34 @@ mod tests {
         assert_eq!(c.playback.feedback, Some(Feedback { ep: 0x81, period_ms: 8 }));
         let mic = c.capture.unwrap();
         assert_eq!((mic.iface, mic.ep, mic.channels, mic.sync), (2, 0x82, 1, Sync::Synchronous));
+    }
+
+    /// The Sound Blaster G8's USB-2 port: microphone → unit 3 → USB, USB → unit 18 → headphones, a mute in each unit.
+    #[test]
+    fn the_microphone_has_a_mute_of_its_own() {
+        #[rustfmt::skip]
+        let control = [
+            9, 2, 0, 0, 3, 1, 0, 0x80, 50,
+            9, 4, 0, 0, 0, 1, 1, 0, 0,
+            10, 0x24, 1, 0, 1, 0, 0, 2, 1, 2,
+            12, 0x24, 2, 1, 0x01, 0x02, 0, 1, 0, 0, 0, 0,        // microphone, ID 1
+            9, 0x24, 6, 3, 1, 1, 0x01, 0x02, 0,                  // its unit 3
+            9, 0x24, 3, 4, 0x01, 0x01, 0, 3, 0,                  // USB stream out, ID 4, from unit 3
+            12, 0x24, 2, 17, 0x01, 0x01, 0, 2, 3, 0, 0, 0,       // USB stream in, ID 17
+            10, 0x24, 6, 18, 17, 1, 0x01, 0x02, 0x02, 0,         // its unit 18
+            9, 0x24, 3, 19, 0x01, 0x03, 0, 18, 0,                // speaker, ID 19, from unit 18
+        ];
+        let with_terminal = |mut s: Vec<u8>, t: u8| {
+            s[12] = t;
+            s
+        };
+        let play = with_terminal(stream(1, 1, 2, 16, &[48_000], (0x03, 0x09, 196), false), 17);
+        let mic = with_terminal(stream(2, 1, 1, 16, &[48_000], (0x84, 0x05, 194), false), 4);
+        let c = find(&[control.to_vec(), play.clone(), mic].concat()).unwrap();
+        assert_eq!(c.mute, Some(Mute { iface: 0, unit: 18, channels: 1 }));
+        assert_eq!(c.capture_mute, Some(Mute { iface: 0, unit: 3, channels: 1 }));
+        let c = find(&[control.to_vec(), play].concat()).unwrap();
+        assert_eq!((c.capture, c.capture_mute), (None, None));
     }
 
     #[test]
