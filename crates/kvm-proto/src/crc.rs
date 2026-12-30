@@ -32,10 +32,13 @@ const fn crc32_table() -> [u32; 256] {
     table
 }
 
+#[cfg_attr(all(feature = "ram-code", target_os = "none"), unsafe(link_section = ".data.crc16"))]
 static CRC16: [u16; 256] = crc16_table();
 static CRC32: [u32; 256] = crc32_table();
 
 /// CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR.
+#[cfg_attr(all(feature = "ram-code", target_os = "none"), unsafe(link_section = ".data.ram_func"))]
+#[inline(never)]
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0xFFFFu16;
     for &b in data {

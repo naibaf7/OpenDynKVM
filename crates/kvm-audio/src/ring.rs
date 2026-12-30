@@ -55,6 +55,7 @@ impl<const N: usize> Ring<N> {
     }
 
     /// Reader: the oldest frame.
+    #[inline(always)]
     pub fn pop(&self) -> Option<Frame> {
         let tail = self.tail.load(Ordering::Relaxed);
         if self.head.load(Ordering::Acquire) == tail {

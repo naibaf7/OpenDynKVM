@@ -10,6 +10,8 @@ heapless.workspace = true
 defmt = { workspace = true, optional = true }
 
 [features]
+# The link's frames (`link::arq`, `link::frame`) run from RAM: for a chip whose flash is slow (the RP2354B).
+ram-code = []
 # `place::check`, for the tests of crates that use `placed!`.
 place-check = []
 defmt = ["dep:defmt", "heapless/defmt"]

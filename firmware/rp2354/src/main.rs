@@ -117,12 +117,29 @@ fn USBCTRL_IRQ() {
 
 /// The sound output's: it has a packet to send every millisecond, whatever the other tasks are at. Below every other
 /// interrupt.
+///
+/// Its tasks are core 0's, but they can be woken on core 1, and a wake pends `SWI_IRQ_0` in the NVIC of the core it
+/// runs on. embassy-rp's time driver wakes every timer that is due from whichever core schedules the next one, so core
+/// 1's link tasks wake the audio task's timer about one time in a few hundred; that wake was lost, and the sound
+/// stopped for good after some 70-110 packets (2026-12-30). Core 1 has the interrupt too and hands it over by the SIO
+/// doorbell ([`SIO_IRQ_BELL`]).
 static EXECUTOR_AUDIO: InterruptExecutor = InterruptExecutor::new();
 
 #[interrupt]
 unsafe fn SWI_IRQ_0() {
-    // SAFETY: only this handler calls it.
+    if pac::SIO.cpuid().read() != 0 {
+        pac::SIO.doorbell_out_set().write(|w| w.set_doorbell_out_set(1));
+        return;
+    }
+    // SAFETY: only this handler calls it, and only on core 0.
     unsafe { EXECUTOR_AUDIO.on_interrupt() }
+}
+
+/// Core 0's: core 1 rang it, with a wake of the audio task ([`EXECUTOR_AUDIO`]).
+#[interrupt]
+fn SIO_IRQ_BELL() {
+    pac::SIO.doorbell_in_clr().write(|w| w.set_doorbell_in_clr(1));
+    interrupt::SWI_IRQ_0.pend();
 }
 
 /// DVDD comes from the external TLV73311, so the on-chip regulator goes high-impedance (design.md §6). Its
@@ -288,6 +305,10 @@ async fn main(spawner: Spawner) {
     let irq2 = Input::new(p.PIN_38, Pull::Down);
     let seed = embassy_rp::clocks::RoscRng.next_u32();
     spawn_core1(p.CORE1, CORE1_STACK.init(Stack::new()), move || {
+        // A wake of the audio task here goes to core 0 (`SWI_IRQ_0`); the NVIC is each core's own.
+        interrupt::SWI_IRQ_0.set_priority(Priority::P3);
+        // SAFETY: its handler only rings core 0's doorbell on this core.
+        unsafe { interrupt::SWI_IRQ_0.enable() };
         let executor = EXECUTOR1.init(Executor::new());
         executor.run(|s| {
             s.spawn(unwrap!(link1(spi0, cs1, irq1, at1, seed as u8)));
@@ -336,6 +357,9 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(module::dongle_task((seed >> 24) as u8)));
 
     interrupt::SWI_IRQ_0.set_priority(Priority::P3);
+    interrupt::SIO_IRQ_BELL.set_priority(Priority::P3);
+    // SAFETY: its handler only pends `SWI_IRQ_0`.
+    unsafe { interrupt::SIO_IRQ_BELL.enable() };
     EXECUTOR_AUDIO.start(interrupt::SWI_IRQ_0).spawn(unwrap!(audio::run()));
 
     let mut pio = Pio::new(p.PIO0, Irqs);

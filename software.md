@@ -106,9 +106,9 @@ Most of these are in `firmware/common/src/`, which the ESP32-S31 port runs too (
 | 0 | `storage::run`, `system::ticker`, `system::reboots` | Changed config and keymap items to flash (§4.8); engine timers and link error counts; reboots |
 | 0 | `update::run` | The A/B update writer and the `explicit_buy` of a new image (§4.9) |
 | 0 | `selftest::run` | The boot-time self-test (§4.10) |
-| 0 | `audio::run` | The sound output of DAC Share: one isochronous packet to the USB sound card every frame. On an interrupt executor (`SWI_IRQ_0`, lowest interrupt priority), above every other task here; it never calls the engine |
+| 0 | `audio::run` | The sound output of DAC Share: one isochronous packet to the USB sound card every frame. On an interrupt executor (`SWI_IRQ_0`, lowest interrupt priority), above every other task here; it never calls the engine. A wake on core 1 (the time driver wakes due timers from either core) reaches it over the SIO doorbell |
 | 0 | `uartlog::run` | Plain-text event log on `DBG_TX` (§4.10) |
-| 1 | `link1`, `link2` | SPI0/SPI1 master with DMA, one per AT32F405; frame exchange and ARQ (§6). Each owns its AT32F405's NRST/BOOT0 and its PC hub's reset, and reprograms the chip when needed (§4.9) |
+| 1 | `link1`, `link2` | SPI0/SPI1 master, one per AT32F405, each frame moved by the core itself (DMA only for programming the chip); frame exchange and ARQ (§6). Each owns its AT32F405's NRST/BOOT0 and its PC hub's reset, and reprograms the chip when needed (§4.9) |
 
 - **The engine** (`kvm_core::Engine`, §4.4–4.5) is a plain struct behind a thread-mode mutex. It is about 180 KB (measured on the PC, 2026-11-19), so
   it is built where it stays, field by field (`Engine::place`, `kvm_proto::place`), on first use, and `start()` fills it
@@ -117,6 +117,12 @@ Most of these are in `firmware/common/src/`, which the ESP32-S31 port runs too (
   and route the outputs it returns (`kvm.rs`); it never awaits, so each call is a few microseconds.
 - **Cross-core queues** between the engine side and the links are `embassy_sync` channels on the RP2350's hardware
   spinlock. Core 1 runs nothing but the links, so a slow descriptor fetch on core 0 never delays a frame.
+- **Code in RAM:** flash is slow (50 MHz, behind a 16 KB cache that both cores share), and the engine's code pushes
+  everything else out of the cache while the mouse moves. So what has to keep up with the sound runs from RAM
+  (`.data.ram_func`), some 9 KB and the resampler's 8 KB table: the links' loop (`chip::hot`), frames and ARQ
+  (`kvm-proto`'s feature `ram-code`), resampling and mixing (`kvm-audio`). From flash, mixing one PC took 0.7 ms of
+  every 1 ms and a link's frame 0.3 ms, and with the mouse moving up to 20 % of a PC's sound was lost (2026-12-30).
+  Core 0's stack gets the RAM that is left, some 60 KB, of which the deepest calls take about 48 KB *(estimated)*.
 - **At boot**, right after `embassy_rp::init`: `POWMAN.VREG.HIZ = 1` (password-protected write; the core is fed by the
   external TLV73311, design.md §6). The low-power regulator mode is never used.
 
@@ -152,8 +158,9 @@ in host mode (RP2350 datasheet §12.7).
 - **Isochronous packets** (`iso_out`, `iso_in`; the sound card) go over EPX too, with a buffer of
   256 bytes at 0x600. Playback uses `SIE_CTRL.SOF_SYNC`: the controller sends the packet right after the next SOF. The
   card's clock feedback is read straight after, in the same frame. Then EPX is free for about 0.6 ms. A device that NAKs
-  a control transfer holds EPX meanwhile, which can cost sound packets (counted, `odkvmctl sound`). **Unverified on
-  hardware**, also whether the interrupt slots are polled while a packet waits for its SOF.
+  a control transfer holds EPX meanwhile, which can cost sound packets (counted, `odkvmctl sound`). The next packet is mixed
+  right after the last one went out, not after the pause. Tried with a card without clock feedback; the feedback is
+  **unverified on hardware**.
 - **Known limitation:** `SIE_STATUS` error flags are global, so an error on a hardware-polled interrupt slot (e.g. a
   device just unplugged) can fail a concurrent EPX transfer. Enumeration retries absorb it; RP2350's per-endpoint
   `EP_RX_ERROR`/`EP_TX_ERROR` registers could separate them if M1 shows it matters.
@@ -1613,7 +1620,7 @@ from source.
   (TX, request 11), armed for exactly one 72-byte frame.
 - An EXINT on PA4's rising edge (NSS released) ends the frame: the ISR checks the CRC, runs the receive half of the ARQ,
   queues the message, builds the next outgoing frame and re-arms both DMA channels. This takes about 4 µs; the RP2354B
-  keeps 15 µs between frames.
+  keeps 40 µs between frames.
 - **Flow control:** when the inbox is full, a received frame is handled as lost, so the ARQ doesn't acknowledge it and
   the sender repeats it later. The RP2354B side does the same.
 - `IRQ` is high whenever the ARQ has something to send.
@@ -2374,17 +2381,18 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   close, as on Windows); start at login as a launch agent (`~/Library/LaunchAgents/org.opendynkvm.opendyn-kvm.plist`,
   `autostart::BUNDLE_ID`); the boot ROM's drive under `/Volumes`; the firmware in the app's `Contents/Resources`;
   DDC/CI as above (0.1.28).
-- **Linux:** `software/odkvmctl/udev/70-opendyn-kvm.rules` gives the logged-in user access to the control interface's
+- **Linux:** `software/odkvmctl/udev/90-opendyn-kvm-sound.rules` names the KVM's sound card (the USB ID database calls
+  1209:0001 "pid.codes Test PID"), and `70-opendyn-kvm.rules` gives the logged-in user access to the control interface's
   hidraw node, to a switch box's (1209:0002, for direct mode) and to the graphics cards' I2C buses (PCI class 0x03, as
   ddcutil's rule) for DDC/CI; the packages install
-  it, reload udev, and load `i2c-dev` (`modules-load.d`, and `modprobe` on install).
+  both, reload udev, and load `i2c-dev` (`modules-load.d`, and `modprobe` on install).
 - **Installers** (`cargo xtask package`, files in `software/odkvmctl/packaging/`):
   - **Windows:** an NSIS installer for the current user (no administrator rights) to `%LOCALAPPDATA%\Programs\OpenDynKVM`:
     both programs, the icon, the licenses, a Start menu entry, an Apps entry with uninstaller, and the "Start with
     Windows" Run value (ticked by default, the same value the GUI's setting writes). It closes a running copy first.
     Not code-signed yet.
   - **Linux:** a `.deb` (written by xtask itself) and an `.rpm` (`rpmbuild`) with both programs, the menu entry, icons
-    from 16 to 256 px and a scalable one, the udev rule (reloaded on install and removal),
+    from 16 to 256 px and a scalable one, the udev rules (reloaded on install and removal),
     `modules-load.d/opendyn-kvm.conf` (`i2c-dev`) and the licenses. The binaries are built in a Debian 12 container
     (`build-env.sh`, podman or docker, the host's rustup toolchain mounted), so they need glibc 2.35 or later: Debian
     12, Ubuntu 22.04 and later. Built on Fedora 44 directly they would need glibc 2.43.

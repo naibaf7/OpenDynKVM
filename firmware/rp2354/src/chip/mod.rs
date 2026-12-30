@@ -7,17 +7,23 @@ pub mod flash;
 pub mod slots;
 
 use core::mem::MaybeUninit;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 
 use defmt::Format;
+use embassy_futures::yield_now;
 use embassy_rp::adc::{Adc, Async as AdcAsync, Channel};
 use embassy_rp::i2c::I2c;
-use embassy_rp::peripherals::{I2C0, PIO0};
+use embassy_rp::pac;
+use embassy_rp::peripherals::{I2C0, PIO0, SPI0, SPI1};
 use embassy_rp::pio_programs::ws2812::{Grb, PioWs2812};
 use embassy_rp::spi::{self, Spi};
 use embassy_rp::uart::UartTx;
+use embassy_time::Instant;
 use kvm_core::Engine;
 use kvm_core::leds::COUNT;
 use kvm_proto::ctrl::PORTS;
+use kvm_proto::link::FRAME_LEN;
 use static_cell::ConstStaticCell;
 
 use crate::host::{PROBE_BUFFER, ProbeBuffers};
@@ -46,7 +52,79 @@ pub type Leds = PioWs2812<'static, PIO0, 0, COUNT, Grb>;
 /// `DBG_TX` (`write(&[u8])`).
 pub type ConsoleTx = UartTx<'static, embassy_rp::uart::Async>;
 
-impl<T: spi::Instance> LinkSpi for Spi<'static, T, spi::Async> {
+/// The SPI controllers of the links, for [`frame`].
+pub trait LinkInstance: spi::Instance {
+    const REGS: pac::spi::Spi;
+}
+
+impl LinkInstance for SPI0 {
+    const REGS: pac::spi::Spi = pac::SPI0;
+}
+
+impl LinkInstance for SPI1 {
+    const REGS: pac::spi::Spi = pac::SPI1;
+}
+
+/// One frame each way, 23 µs, by core 1 itself, which has only the links to run. By DMA it took two interrupts and as
+/// many wakes, whose code comes from flash: some 300 µs from one frame to the next, and longer while the mouse moved,
+/// where one PC's sound needs three frames a millisecond (2026-12-30).
+#[unsafe(link_section = ".data.ram_func")]
+#[inline(never)]
+fn frame(p: pac::spi::Spi, rx: &mut [u8; FRAME_LEN], tx: &[u8; FRAME_LEN]) {
+    /// Bytes the receive FIFO holds.
+    const FIFO: usize = 8;
+    let (mut sent, mut got) = (0, 0);
+    while got < FRAME_LEN {
+        let sr = p.sr().read();
+        if sr.rne() {
+            rx[got] = p.dr().read().data() as u8;
+            got += 1;
+        }
+        if sent < FRAME_LEN && sent - got < FIFO && sr.tnf() {
+            p.dr().write(|w| w.set_data(tx[sent] as u16));
+            sent += 1;
+        }
+    }
+}
+
+/// About 1 µs from the chip select to the clock, and back: the AT32F405 drives its line, and its DMA stores the last
+/// byte.
+const SELECT_CYCLES: u32 = 150;
+
+/// A future whose code runs from RAM, as far as the compiler puts it into this `poll`: the links' loop.
+pub struct Hot<F>(F);
+
+pub fn hot<F: Future>(f: F) -> Hot<F> {
+    Hot(f)
+}
+
+impl<F: Future> Future for Hot<F> {
+    type Output = F::Output;
+
+    #[unsafe(link_section = ".data.ram_func")]
+    #[inline(never)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: the future inside is pinned with this one, and never moved out.
+        unsafe { self.map_unchecked_mut(|s| &mut s.0) }.poll(cx)
+    }
+}
+
+/// Until `at`, a few µs off: the other link gets its turn, and what is left of the time passes here.
+pub async fn link_gap(at: Instant) {
+    yield_now().await;
+    while Instant::now() < at {}
+}
+
+impl<T: LinkInstance> LinkSpi for Spi<'static, T, spi::Async> {
+    async fn exchange(&mut self, cs: &mut Output<'static>, rx: &mut [u8; FRAME_LEN], tx: &[u8; FRAME_LEN]) -> bool {
+        cs.set_low();
+        cortex_m::asm::delay(SELECT_CYCLES);
+        frame(T::REGS, rx, tx);
+        cortex_m::asm::delay(SELECT_CYCLES);
+        cs.set_high();
+        true
+    }
+
     async fn transfer(&mut self, rx: &mut [u8], tx: &[u8]) -> bool {
         Spi::transfer(self, rx, tx).await.is_ok()
     }

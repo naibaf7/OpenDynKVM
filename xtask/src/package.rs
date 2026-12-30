@@ -8,7 +8,7 @@
 //! | `OpenDynKVM-Setup-<version>.exe` | Windows 10 and 11, per user, no administrator rights (needs `makensis`) |
 //! | `OpenDynKVM-<version>.dmg` | macOS 11 and later, Apple silicon and Intel: `--macos`, on a Mac (Xcode's tools) |
 //!
-//! - The Linux packages hold both programs, the menu entry, the icons, the udev rule (reloaded on install and
+//! - The Linux packages hold both programs, the menu entry, the icons, the udev rules (reloaded on install and
 //!   removal) and the `i2c-dev` module setting for DDC/CI (loaded on install and at boot). Starting at login is each
 //!   user's choice, in the GUI.
 //! - The Linux binaries are built in a Debian 12 container (podman or docker; the image is made on first use from
@@ -488,12 +488,9 @@ fn linux_tree(
     for (rel, data) in icon_files(icons) {
         size += put(tree, &format!("usr/share/{rel}"), data, 0o644)?;
     }
-    size += put(
-        tree,
-        "usr/lib/udev/rules.d/70-opendyn-kvm.rules",
-        &fs::read(pkg.join("udev/70-opendyn-kvm.rules"))?,
-        0o644,
-    )?;
+    for rules in ["70-opendyn-kvm.rules", "90-opendyn-kvm-sound.rules"] {
+        size += put(tree, &format!("usr/lib/udev/rules.d/{rules}"), &fs::read(pkg.join("udev").join(rules))?, 0o644)?;
+    }
     size += put(
         tree,
         "usr/lib/modules-load.d/opendyn-kvm.conf",
@@ -515,10 +512,11 @@ fn linux_tree(
     Ok(size)
 }
 
-/// Reloads udev so that the rule applies to a KVM plugged in already and to the monitors' I2C buses.
+/// Reloads udev so that the rules apply to a KVM plugged in already (its sound card too) and to the monitors' I2C buses.
 const UDEV_RELOAD: &str = "if command -v udevadm >/dev/null 2>&1; then\n\
     udevadm control --reload-rules || true\n\
-    udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev || true\nfi\n";
+    udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev || true\n\
+    udevadm trigger --subsystem-match=sound --property-match=ID_MODEL=OpenDynKVM || true\nfi\n";
 
 /// Loads i2c-dev now (modules-load.d loads it from the next boot on), before the rule is applied to its devices.
 const MODPROBE: &str = "modprobe i2c-dev 2>/dev/null || true\n";
@@ -667,6 +665,7 @@ fn rpm_package(rpmbuild: &Path, tree: &Path, stage: &Path, out: &Path) -> Result
          /usr/share/icons/hicolor/*/apps/opendyn-kvm.png\n/usr/share/icons/hicolor/scalable/apps/opendyn-kvm.svg\n\
          /usr/share/{PACKAGE}/firmware\n\
          /usr/lib/udev/rules.d/70-opendyn-kvm.rules\n\
+         /usr/lib/udev/rules.d/90-opendyn-kvm-sound.rules\n\
          /usr/lib/modules-load.d/opendyn-kvm.conf\n\
          /usr/share/licenses/{PACKAGE}\n/usr/share/doc/{PACKAGE}\n",
         textwrap(DESCRIPTION, 78).join("\n"),

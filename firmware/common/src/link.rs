@@ -20,7 +20,7 @@ use kvm_proto::link::{Arq, FRAME_LEN, LinkMsg, MAX_MSG, Msg, PROTOCOL_VERSION, P
 use crate::board::At32Lines;
 use crate::chip::{Input, Output};
 use crate::uartlog::uart_log;
-use crate::{at32isp, audio, kvm, storage};
+use crate::{at32isp, audio, chip, kvm, storage};
 
 /// SPI clock: the AT32F405 slave receives at up to 36 MHz but transmits at only 25 MHz
 /// (DS v2.03 Table 41, analysis.md finding 14).
@@ -28,11 +28,19 @@ pub const SPI_HZ: u32 = 25_000_000;
 /// A link's SPI, as the chip has it: full duplex, `rx` and `tx` of the same length; false if the transfer failed.
 pub trait LinkSpi {
     async fn transfer(&mut self, rx: &mut [u8], tx: &[u8]) -> bool;
+    /// One frame each way, with the chip select around it.
+    async fn exchange(&mut self, cs: &mut Output<'static>, rx: &mut [u8; FRAME_LEN], tx: &[u8; FRAME_LEN]) -> bool {
+        cs.set_low();
+        let ok = self.transfer(rx, tx).await;
+        cs.set_high();
+        ok
+    }
     fn set_frequency(&mut self, hz: u32);
 }
 
-/// Gap between frames for the AT32F405's frame interrupt (software.md §5.3).
-const FRAME_GAP: Duration = Duration::from_micros(15);
+/// From the end of one frame to the next, at least: the AT32F405's frame interrupt checks the one and builds the other
+/// (software.md §5.3).
+const FRAME_GAP: Duration = Duration::from_micros(40);
 const KEEPALIVE: Duration = Duration::from_millis(5);
 const LINK_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -174,7 +182,7 @@ pub async fn run<S: LinkSpi>(
     let mut last: Option<Attempt> = None;
     loop {
         let matched = if last.is_some() { FwCheck::Updated } else { FwCheck::Current };
-        let exit = link_loop(k, &mut spi, &mut cs, &mut irq, seed, check, matched).await;
+        let exit = chip::hot(link_loop(k, &mut spi, &mut cs, &mut irq, seed, check, matched)).await;
         LINK_UP[k].store(false, Ordering::Relaxed);
         seed = seed.wrapping_add(0x55);
         match exit {
@@ -304,9 +312,8 @@ async fn link_loop<S: LinkSpi>(
         }
 
         arq.next_frame().encode(&mut tx);
-        cs.set_low();
-        let ok = spi.transfer(&mut rx, &tx).await;
-        cs.set_high();
+        let ok = spi.exchange(cs, &mut rx, &tx).await;
+        let ended = Instant::now();
         let errors = arq.stats.errors();
         // With no room to keep a message, the frame counts as lost: unacknowledged, the AT32F405 sends it again.
         // (Waiting here instead could deadlock against the dispatcher waiting for room in TO_AT_LO.)
@@ -328,9 +335,9 @@ async fn link_loop<S: LinkSpi>(
         }
         if let Some(m) = got {
             // Sound goes straight to its buffer: it must not wait for core 0.
-            if let Ok(LinkMsg::Audio { dev, data }) = LinkMsg::decode(&m) {
+            if let Some((dev, data)) = LinkMsg::sound(&m) {
                 audio::received(pc(k, dev), data);
-                Timer::after(FRAME_GAP).await;
+                chip::link_gap(ended + FRAME_GAP).await;
                 continue;
             }
             if let (Some(want), Ok(LinkMsg::Hello { proto, fw_version, .. })) = (check, LinkMsg::decode(&m)) {
@@ -343,7 +350,7 @@ async fn link_loop<S: LinkSpi>(
             }
             let _ = FROM_AT[k].try_send(m);
         }
-        Timer::after(FRAME_GAP).await;
+        chip::link_gap(ended + FRAME_GAP).await;
     }
 }
 

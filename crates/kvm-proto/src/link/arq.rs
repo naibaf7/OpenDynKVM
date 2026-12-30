@@ -154,6 +154,7 @@ impl<const Q: usize> Arq<Q> {
     }
 
     /// Frame to send in the coming transaction.
+    #[cfg_attr(all(feature = "ram-code", target_os = "none"), unsafe(link_section = ".data.ram_func"))]
     pub fn next_frame(&mut self) -> Frame {
         let mut f = Frame::idle();
         if self.syn {
@@ -237,6 +238,7 @@ impl<const Q: usize> Arq<Q> {
     }
 
     /// Process the peer's frame from the transaction that just ended. Returns the message it delivered, if any.
+    #[cfg_attr(all(feature = "ram-code", target_os = "none"), unsafe(link_section = ".data.ram_func"))]
     pub fn receive(&mut self, raw: &[u8; FRAME_LEN]) -> Option<Msg> {
         self.stats.frames += 1;
         let now = self.tick;

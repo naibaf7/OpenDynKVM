@@ -67,6 +67,7 @@ impl Frame {
         &self.msg[..self.len as usize]
     }
 
+    #[cfg_attr(all(feature = "ram-code", target_os = "none"), unsafe(link_section = ".data.ram_func"))]
     pub fn encode(&self, out: &mut [u8; FRAME_LEN]) {
         out[0] = MAGIC;
         out[1] = self.flags;
@@ -78,6 +79,7 @@ impl Frame {
         out[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
     }
 
+    #[cfg_attr(all(feature = "ram-code", target_os = "none"), unsafe(link_section = ".data.ram_func"))]
     pub fn decode(raw: &[u8; FRAME_LEN]) -> Result<Self, FrameError> {
         if raw[0] != MAGIC {
             return Err(FrameError::BadMagic);

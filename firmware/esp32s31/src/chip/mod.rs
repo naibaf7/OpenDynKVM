@@ -99,6 +99,16 @@ pub fn spi_config(hz: u32) -> SpiConfig {
     SpiConfig::default().with_frequency(Rate::from_hz(hz)).with_mode(esp_hal::spi::Mode::_0)
 }
 
+/// The links' loop as it is: only the RP2354B needs it in RAM.
+pub fn hot<F: Future>(f: F) -> F {
+    f
+}
+
+/// Until `at`, the time between two frames of a link.
+pub async fn link_gap(at: embassy_time::Instant) {
+    embassy_time::Timer::at(at).await;
+}
+
 impl LinkSpi for Spi {
     async fn transfer(&mut self, rx: &mut [u8], tx: &[u8]) -> bool {
         self.0.transfer_async(rx, tx).await.is_ok()

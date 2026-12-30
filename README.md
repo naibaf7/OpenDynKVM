@@ -32,7 +32,7 @@ Keyboards without their own remapping can be remapped on the KVM with the Vial a
   but Aux 1, which has no passthrough, and an optional ESP32-MINI-1 Bluetooth module.
 - **Wireless** (with the module): up to four more hosts (laptops, tablets, phones) use the KVM's keyboard and mouse
   over Bluetooth, and up to four Bluetooth keyboards, mice and gamepads work like devices on the front ports.
-- **DAC Share** (not tried on hardware yet): the PCs share one USB sound card (DAC) on Aux 1. It plays the sound of all
+- **DAC Share**: the PCs share one USB sound card (DAC) on Aux 1. It plays the sound of all
   four at once, and its microphone goes to one PC at a time.
 
 **Status (2026-12-26):** hardware 0.21.0, described here, was ordered on 2026-12-14; nothing of it has run on a board
@@ -116,15 +116,15 @@ command but `update`).
   asks once ("More info" → "Run anyway").
 - **Debian, Ubuntu:** `sudo apt install ./opendyn-kvm_<version>_amd64.deb`.
   **Fedora, openSUSE:** `sudo dnf install ./opendyn-kvm-<version>-1.x86_64.rpm` (or `zypper install`).
-  Both install the programs, a menu entry and the udev rule that gives the logged-in user access to the KVM and to the
-  monitors' DDC/CI, and load the `i2c-dev` module (now and at every boot).
+  Both install the programs, a menu entry and the udev rules (access to the KVM and to the monitors' DDC/CI for the
+  logged-in user, the name of the KVM's sound card), and load the `i2c-dev` module (now and at every boot).
   The packages are not signed yet. Where RPM refuses unsigned packages ("does not verify: no signature", RPM 6 on
   recent Fedora), install it with `sudo rpm -U --nosignature ./opendyn-kvm-<version>-1.x86_64.rpm`.
 - **Start with the system:** Settings → This computer → "Start with the system, in the tray" in `opendyn-kvm` (a
   setting of this computer and user: the Run entry on Windows, `~/.config/autostart` on Linux). `opendyn-kvm --tray`
   starts with the tray icon only; starting the program again while it runs opens its window. On GNOME the tray icon
   needs the AppIndicator extension; without it the window opens instead.
-- **From source on Linux**, install the udev rule and the module setting once yourself
+- **From source on Linux**, install the udev rules and the module setting once yourself
   ([DEVELOPMENT.md](DEVELOPMENT.md#build-and-test)).
 - **Without a KVM yet:** while none is connected, `opendyn-kvm` offers *Try with a simulated KVM*. Everything acts on
   a made-up KVM, except what doesn't need one: the monitors set up on the Displays page really switch inputs (DDC/CI)
@@ -192,7 +192,7 @@ Windows needs no drivers.
   port, set it to `normalized`). `odkvmctl config set sound-card on`, or the app's Audio page, then gives every PC a
   sound card that plays there, all PCs at once, each with its own volume. If the DAC has a microphone,
   `odkvmctl config set mic-route active` gives it to the PC that has the keyboard, `pc1` to `pc4` to one PC for good; it
-  takes one of the 3 endpoints above. Not tried on hardware yet.
+  takes one of the 3 endpoints above. Playing works, tried with two PCs; the microphone is not tried on hardware yet.
 
   After swapping the device on a passthrough port, run `odkvmctl port <port> redetect`.
 - **Where a device's input goes** (`odkvmctl port <port> route follow|pc1-pc4|host1-host4`, also per profile): by
@@ -360,7 +360,7 @@ fixed in the 0.21.0 design:
 
 Bluetooth works on the 0.12.0 board with an ESP32-C3 board on a front port (pairing, switching, screen hop onto a
 wireless host), and the PS5 controller with an ESP32 one. Not yet tried on a board: anything of 0.21.0 (PC3 / PC4, Aux 1,
-the power muxes, the Bluetooth module on the board, the switch boxes), DAC Share (sound and microphone), standby with
+the power muxes, the Bluetooth module on the board, the switch boxes), DAC Share's microphone, standby with
 remote wakeup, switching monitor inputs over DDC/CI, and the AT32F405 recovery paths; the full list is in
 [DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status). The Windows installer and the Linux packages are not signed yet.
 

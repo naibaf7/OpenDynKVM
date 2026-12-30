@@ -77,7 +77,25 @@ const fn filter() -> [[f32; TAPS]; PHASES + 1] {
     t
 }
 
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), allow(unsafe_code), unsafe(link_section = ".data.filter"))]
 static FILTER: [[f32; TAPS]; PHASES + 1] = filter();
+
+/// The frame at `pos` (0..1) between the two middle ones of `hist`. Not generic, so that this crate's own optimization
+/// level counts.
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), allow(unsafe_code), unsafe(link_section = ".data.ram_func"))]
+#[inline(never)]
+fn between(hist: &[[f32; 2]; TAPS], pos: f32) -> Frame {
+    let p = pos * PHASES as f32;
+    let i = (p as usize).min(PHASES - 1);
+    let t = p - i as f32;
+    let mut sum = [0.0f32; 2];
+    for ((h, a), b) in hist.iter().zip(&FILTER[i]).zip(&FILTER[i + 1]) {
+        let c = a + (b - a) * t;
+        sum[0] += h[0] * c;
+        sum[1] += h[1] * c;
+    }
+    [to_i16(sum[0]), to_i16(sum[1])]
+}
 
 /// Keeps `T` frames waiting; more than twice as many are too many: the reader has fallen behind (it paused), and the
 /// excess is dropped at once.
@@ -101,6 +119,7 @@ impl<const T: usize> Default for Source<T> {
     }
 }
 
+#[inline(always)]
 fn to_i16(v: f32) -> i16 {
     // `as` saturates.
     (if v < 0.0 { v - 0.5 } else { v + 0.5 }) as i16
@@ -114,25 +133,12 @@ impl<const T: usize> Source<T> {
         Self { hist: [[0.0; 2]; 2 * TAPS], at: 0, pos: 0.0, speed: 1.0, level: 0.0, playing: false, underruns: 0 }
     }
 
+    #[inline(always)]
     fn put(&mut self, f: Frame) {
         let f = [f[0] as f32, f[1] as f32];
         self.hist[self.at] = f;
         self.hist[self.at + TAPS] = f;
         self.at = (self.at + 1) % TAPS;
-    }
-
-    /// The frame at `pos` between the two middle ones.
-    fn between(&self) -> Frame {
-        let p = self.pos * PHASES as f32;
-        let i = (p as usize).min(PHASES - 1);
-        let t = p - i as f32;
-        let mut sum = [0.0f32; 2];
-        for ((h, a), b) in self.hist[self.at..self.at + TAPS].iter().zip(&FILTER[i]).zip(&FILTER[i + 1]) {
-            let c = a + (b - a) * t;
-            sum[0] += h[0] * c;
-            sum[1] += h[1] * c;
-        }
-        [to_i16(sum[0]), to_i16(sum[1])]
     }
 
     /// The stream's sample rate, at most [`RATE`]: above it there would be aliasing.
@@ -145,6 +151,12 @@ impl<const T: usize> Source<T> {
     }
 
     /// Fills `out` from `ring`; false (and silence) while the stream is stopped or filling its buffer.
+    #[cfg_attr(
+        all(target_arch = "arm", target_os = "none"),
+        allow(unsafe_code),
+        unsafe(link_section = ".data.ram_func")
+    )]
+    #[inline(never)]
     pub fn read<const N: usize>(&mut self, ring: &Ring<N>, out: &mut [Frame]) -> bool {
         const { assert!(N > 2 * T) };
         out.fill([0; 2]);
@@ -164,7 +176,9 @@ impl<const T: usize> Source<T> {
         let ppm = ((self.level - T as f32) * Self::PPM_PER_FRAME).clamp(-MAX_PPM, MAX_PPM);
         let step = self.speed * (1.0 + ppm * 1e-6);
         for o in out.iter_mut() {
-            *o = self.between();
+            if let Some(h) = self.hist[self.at..].first_chunk() {
+                *o = between(h, self.pos);
+            }
             self.pos += step;
             while self.pos >= 1.0 {
                 self.pos -= 1.0;

@@ -284,6 +284,16 @@ pub enum LinkMsg<'a> {
 }
 
 impl<'a> LinkMsg<'a> {
+    /// The sound in a message, if that is what it is: what [`LinkMsg::decode`] says, in a few instructions.
+    #[inline(always)]
+    pub fn sound(m: &'a [u8]) -> Option<(Dev, &'a [u8])> {
+        match m.split_first()? {
+            (&ty::AUDIO_HS, data) => Some((Dev::Hs, data)),
+            (&ty::AUDIO_FS, data) => Some((Dev::Fs, data)),
+            _ => None,
+        }
+    }
+
     /// Encodes into `out` and returns the length.
     pub fn encode(&self, out: &mut [u8; MAX_MSG]) -> Result<usize, WireError> {
         let mut w = Writer::new(out);
@@ -679,6 +689,9 @@ mod tests {
         roundtrip(LinkMsg::BoxReport { data: &[0xA5; BOX_REPORT_LEN] });
         for dev in [Dev::Hs, Dev::Fs] {
             roundtrip(LinkMsg::Audio { dev, data: &[0x5A; AUDIO_CHUNK] });
+            let mut buf = [0u8; MAX_MSG];
+            let n = LinkMsg::Audio { dev, data: &[0x5A; AUDIO_CHUNK] }.encode(&mut buf).unwrap();
+            assert_eq!(LinkMsg::sound(&buf[..n]), Some((dev, &[0x5A; AUDIO_CHUNK][..])));
             roundtrip(LinkMsg::Volume { dev, muted: true, volume: -60 * 256, recording: false });
             roundtrip(LinkMsg::Volume { dev, muted: false, volume: 0, recording: true });
         }

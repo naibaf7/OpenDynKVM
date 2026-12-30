@@ -13,8 +13,12 @@
 //! - `le` (feature `le-audio`): LE Audio's, for both.
 //!
 //! Everything runs at 48 kHz, 16 bit: a stereo frame is `[left, right]`.
+//!
+//! What runs for every sample ([`source`], [`mix`]) lies in RAM on the RP2354B, code and filter: from flash, through a
+//! cache that both cores' other code keeps pushing it out of, one PC's sound took 0.7 ms of every 1 ms (2026-12-30).
 #![cfg_attr(not(test), no_std)]
-#![forbid(unsafe_code)]
+// Only for the places in RAM below.
+#![deny(unsafe_code)]
 
 #[cfg(feature = "le-audio")]
 pub mod le;

@@ -136,6 +136,8 @@ pub fn microphone(k: usize, buf: &mut [u8; AUDIO_CHUNK]) -> Option<Dev> {
 }
 
 /// Sound from `pc` (core 1).
+#[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
+#[inline(never)]
 pub fn received(pc: Pc, data: &[u8]) {
     let frames =
         data.as_chunks::<4>().0.iter().map(|&[a, b, c, d]| [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])]);
@@ -408,11 +410,19 @@ async fn play_wireless(w: &'static Wireless) -> Option<Plan> {
 }
 
 /// Plays until there is another plan, and returns it.
+///
+/// The next packet is mixed right after the last one went out, before [`PAUSE`] ends: mixed after it, a playing PC's
+/// took longer than what was left of the frame, and every other frame went without a packet (2026-12-30).
 async fn play(plan: &Plan) -> Option<Plan> {
     let mut pacer = Pacer::new();
     let mut sound = Sound::new();
     let mut last: Option<u16> = None;
     let mut since_feedback = 0;
+    let mut frames = [[0i16; 2]; MAX_FRAMES];
+    let mut packet = [0u8; MAX_PACKET];
+    let mut n = pacer.next_frame();
+    sound.read(&mut frames[..n]);
+    let mut len = to_bytes(&frames[..n], &mut packet);
     loop {
         if let Some(next) = PLAN.try_take() {
             PLAYING.store(0, Ordering::Relaxed);
@@ -421,12 +431,6 @@ async fn play(plan: &Plan) -> Option<Plan> {
             }
             return next;
         }
-        let mut frames = [[0i16; 2]; MAX_FRAMES];
-        let n = pacer.next_frame();
-        sound.read(&mut frames[..n]);
-        let mut packet = [0u8; MAX_PACKET];
-        let len = to_bytes(&frames[..n], &mut packet);
-
         match usbh::iso_out(plan.addr, plan.playback.ep, &packet[..len]).await {
             Ok(()) => {
                 PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -477,6 +481,9 @@ async fn play(plan: &Plan) -> Option<Plan> {
         {
             sound.wireless_microphone(w, &mut frames[..n]);
         }
+        n = pacer.next_frame();
+        sound.read(&mut frames[..n]);
+        len = to_bytes(&frames[..n], &mut packet);
         Timer::at(sent + PAUSE).await;
     }
 }

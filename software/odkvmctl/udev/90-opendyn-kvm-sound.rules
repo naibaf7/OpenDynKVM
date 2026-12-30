@@ -1,0 +1,9 @@
+# OpenDynKVM: the name of the KVM's sound card in the desktop's sound settings. PipeWire and PulseAudio take it from the
+# USB ID database before the device's own strings, and that calls the KVM's ID, 1209:0001, "pid.codes Test PID". Others
+# use that ID too, so the KVM is matched by its strings. The packages install this file; by hand:
+#
+#   sudo cp 90-opendyn-kvm-sound.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+#
+# and plug the KVM in again. After 78-sound-card.rules, which looks the name up.
+SUBSYSTEM=="sound", KERNEL=="card*", ATTRS{manufacturer}=="OpenDynKVM", ATTRS{product}=="OpenDynKVM", \
+  ENV{ID_VENDOR_FROM_DATABASE}="OpenDynKVM", ENV{ID_MODEL_FROM_DATABASE}="OpenDynKVM"

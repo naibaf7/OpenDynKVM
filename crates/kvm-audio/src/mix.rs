@@ -41,6 +41,7 @@ impl Default for Mix {
 const KNEE: i32 = 28_000;
 
 /// Rounds the peaks of several loud streams off instead of clipping them; what stays below [`KNEE`] is unchanged.
+#[inline(always)]
 fn limit(v: i32) -> i16 {
     let a = v.abs();
     if a <= KNEE {
@@ -62,6 +63,12 @@ impl Mix {
     }
 
     /// Adds a stream at `gain` ([`Volume::gain`]).
+    #[cfg_attr(
+        all(target_arch = "arm", target_os = "none"),
+        allow(unsafe_code),
+        unsafe(link_section = ".data.ram_func")
+    )]
+    #[inline(never)]
     pub fn add(&mut self, frames: &[Frame], gain: i32) {
         for (s, f) in self.sum.iter_mut().zip(frames) {
             s[0] += (f[0] as i32 * gain) >> 15;
@@ -70,6 +77,12 @@ impl Mix {
     }
 
     /// The sum at the master `gain`.
+    #[cfg_attr(
+        all(target_arch = "arm", target_os = "none"),
+        allow(unsafe_code),
+        unsafe(link_section = ".data.ram_func")
+    )]
+    #[inline(never)]
     pub fn finish(&self, gain: i32, out: &mut [Frame]) {
         for (o, s) in out.iter_mut().zip(&self.sum) {
             *o = s.map(|v| limit(((v as i64 * gain as i64) >> 15) as i32));
