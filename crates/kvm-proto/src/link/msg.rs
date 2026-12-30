@@ -20,6 +20,10 @@ pub mod ty {
     pub const CTRL_REPLY: u8 = 0x31;
     pub const SET_REPORT: u8 = 0x32;
     pub const PROTOCOL_CHANGED: u8 = 0x33;
+    /// Sound the PC plays: OTGHS1's, then OTGFS1's.
+    pub const AUDIO_HS: u8 = 0x34;
+    pub const AUDIO_FS: u8 = 0x35;
+    pub const VOLUME: u8 = 0x36;
     pub const COMMAND: u8 = 0x40;
     pub const PORT_MODE: u8 = 0x41;
     pub const STATUS: u8 = 0x50;
@@ -36,6 +40,8 @@ pub const CTRL_REPLY_CHUNK: usize = MAX_MSG - 8;
 pub const SET_REPORT_MAX: usize = MAX_MSG - 5;
 /// A `BoxReport` carries one whole HID report of the LINK interface (`ext::usb::REPORT_LEN`).
 pub const BOX_REPORT_LEN: usize = 64;
+/// Most sound in one `Audio`: 16 frames of 16-bit stereo, a third of a millisecond.
+pub const AUDIO_CHUNK: usize = 64;
 
 /// `Hello.role` values.
 pub mod role {
@@ -263,6 +269,18 @@ pub enum LinkMsg<'a> {
     BoxReport {
         data: &'a [u8],
     },
+    /// Sound the PC plays: whole frames of 16-bit stereo at 48 kHz. Sent with `Arq::push_audio`, not as a message.
+    Audio {
+        dev: Dev,
+        data: &'a [u8],
+    },
+    /// The PC's own volume control for the KVM's sound card, in 1/256 dB (0 = full), and whether it records from it.
+    Volume {
+        dev: Dev,
+        muted: bool,
+        volume: i16,
+        recording: bool,
+    },
 }
 
 impl<'a> LinkMsg<'a> {
@@ -374,6 +392,20 @@ impl<'a> LinkMsg<'a> {
                 w.u8(ty::BOX_REPORT)?;
                 w.bytes(data)?;
             }
+            LinkMsg::Audio { dev, data } => {
+                w.u8(match dev {
+                    Dev::Hs => ty::AUDIO_HS,
+                    Dev::Fs => ty::AUDIO_FS,
+                })?;
+                w.bytes(data)?;
+            }
+            LinkMsg::Volume { dev, muted, volume, recording } => {
+                w.u8(ty::VOLUME)?;
+                w.u8(dev as u8)?;
+                w.bool(muted)?;
+                w.u16(volume as u16)?;
+                w.bool(recording)?;
+            }
         }
         Ok(w.len())
     }
@@ -440,6 +472,14 @@ impl<'a> LinkMsg<'a> {
                 wake_enabled: r.bool()?,
                 attached: r.u8()?.try_into()?,
             }),
+            ty::AUDIO_HS => LinkMsg::Audio { dev: Dev::Hs, data: r.rest() },
+            ty::AUDIO_FS => LinkMsg::Audio { dev: Dev::Fs, data: r.rest() },
+            ty::VOLUME => LinkMsg::Volume {
+                dev: r.u8()?.try_into()?,
+                muted: r.bool()?,
+                volume: r.u16()? as i16,
+                recording: r.bool()?,
+            },
             ty::PORT_EVENT => LinkMsg::PortEvent(r.u8()?.try_into()?),
             ty::BOX_REPORT => {
                 let data = r.rest();
@@ -592,7 +632,13 @@ mod tests {
                 offset: 57,
                 data: &report[..CTRL_REPLY_CHUNK],
             });
-            roundtrip(LinkMsg::SetReport { dev, iface: 0, report_type: 2, report_id: 0, data: &report[..SET_REPORT_MAX] });
+            roundtrip(LinkMsg::SetReport {
+                dev,
+                iface: 0,
+                report_type: 2,
+                report_id: 0,
+                data: &report[..SET_REPORT_MAX],
+            });
             roundtrip(LinkMsg::ProtocolChanged { dev, iface: 1, protocol: 0 });
             roundtrip(LinkMsg::Command { dev, cmd: Command::RemoteWakeup });
         }
@@ -631,6 +677,11 @@ mod tests {
             roundtrip(LinkMsg::PortEvent(*e));
         }
         roundtrip(LinkMsg::BoxReport { data: &[0xA5; BOX_REPORT_LEN] });
+        for dev in [Dev::Hs, Dev::Fs] {
+            roundtrip(LinkMsg::Audio { dev, data: &[0x5A; AUDIO_CHUNK] });
+            roundtrip(LinkMsg::Volume { dev, muted: true, volume: -60 * 256, recording: false });
+            roundtrip(LinkMsg::Volume { dev, muted: false, volume: 0, recording: true });
+        }
     }
 
     #[test]

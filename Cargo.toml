@@ -2,10 +2,17 @@
 resolver = "3"
 members = ["crates/*", "software/odkvmctl", "xtask"]
 # Each firmware is its own workspace with its own target (see software.md §2).
-exclude = ["firmware/rp2354", "firmware/at32f405", "firmware/at32-box", "firmware/esp32c3", "firmware/esp32"]
+exclude = [
+    "firmware/rp2354",
+    "firmware/at32f405",
+    "firmware/at32-box",
+    "firmware/esp32c3",
+    "firmware/esp32",
+    "firmware/esp32s31",
+]
 
 [workspace.package]
-version = "0.1.82"
+version = "0.1.83"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"
@@ -17,7 +24,10 @@ kvm-core = { path = "crates/kvm-core" }
 kvm-usbdev = { path = "crates/kvm-usbdev" }
 kvm-usbhost = { path = "crates/kvm-usbhost" }
 kvm-map = { path = "crates/kvm-map" }
+kvm-audio = { path = "crates/kvm-audio" }
 kvm-classic = { path = "crates/kvm-classic" }
+kvm-leaudio = { path = "crates/kvm-leaudio" }
+lc3 = { path = "crates/lc3" }
 heapless = "0.9"
 defmt = "1"
 

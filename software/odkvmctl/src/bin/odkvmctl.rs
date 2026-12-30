@@ -99,6 +99,11 @@ enum Cmd {
     },
     #[command(about = fl!("cli-outputs"))]
     Outputs,
+    #[command(about = fl!("cli-sound"))]
+    Sound {
+        #[command(subcommand)]
+        action: Option<SoundAction>,
+    },
     #[command(about = fl!("cli-layout"))]
     Layout {
         #[arg(help = fl!("cli-layout-host"))]
@@ -398,6 +403,15 @@ enum KeymapAction {
 }
 
 #[derive(Subcommand)]
+enum SoundAction {
+    #[command(about = fl!("cli-sound-test"))]
+    Test {
+        #[arg(default_value_t = 5)]
+        seconds: u8,
+    },
+}
+
+#[derive(Subcommand)]
 enum FieldAction {
     #[command(about = fl!("cli-field-list"))]
     List,
@@ -617,7 +631,8 @@ fn print_status(c: &Client, s: &Snapshot) {
     }
     // Wireless hosts only where there are any: a KVM without the module shows the two PCs alone.
     for h in s.bt_bonded() {
-        println!("  {}  {:<14} {}", fl!("cli-host-slot", slot = h.slot), host_state(h), h.name);
+        let sound = names::host_sound(h).map_or_else(String::new, |s| format!("  ({s})"));
+        println!("  {}  {:<14} {}{sound}", fl!("cli-host-slot", slot = h.slot), host_state(h), h.name);
     }
     if st.bt_pairing != 0 {
         println!("  {}", fl!("cli-pairing-open", seconds = st.bt_pairing));
@@ -625,7 +640,7 @@ fn print_status(c: &Client, s: &Snapshot) {
     if st.bt_passkey != 0 {
         println!("  {}", fl!("cli-passkey-waits"));
     }
-    for d in s.devices.iter().filter(|d| d.bonded()) {
+    for d in s.devices.iter().filter(|d| d.bonded() && !d.of_host()) {
         println!("  {}  {:<14} {}", fl!("cli-device-slot", slot = d.slot), device_state(d), device_label(d));
     }
     if st.bt_scan != 0 {
@@ -887,7 +902,8 @@ fn route_target(s: &Snapshot, d: Device) -> Option<Host> {
 }
 
 fn print_devices(s: &Snapshot) {
-    for d in &s.devices {
+    // A host's sound connection is with its host.
+    for d in s.devices.iter().filter(|d| !d.of_host()) {
         if !d.bonded() {
             println!("  {}  ({})", d.slot, fl!("slot-free"));
             continue;
@@ -1707,6 +1723,52 @@ fn field(c: &mut Client, device: &str, action: FieldAction) -> Result<()> {
     Ok(())
 }
 
+/// `odkvmctl sound`: the sound card on a front port, and how playing to it goes; Bluetooth's part in it (the ESP32-S31
+/// port).
+fn sound(c: &mut Client) -> Result<()> {
+    use kvm_proto::ctrl::{PCS, SoundState as S, wireless_sound as w};
+    let s = c.sound()?;
+    let port = s.port.map(names::port_title).unwrap_or_default();
+    let headset = names::headset(s.wireless);
+    if let Some(text) = &headset {
+        println!("{text}");
+    }
+    if s.wireless & w::PHONE != 0 {
+        let playing = s.wireless & w::PHONE_PLAYS != 0;
+        println!("{}", if playing { fl!("sound-phone-plays") } else { fl!("sound-phone-ready") });
+    }
+    match s.state {
+        // With a headset there needn't be a card.
+        S::NoCard if headset.is_some() => {}
+        S::NoCard => println!("{}", fl!("cli-sound-none")),
+        S::Class2 => println!("{}", fl!("cli-sound-class2", port = port)),
+        S::Format => println!("{}", fl!("cli-sound-format", port = port)),
+        S::Failed => println!("{}", fl!("cli-sound-failed", port = port)),
+        S::NoRoom => println!("{}", fl!("cli-sound-no-room", port = port)),
+        S::Starting => println!("{}", fl!("cli-sound-starting", port = port)),
+        S::Playing => {
+            println!("{}", fl!("cli-sound-playing", port = port));
+            let (packets, missed, errors) = (s.packets.to_string(), s.missed.to_string(), s.errors.to_string());
+            println!("{}", fl!("cli-sound-counts", packets = packets, missed = missed, errors = errors));
+            println!("{}", fl!("cli-sound-clock", ppm = format!("{:+}", s.ppm)));
+            let pcs: Vec<_> = (0..PCS).filter(|i| s.playing & (1 << i) != 0).map(|i| format!("PC{}", i + 1)).collect();
+            let pcs = if pcs.is_empty() { "–".to_string() } else { pcs.join(", ") };
+            println!("{}", fl!("cli-sound-pcs", pcs = pcs, stops = s.stops.to_string(), lost = s.lost.to_string()));
+        }
+    }
+    if s.state == S::Playing || headset.is_some() {
+        match (s.microphone, s.listener) {
+            (false, _) => println!("{}", fl!("cli-sound-no-mic")),
+            (true, None) => println!("{}", fl!("cli-sound-mic-nobody")),
+            (true, Some(h)) => {
+                let name = if h.bt_slot().is_some() { names::host_name(h) } else { h.name().to_uppercase() };
+                println!("{}", fl!("cli-sound-mic", pc = name))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `odkvmctl outputs`: what each host is offered and took (hid_mapping.md §6.1).
 fn outputs(c: &mut Client) -> Result<()> {
     use kvm_proto::ctrl::outputs as o;
@@ -2182,7 +2244,10 @@ fn update(sim: bool, file: Option<PathBuf>, module_only: bool) -> Result<()> {
         println!("{}", board_text(&d.board));
         let f = firmware::for_bootloader(&path, board.takes_first()).map_err(anyhow::Error::msg)?;
         println!("{}", f.file.display());
-        println!("{}", fl!("cli-firmware-for", version = names::version(f.version), major = u32::from(f.hw_major)));
+        println!(
+            "{}",
+            fl!("cli-firmware-for", version = names::version(f.version), major = image::hardware(f.hw_major))
+        );
         bootsel::install(d, &f.data, |done, total| progress_line(&fl!("boot-writing"), done, total))
             .map_err(anyhow::Error::msg)?;
         println!();
@@ -2192,7 +2257,7 @@ fn update(sim: bool, file: Option<PathBuf>, module_only: bool) -> Result<()> {
     let mut c = Client::connect(sim).map_err(|e| anyhow::Error::new(e).context(fl!("cli-no-kvm-anywhere")))?;
     let info = c.info()?;
     // The image for the module's chip (an ESP32-C3 if the KVM doesn't know it yet: it is looked up again below).
-    let module = firmware::module_for(&path, c.status()?.bt_chip).map_err(anyhow::Error::msg)?;
+    let module = firmware::module_for(&path, info.hw, c.status()?.bt_chip).map_err(anyhow::Error::msg)?;
     let mismatch = |m: &firmware::Module, v: u32| {
         anyhow::anyhow!(fl!(
             "fw-module-mismatch",
@@ -2209,7 +2274,7 @@ fn update(sim: bool, file: Option<PathBuf>, module_only: bool) -> Result<()> {
         }
         return update_module(&mut c, &m, true);
     }
-    let f = firmware::for_pc(&path).map_err(anyhow::Error::msg)?;
+    let f = firmware::for_pc(&path, info.hw).map_err(anyhow::Error::msg)?;
     image::check_hardware(f.version, f.hw_major, info.hw).map_err(anyhow::Error::msg)?;
     image::check_layout(info.rp_fw, f.version).map_err(anyhow::Error::msg)?;
     if let Some(m) = &module
@@ -2218,7 +2283,7 @@ fn update(sim: bool, file: Option<PathBuf>, module_only: bool) -> Result<()> {
         return Err(mismatch(m, f.version));
     }
     println!("{}", f.file.display());
-    println!("{}", fl!("cli-firmware-for", version = names::version(f.version), major = u32::from(f.hw_major)));
+    println!("{}", fl!("cli-firmware-for", version = names::version(f.version), major = image::hardware(f.hw_major)));
     // A copy of the settings first, in case the update loses them (the window makes one too). Only a real KVM on
     // this protocol: another firmware's settings can't be read.
     match mirror::before_flash(&mut c, mirror::Source::Cli) {
@@ -2229,7 +2294,11 @@ fn update(sim: bool, file: Option<PathBuf>, module_only: bool) -> Result<()> {
     let mut last = None;
     c.update_firmware(&f.data, |state, done, total| {
         if state == FwState::Receiving {
-            progress_line(&format!("RP2354B: {}", names::fw_state(FwState::Receiving)), done, total);
+            progress_line(
+                &format!("{}: {}", image::chip(f.hw_major), names::fw_state(FwState::Receiving)),
+                done,
+                total,
+            );
         } else if last != Some(state) {
             // End the progress line once, then one line per state.
             if last == Some(FwState::Receiving) {
@@ -2258,7 +2327,7 @@ fn update(sim: bool, file: Option<PathBuf>, module_only: bool) -> Result<()> {
     };
     // The new firmware may know the module's chip now (its `Hello`, or its ROM).
     let chip = c.status()?.bt_chip;
-    let m = firmware::module_for(&path, chip).map_err(anyhow::Error::msg)?.unwrap_or(m);
+    let m = firmware::module_for(&path, info.hw, chip).map_err(anyhow::Error::msg)?.unwrap_or(m);
     update_module(&mut c, &m, false)
 }
 
@@ -2475,7 +2544,7 @@ fn main() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(500));
             };
             let folder = firmware.or_else(firmware::bundled).context(fl!("fw-no-module", folder = "-"))?;
-            let m = firmware::module_for(&folder, st.bt_chip)
+            let m = firmware::module_for(&folder, c.info()?.hw, st.bt_chip)
                 .map_err(anyhow::Error::msg)?
                 .ok_or_else(|| anyhow::anyhow!(fl!("fw-no-module", folder = folder.display().to_string())))?;
             update_module(&mut c, &m, true)?;
@@ -2568,6 +2637,8 @@ fn main() -> Result<()> {
         Cmd::Field { device, action } => field(&mut c, &device, action.unwrap_or(FieldAction::List))?,
         Cmd::BaseLayer { device, layer } => base_layer(&mut c, &device, layer)?,
         Cmd::Outputs => outputs(&mut c)?,
+        Cmd::Sound { action: None } => sound(&mut c)?,
+        Cmd::Sound { action: Some(SoundAction::Test { seconds }) } => c.sound_test(seconds)?,
         Cmd::Layout { host, layout } => layout_cmd(&mut c, host.as_deref(), layout.as_deref())?,
         Cmd::Device { action } => {
             let s = c.snapshot()?;

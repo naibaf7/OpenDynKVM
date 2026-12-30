@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sexpr import Q, dump, find, first, parse  # noqa: E402
 from hwlib import load_board  # noqa: E402
 
-SYSFP = '/usr/share/kicad/footprints'
+SYSFP = os.environ.get('KICAD10_FOOTPRINT_DIR', '/usr/share/kicad/footprints')   # KiCad's own variable, if set
 
 
 def bootstrap(name):
@@ -91,6 +91,53 @@ def set_models(fp, models, lib_fp=None):
     fp.Models().clear()
     for model in want:
         fp.Add3DModel(model)
+
+
+def write_drills():
+    """Give every through-hole pad on the existing (routed) board its library footprint's drill (shape and size) and
+    copper size, and refill the zones; tracks, vias and parts stay as they are.  A pad is matched by number and its
+    place on the footprint.  For a footprint fix that changes only holes and their lands: on 2026-12-24 the two video
+    receptacles' shell-leg slots, which had been drilled round, and the HDMI receptacle's slots and lands, 0.1 mm
+    short of its datasheet (gen_footprints.py SHELL_GROW).  A grown land can come closer to other copper: run the DRC
+    and check_copper.py afterwards."""
+    # a grown land grows the generated courtyard too: our own footprints get their library's (refresh_drawings)
+    tree = parse(open(PCB).read())
+    crtyd = refresh_drawings(tree, ('F.CrtYd',), lib_only='CustomFootprints')
+    tmp = tempfile.NamedTemporaryFile(suffix='.kicad_pcb', delete=False).name
+    with open(tmp, 'w') as f:
+        f.write(dump(tree) + '\n')
+    board = pcbnew.LoadBoard(tmp)
+    board.SetFileName(PCB)
+    changed = []
+    for fp in board.GetFootprints():
+        fpid = fp.GetFPID()
+        lib = fpid.GetLibNickname().wx_str()
+        if not lib:
+            continue
+        lib_fp = load_fp(f'{lib}:{fpid.GetLibItemName().wx_str()}')
+        lib_pads = {(p.GetNumber(), p.GetPosition().x, p.GetPosition().y): p for p in lib_fp.Pads()
+                    if p.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH)}
+        for pad in fp.Pads():
+            if pad.GetAttribute() not in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH):
+                continue
+            rel = pad.GetFPRelativePosition()
+            lp = lib_pads.get((pad.GetNumber(), rel.x, rel.y))
+            if lp is None:
+                sys.exit(f'{fp.GetReference()} pad {pad.GetNumber()!r} at {rel}: not in {fpid.GetUniStringLibId()}')
+            size = lp.GetSize(pcbnew.F_Cu)
+            if (pad.GetDrillShape() != lp.GetDrillShape() or pad.GetDrillSize() != lp.GetDrillSize()
+                    or pad.GetSize(pcbnew.F_Cu) != size):
+                pad.SetDrillShape(lp.GetDrillShape())
+                pad.SetDrillSize(lp.GetDrillSize())
+                pad.SetSize(pcbnew.F_Cu, size)      # a through-hole pad's size on F.Cu stands for every layer
+                changed.append(fp.GetReference())
+    pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    pro = PCB.replace('.kicad_pcb', '.kicad_pro')
+    keep = open(pro).read()          # SaveBoard rewrites the project file; keep ours
+    pcbnew.SaveBoard(PCB, board)
+    with open(pro, 'w') as f:
+        f.write(keep)
+    return changed, crtyd
 
 
 def write_models():
@@ -221,6 +268,15 @@ def main():
     if '--voids' in sys.argv:
         n = write_voids()
         print(f'placed {n} plane voids on {PCB}, zones refilled (routing untouched)')
+        return
+    if '--version' in sys.argv:
+        write_version()
+        print(f'placed V{HW_VERSION} on {PCB} (routing untouched)')
+        return
+    if '--drills' in sys.argv:
+        ch, crtyd = write_drills()
+        print(f'gave {len(ch)} pads their library drill and land on {sorted(set(ch))}, the courtyards of {sorted(crtyd)} '
+              f'refreshed, zones refilled (routing untouched)')
         return
     if '--models' in sys.argv:
         n = write_models()
@@ -850,7 +906,7 @@ def place_antenna_keepout(board):
     """ANT_KEEPOUT as a board-level rule area: no tracks, vias or zone fills on any copper layer; pads and footprints
     are allowed, so the module itself does not violate it.  On the board, not in the module: a zone inside the
     footprint made the board's copy differ from the library's (DRC lib_footprint_mismatch); route.py reads both."""
-    fp = board.FindFootprintByReference('U1701')
+    fp = board.FindFootprintByReference(globals().get('ANT_REF', 'U1701'))   # a board's own, else kvm's
     if fp is None:
         return
     x0, y0, x1, y1 = ANT_KEEPOUT
@@ -995,31 +1051,34 @@ def _key(n):
     return str(n)
 
 
-def lib_drawings(fpid):
-    """The library footprint's silkscreen / fab drawings (S-expression nodes), None for a footprint not in a library."""
-    if fpid not in _LIB_DRAWINGS:
+def lib_drawings(fpid, layers=DRAWING_LAYERS):
+    """The library footprint's drawings on `layers` (S-expression nodes; silkscreen and fab by default), None for a
+    footprint not in a library."""
+    if (fpid, layers) not in _LIB_DRAWINGS:
         lib, _, name = fpid.partition(':')
         path = os.path.join(FPLIBS.get(lib, os.path.join(SYSFP, lib + '.pretty')), name + '.kicad_mod')
-        _LIB_DRAWINGS[fpid] = ([n for n in parse(open(path).read()) if _is_drawing(n, DRAWING_LAYERS)]
-                               if lib and name and os.path.exists(path) else None)
-    return _LIB_DRAWINGS[fpid]
+        _LIB_DRAWINGS[fpid, layers] = ([n for n in parse(open(path).read()) if _is_drawing(n, layers)]
+                                       if lib and name and os.path.exists(path) else None)
+    return _LIB_DRAWINGS[fpid, layers]
 
 
-def refresh_drawings(tree):
-    """Every footprint's silkscreen / fab drawings replaced, in the board's S-expression tree, by its library
-    footprint's where they differ (a back-side footprint's mirrored as KiCad stores it).  Pads, texts and everything
-    else stay; returns the references changed.  On the tree rather than through pcbnew: replacing a footprint's
-    children there crashes it."""
+def refresh_drawings(tree, layers_front=DRAWING_LAYERS, lib_only=None):
+    """Every footprint's silkscreen / fab drawings (or those on `layers_front`; only footprints of library `lib_only`,
+    if given) replaced, in the board's S-expression tree, by its library footprint's where they differ (a back-side
+    footprint's mirrored as KiCad stores it).  Pads, texts and everything else stay; returns the references changed.
+    On the tree rather than through pcbnew: replacing a footprint's children there crashes it."""
     changed = []
     for fp in tree:
         if not (isinstance(fp, list) and fp and fp[0] == 'footprint') or find(fp, 'board_only'):
             continue
-        new = lib_drawings(str(fp[1]))
+        if lib_only and not str(fp[1]).startswith(lib_only + ':'):
+            continue
+        new = lib_drawings(str(fp[1]), layers_front)
         if new is None:
             continue
         back = str(first(fp, 'layer')[1]) == 'B.Cu'
         new = [_flipped(n) for n in new] if back else [list(n) for n in new]
-        layers = ('B.SilkS', 'B.Fab') if back else DRAWING_LAYERS
+        layers = tuple(l.replace('F.', 'B.', 1) for l in layers_front) if back else layers_front
         old = [i for i, n in enumerate(fp) if _is_drawing(n, layers)]
         if sorted(map(_key, (fp[i] for i in old))) == sorted(map(_key, new)):
             continue
@@ -1036,10 +1095,10 @@ def refresh_drawings(tree):
 def write_silk():
     """--silk: the labels and the version text placed anew (the old ones, matched by their text, dropped from the file),
     and the footprints' drawings refreshed from their libraries (refresh_drawings); tracks, vias, zones and pads stay."""
-    texts = {t for t, _, _ in SILK_TEXT} | {f'V{HW_VERSION}'}
+    texts = {t for t, _, _ in SILK_TEXT}
 
     def is_label(n):
-        return isinstance(n, list) and n and n[0] == 'gr_text' and str(n[1]) in texts
+        return isinstance(n, list) and n and n[0] == 'gr_text' and (str(n[1]) in texts or is_version_text(n))
     tree = [n for n in parse(open(PCB).read()) if not is_label(n)]
     fps = refresh_drawings(tree)
     tmp = tempfile.NamedTemporaryFile(suffix='.kicad_pcb', delete=False).name
@@ -1061,6 +1120,11 @@ def place_badge(board):
     """The logos and the version (LOGOS), board-only footprints that stay out of the BOM and the CPL."""
     place_logos(board)
     place_version(board)
+
+
+def is_version_text(n):
+    """A version text, V<x.y.z>, of this or an earlier HW_VERSION (so a version bump replaces the old one)."""
+    return isinstance(n, list) and n and n[0] == 'gr_text' and re.fullmatch(r'V\d+\.\d+\.\d+', str(n[1])) is not None
 
 
 def place_version(board):
@@ -1101,6 +1165,23 @@ def place_logos(board):
         fp.Add(keep)
 
 
+def write_version():
+    """--version: only the version text placed anew (the old one, of any version, dropped from the file); the logos,
+    which --badge would reload from the installed KiCad's library, and everything else stay as they are."""
+    tree = [n for n in parse(open(PCB).read()) if not is_version_text(n)]
+    tmp = tempfile.NamedTemporaryFile(suffix='.kicad_pcb', delete=False).name
+    with open(tmp, 'w') as f:
+        f.write(dump(tree) + '\n')
+    board = pcbnew.LoadBoard(tmp)
+    place_version(board)
+    board.SetFileName(PCB)
+    pro = PCB.replace('.kicad_pcb', '.kicad_pro')
+    keep = open(pro).read()          # SaveBoard rewrites the project file; keep ours
+    pcbnew.SaveBoard(PCB, board)
+    with open(pro, 'w') as f:
+        f.write(keep)
+
+
 def write_badge():
     """Re-place just the badge (place_badge: the LOGOS footprints and the version text) on an existing (routed) board:
     the old ones are dropped from the file, the board loaded and the badge added by pcbnew; tracks, vias, zones and
@@ -1108,7 +1189,7 @@ def write_badge():
     refs = {ref for ref, *_ in LOGOS}
 
     def is_badge(n):
-        if isinstance(n, list) and n and n[0] == 'gr_text' and str(n[1]) == f'V{HW_VERSION}':
+        if is_version_text(n):
             return True
         return isinstance(n, list) and n and n[0] == 'footprint' and any(
             isinstance(v, list) and v and v[0] == 'property' and str(v[1]) == 'Reference' and str(v[2]) in refs

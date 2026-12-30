@@ -203,7 +203,7 @@ impl App {
                     ui.label(RichText::new(fl!("module-needs-update")).color(ink(ui, WARN)));
                     note(ui, fl!("module-needs-update-note"));
                     let busy = matches!(update, Some((st, ..)) if matches!(st, FwState::Receiving | FwState::Writing));
-                    let module = self.fw.module(s.info.rp_fw, s.status.bt_chip);
+                    let module = self.fw.module(s.info.hw, s.info.rp_fw, s.status.bt_chip);
                     if ui.add_enabled(!busy && module.is_ok(), egui::Button::new(fl!("update-module"))).clicked() {
                         self.send(UiCmd::UpdateModule(self.fw.path()));
                     }
@@ -326,6 +326,9 @@ impl App {
                     if st.bt_active == h.slot {
                         line += &format!(" · {}", fl!("active"));
                     }
+                    if let Some(sound) = names::host_sound(h) {
+                        line += &format!(" · {sound}");
+                    }
                     if h.may_control && h.in_session() {
                         line += &format!(" · {}", fl!("host-controls-now"));
                     }
@@ -349,16 +352,41 @@ impl App {
                         }
                         self.set(v);
                     }
+                    // Its sound connection, if it has one, goes with it.
+                    let two = s.devices.iter().any(|d| d.of_host() && d.addr[1..] == h.info.addr[1..]);
+                    let hover = if two { fl!("forget-both-hover") } else { fl!("forget-hover") };
                     let forget = ui
                         .add_enabled(!locked, egui::Button::new(RichText::new(fl!("forget")).color(ink(ui, BAD))))
-                        .on_hover_text(fl!("forget-hover"));
+                        .on_hover_text(hover);
                     if forget.clicked() {
                         self.send(UiCmd::BtForget(h.slot));
                         self.bt_names[i] = None;
                     }
+                    // Last, under the state: it comes and goes, and moves nothing.
+                    if s.has_host_sound() && !h.has_sound() {
+                        // Looking for devices is also what lets a host connect for its sound.
+                        let free = s.devices.iter().any(|d| !d.bonded());
+                        let b = egui::Button::new(fl!("host-sound-button"));
+                        let b = ui
+                            .add_enabled(!locked && free && st.bt_scan == 0, b)
+                            .on_hover_text(fl!("host-sound-hover"));
+                        if b.clicked() {
+                            self.bt_sound_for = Some(h.slot);
+                            self.look_for_devices();
+                        }
+                    }
                     ui.end_row();
                 }
             });
+            // A host whose sound is to play here: what to do on it.
+            if st.bt_scan == 0 {
+                self.bt_sound_for = None;
+            }
+            if let Some(h) = self.bt_sound_for.and_then(|n| s.bt.iter().find(|h| h.slot == n && !h.has_sound())) {
+                ui.add_space(4.0);
+                let text = fl!("host-sound-how", host = h.name.clone(), seconds = st.bt_scan);
+                ui.label(RichText::new(text).color(ink(ui, WARN)));
+            }
             // A host just allowed here: the KVM waits for its key (it shows allowed once tapped).
             let wait = kvm_core::engine::UNLOCK_WAIT_MS as f32 / 1000.0;
             if let Some((slot, at)) = self.bt_allow_asked {
@@ -405,6 +433,14 @@ impl App {
 }
 
 impl App {
+    fn look_for_devices(&self) {
+        self.send(UiCmd::BtScan(true));
+        if let Some(snap) = self.shared.lock().unwrap().snap.as_mut() {
+            snap.status.bt_scan = BT_PAIR_SECONDS;
+            snap.found.clear();
+        }
+    }
+
     /// Pairing a device (looking for one, the ones found, how far its pairing got, its passkey), and the device slots.
     fn bt_devices(&mut self, ui: &mut Ui, s: &Snapshot, locked: bool) {
         let st = &s.status;
@@ -418,11 +454,7 @@ impl App {
                     let b = egui::Button::new(RichText::new(fl!("look-for-devices")).strong());
                     let b = ui.add_enabled(!locked && free && !pairing, b);
                     if b.on_disabled_hover_text(fl!("device-slots-full")).clicked() {
-                        self.send(UiCmd::BtScan(true));
-                        if let Some(snap) = self.shared.lock().unwrap().snap.as_mut() {
-                            snap.status.bt_scan = BT_PAIR_SECONDS;
-                            snap.found.clear();
-                        }
+                        self.look_for_devices();
                     }
                 } else {
                     chip(ui, &fl!("looking", seconds = st.bt_scan), violet());
@@ -485,7 +517,8 @@ impl App {
             note(ui, fl!("devices-note"));
             ui.add_space(4.0);
             egui::Grid::new("bt-devices").num_columns(4).spacing([12.0, 8.0]).show(ui, |ui| {
-                for d in &s.devices {
+                // A host's sound connection is with its host, above.
+                for d in s.devices.iter().filter(|d| !d.of_host()) {
                     ui.label(RichText::new(format!("{}", d.slot)).strong().color(ink(ui, violet())));
                     if !d.bonded() {
                         ui.label(RichText::new(fl!("slot-free")).color(look::palette(ui).weak));

@@ -13,7 +13,7 @@ pub const PAYLOAD_LEN: usize = REPORT_LEN - 2;
 /// The protocol's version. A host and the firmware talk only when theirs are the same: otherwise the host offers the
 /// firmware it came with, and nothing else (`GetInfo` and the `Fw*` requests are all it uses then). Raised with every
 /// change of a message, a config key or a value.
-pub const PROTOCOL_VERSION: u8 = 20;
+pub const PROTOCOL_VERSION: u8 = 23;
 
 /// Vendor usage page and usage of the control interface; hosts discover it by these, not by VID/PID.
 pub const USAGE_PAGE: u16 = 0xFF4B;
@@ -807,6 +807,135 @@ pub mod outputs {
     pub const VIAL: u8 = 1 << 6;
     /// Mirrored devices.
     pub const MIRRORS: u8 = 1 << 7;
+}
+
+wire_enum! {
+    /// What the KVM's sound output is doing (`Response::Sound`).
+    pub enum SoundState {
+        /// No sound card on a port the KVM hosts.
+        NoCard = 0,
+        /// One is set up, but no packet has gone out yet.
+        Starting = 1,
+        Playing = 2,
+        /// It refused the settings.
+        Failed = 3,
+        /// It speaks only USB Audio Class 2.
+        Class2 = 4,
+        /// It has no 48 kHz, 16-bit, stereo output.
+        Format = 5,
+        /// The other devices have all channels of the KVM's USB host. It starts once one of them goes.
+        NoRoom = 6,
+    }
+}
+
+/// A volume in the KVM's sound mix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SoundVolume {
+    /// 0–100.
+    pub percent: u8,
+    pub muted: bool,
+}
+
+impl SoundVolume {
+    pub const FULL: SoundVolume = SoundVolume { percent: 100, muted: false };
+    /// The master volume of a new KVM: headphones on a strong sound card are no surprise at half.
+    pub const HALF: SoundVolume = SoundVolume { percent: 50, muted: false };
+
+    const MUTED: u8 = 0x80;
+
+    pub const fn to_u8(self) -> u8 {
+        self.percent | if self.muted { Self::MUTED } else { 0 }
+    }
+
+    pub const fn from_u8(v: u8) -> Option<SoundVolume> {
+        let percent = v & !Self::MUTED;
+        if percent <= 100 { Some(SoundVolume { percent, muted: v & Self::MUTED != 0 }) } else { None }
+    }
+}
+
+wire_enum! {
+    /// Which host hears the sound card's microphone: never more than one, so that nobody is in two calls without knowing.
+    pub enum MicRoute {
+        /// None: the PCs have no microphone at all.
+        Off = 0,
+        /// The one that has the keyboard and mouse.
+        Active = 1,
+        Pc1 = 2,
+        Pc2 = 3,
+        Pc3 = 4,
+        Pc4 = 5,
+    }
+}
+
+impl MicRoute {
+    /// Who hears it while `active` has the keyboard and mouse (`None`: a Bluetooth host that has no sound from the KVM).
+    pub fn listener(self, active: Option<Host>) -> Option<Host> {
+        match self {
+            MicRoute::Off => None,
+            MicRoute::Active => active,
+            MicRoute::Pc1 => Some(Host::Pc1),
+            MicRoute::Pc2 => Some(Host::Pc2),
+            MicRoute::Pc3 => Some(Host::Pc3),
+            MicRoute::Pc4 => Some(Host::Pc4),
+        }
+    }
+}
+
+/// The Bluetooth devices in the KVM's sound (`SoundInfo.wireless`): the ESP32-S31 port only. What a Bluetooth host does
+/// over LE Audio is in its slot's flags (`BtHostInfo.flags`).
+pub mod wireless_sound {
+    /// A phone that plays into the mix is connected, and plays.
+    pub const PHONE: u8 = 1 << 0;
+    pub const PHONE_PLAYS: u8 = 1 << 1;
+    /// A headset, headphones or a speaker that gets the mix is connected, and gets it now.
+    pub const HEADSET: u8 = 1 << 2;
+    pub const HEADSET_PLAYS: u8 = 1 << 3;
+    /// Its microphone is in use: everything plays there in telephone quality meanwhile.
+    pub const HEADSET_TALKS: u8 = 1 << 4;
+}
+
+/// The KVM's sound output: a USB sound card on a front port, best Aux 1 (`Response::Sound`), and on the ESP32-S31 port
+/// Bluetooth devices next to it or without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SoundInfo {
+    pub state: SoundState,
+    /// Where the card is.
+    pub port: Option<Port>,
+    pub microphone: bool,
+    /// The card's clock against the KVM's, in parts per million (0: it follows the KVM's).
+    pub ppm: i16,
+    /// Since the card was set up: packets sent (1000 a second), USB frames without one, and failed transactions.
+    pub packets: u32,
+    pub missed: u32,
+    pub errors: u32,
+    /// The PCs whose sound is playing: bit 0 for PC1 to bit 3 for PC4.
+    pub playing: u8,
+    /// Times a PC's sound stopped or broke off since then (every pause counts once), and pieces of it lost in the KVM.
+    pub stops: u32,
+    pub lost: u32,
+    /// Who hears the microphone now.
+    pub listener: Option<Host>,
+    /// [`wireless_sound`].
+    pub wireless: u8,
+}
+
+impl SoundInfo {
+    pub const NONE: SoundInfo = SoundInfo {
+        state: SoundState::NoCard,
+        port: None,
+        microphone: false,
+        ppm: 0,
+        packets: 0,
+        missed: 0,
+        errors: 0,
+        playing: 0,
+        stops: 0,
+        lost: 0,
+        listener: None,
+        wireless: 0,
+    };
 }
 
 /// What a device has, for the host software's picture of it (`Response::Controls`).
@@ -2363,6 +2492,16 @@ pub mod key {
     /// Profile 0–7's keymap for a host that can't take the virtual gamepad (0: none, the profile's own; n + 1: keymap
     /// n): its gamepad mapped to the mouse and keys instead.
     pub const PROFILE_FALLBACK_BASE: u16 = 0x0118;
+    /// The PCs get a sound card, which plays on the KVM's sound output.
+    pub const SOUND_CARD: u16 = 0x0130;
+    /// The volume of everything, and PC1–PC4's ([`SoundVolume`](super::SoundVolume)).
+    pub const SOUND_MASTER: u16 = 0x0131;
+    /// Which PC hears the microphone ([`MicRoute`](super::MicRoute)), and how loud ([`SoundVolume`](super::SoundVolume)).
+    pub const MIC_ROUTE: u16 = 0x0132;
+    pub const MIC_VOLUME: u16 = 0x0133;
+    pub const SOUND_VOLUME_BASE: u16 = 0x0134;
+    /// A Bluetooth phone's in the mix (the ESP32-S31 port).
+    pub const PHONE_VOLUME: u16 = 0x0138;
     /// The keyboard layout of each host ([`Host::index`] order: PC1, PC2, Bluetooth hosts 1–4), `kvm_hid::layouts`:
     /// macro text is typed through it.
     pub const LAYOUT_BASE: u16 = 0x00E8;
@@ -2514,6 +2653,15 @@ pub mod key {
         BOX_BASE + 5,
         BOX_BASE + 6,
         BOX_BASE + 7,
+        SOUND_CARD,
+        SOUND_MASTER,
+        MIC_ROUTE,
+        MIC_VOLUME,
+        SOUND_VOLUME_BASE,
+        SOUND_VOLUME_BASE + 1,
+        SOUND_VOLUME_BASE + 2,
+        SOUND_VOLUME_BASE + 3,
+        PHONE_VOLUME,
     ];
     const _: () = assert!(PCS <= 4 && MAX_BOXES == 8, "the lists above name every PC's and box slot's key");
     /// Each profile's keys, after the profile count and the active profile.
@@ -2650,6 +2798,15 @@ pub enum ConfigValue {
     ArrangementName(u8, ProfileName),
     /// Bluetooth host slot 0–3 (slot n = index n−1) and how screen hop moves its pointer.
     BtPointer(u8, BtPointer),
+    /// The PCs get a sound card. Changing it reconnects the PCs' KVM devices.
+    SoundCard(bool),
+    SoundMaster(SoundVolume),
+    /// Changing it from or to `Off` reconnects the PCs' KVM devices.
+    MicRoute(MicRoute),
+    MicVolume(SoundVolume),
+    /// PC1–PC4 as 0–3.
+    SoundVolume(u8, SoundVolume),
+    PhoneVolume(SoundVolume),
 }
 
 pub use crate::link::bt::Policy as BtPolicy;
@@ -2703,6 +2860,12 @@ impl ConfigValue {
             ConfigValue::Screen(a, i, _) => key::screen(*a, *i),
             ConfigValue::ArrangementName(a, _) => key::ARRANGEMENT_NAME_BASE + *a as u16,
             ConfigValue::BtPointer(i, _) => key::BT_POINTER_BASE + *i as u16,
+            ConfigValue::SoundCard(_) => key::SOUND_CARD,
+            ConfigValue::SoundMaster(_) => key::SOUND_MASTER,
+            ConfigValue::MicRoute(_) => key::MIC_ROUTE,
+            ConfigValue::MicVolume(_) => key::MIC_VOLUME,
+            ConfigValue::SoundVolume(i, _) => key::SOUND_VOLUME_BASE + *i as u16,
+            ConfigValue::PhoneVolume(_) => key::PHONE_VOLUME,
         }
     }
 
@@ -2773,7 +2936,13 @@ impl ConfigValue {
             | ConfigValue::StandbyWake(b)
             | ConfigValue::StandbyGlow(b)
             | ConfigValue::RememberProfile(b)
-            | ConfigValue::AbsPointer(b) => w.bool(b),
+            | ConfigValue::AbsPointer(b)
+            | ConfigValue::SoundCard(b) => w.bool(b),
+            ConfigValue::MicRoute(r) => w.u8(r as u8),
+            ConfigValue::SoundMaster(v)
+            | ConfigValue::MicVolume(v)
+            | ConfigValue::SoundVolume(_, v)
+            | ConfigValue::PhoneVolume(v) => w.u8(v.to_u8()),
         }
     }
 
@@ -2872,6 +3041,14 @@ impl ConfigValue {
             }
             k if bt_slots(key::BT_CONTROL_BASE).contains(&k) => {
                 ConfigValue::BtControl((k - key::BT_CONTROL_BASE) as u8, r.bool()?)
+            }
+            key::SOUND_CARD => ConfigValue::SoundCard(r.bool()?),
+            key::SOUND_MASTER => ConfigValue::SoundMaster(SoundVolume::from_u8(r.u8()?).ok_or(WireError::Invalid)?),
+            key::MIC_ROUTE => ConfigValue::MicRoute(r.u8()?.try_into()?),
+            key::MIC_VOLUME => ConfigValue::MicVolume(SoundVolume::from_u8(r.u8()?).ok_or(WireError::Invalid)?),
+            key::PHONE_VOLUME => ConfigValue::PhoneVolume(SoundVolume::from_u8(r.u8()?).ok_or(WireError::Invalid)?),
+            k if let Some(i) = key::in_range(k, key::SOUND_VOLUME_BASE, PCS) => {
+                ConfigValue::SoundVolume(i, SoundVolume::from_u8(r.u8()?).ok_or(WireError::Invalid)?)
             }
             key::ABS_POINTER => ConfigValue::AbsPointer(r.bool()?),
             key::HOP_ACCEL => ConfigValue::HopAccel(r.u8()?.try_into()?),
@@ -3094,6 +3271,10 @@ pub enum Request {
     SetBaseLayer(Device, u8),
     /// What a host is offered and took: `Response::Outputs`.
     GetOutputs(Host),
+    /// The sound output: `Response::Sound`.
+    GetSound,
+    /// Play a quiet 1 kHz tone on the sound card for this many seconds (0 stops). `NoDevice` without one.
+    SoundTest(u8),
     /// Where the asking PC's own cursor is, in its display arrangement's pixels. With screen hop, the KVM
     /// takes it over while it isn't moving the pointer itself: a touchpad or a program moved it.
     PointerAt([i16; 2]),
@@ -3140,7 +3321,7 @@ pub struct BtDeviceInfo {
     pub battery: u8,
     /// Its GAP appearance (0x03C1 keyboard, 0x03C2 mouse, …; 0: unknown).
     pub appearance: u16,
-    /// Identity address: type byte, then 6 bytes little-endian.
+    /// Identity address: type byte, then 6 bytes, most significant first.
     pub addr: [u8; 7],
     pub name: BtDeviceName,
 }
@@ -3190,7 +3371,7 @@ pub struct BtHostInfo {
     pub interval: u16,
     pub latency: u16,
     pub rssi: i8,
-    /// Identity address: type byte, then 6 bytes little-endian.
+    /// Address: type byte (0 or 2: public), then 6 bytes, most significant first.
     pub addr: [u8; 7],
 }
 
@@ -3253,6 +3434,8 @@ pub mod req {
     pub const BOX_IDENTIFY: u8 = 0x39;
     pub const GET_BASE_LAYER: u8 = 0x3A;
     pub const SET_BASE_LAYER: u8 = 0x3B;
+    pub const GET_SOUND: u8 = 0x3C;
+    pub const SOUND_TEST: u8 = 0x3D;
     pub const ERROR: u8 = 0xFF;
 }
 
@@ -3332,6 +3515,8 @@ impl Request {
             Request::GetBaseLayer(_) => req::GET_BASE_LAYER,
             Request::SetBaseLayer(..) => req::SET_BASE_LAYER,
             Request::GetOutputs(_) => req::GET_OUTPUTS,
+            Request::GetSound => req::GET_SOUND,
+            Request::SoundTest(_) => req::SOUND_TEST,
             Request::BtPairDevice(_) => req::BT_PAIR_DEVICE,
             Request::BtForgetDevice(_) => req::BT_FORGET_DEVICE,
         }
@@ -3378,6 +3563,7 @@ impl Request {
         match self {
             Request::GetInfo
             | Request::GetStatus
+            | Request::GetSound
             | Request::SaveConfig
             | Request::FactoryReset
             | Request::FwCommit
@@ -3492,6 +3678,7 @@ impl Request {
                 w.u8(*l)?;
             }
             Request::GetOutputs(h) => w.u8(*h as u8)?,
+            Request::SoundTest(s) => w.u8(*s)?,
             Request::BtPasskey(v) => w.u32(*v)?,
             Request::PointerAt([x, y]) => {
                 w.u16(*x as u16)?;
@@ -3592,6 +3779,8 @@ impl Request {
             req::GET_BASE_LAYER => Request::GetBaseLayer(device(&mut r)?),
             req::SET_BASE_LAYER => Request::SetBaseLayer(device(&mut r)?, r.u8()?),
             req::GET_OUTPUTS => Request::GetOutputs(r.u8()?.try_into()?),
+            req::GET_SOUND => Request::GetSound,
+            req::SOUND_TEST => Request::SoundTest(r.u8()?),
             req::BT_PAIR_DEVICE => Request::BtPairDevice(r.array()?),
             req::BT_FORGET_DEVICE => Request::BtForgetDevice(r.u8()?),
             _ => return Err(WireError::Invalid),
@@ -3678,6 +3867,7 @@ pub enum Response {
         offered: u8,
         taken: u8,
     },
+    Sound(SoundInfo),
     Ok,
     Error(ErrorCode),
 }
@@ -3931,6 +4121,20 @@ impl Response {
             Response::BaseLayer(d, l) => {
                 w.u8(*d as u8)?;
                 w.u8(*l)?;
+            }
+            Response::Sound(s) => {
+                w.u8(s.state as u8)?;
+                w.u8(s.port.map_or(0xFF, |p| p as u8))?;
+                w.u8(s.microphone as u8)?;
+                w.u16(s.ppm as u16)?;
+                w.u32(s.packets)?;
+                w.u32(s.missed)?;
+                w.u32(s.errors)?;
+                w.u8(s.playing)?;
+                w.u32(s.stops)?;
+                w.u32(s.lost)?;
+                w.u8(s.listener.map_or(0xFF, |p| p as u8))?;
+                w.u8(s.wireless)?;
             }
             Response::Outputs { host, offered, taken } => {
                 w.u8(*host as u8)?;
@@ -4358,6 +4562,26 @@ impl DeviceMsg {
             req::GET_MAP_SETTING => Response::MapSetting(r.u16()?, r.u32()?),
             req::GET_OVERRIDE => Response::Override(device(&mut r)?, r.u8()?, read_field_override(&mut r)?),
             req::GET_BASE_LAYER => Response::BaseLayer(device(&mut r)?, r.u8()?),
+            req::GET_SOUND => Response::Sound(SoundInfo {
+                state: r.u8()?.try_into()?,
+                port: match r.u8()? {
+                    0xFF => None,
+                    p => Some(p.try_into()?),
+                },
+                microphone: r.bool()?,
+                ppm: r.u16()? as i16,
+                packets: r.u32()?,
+                missed: r.u32()?,
+                errors: r.u32()?,
+                playing: r.u8()?,
+                stops: r.u32()?,
+                lost: r.u32()?,
+                listener: match r.u8()? {
+                    0xFF => None,
+                    p => Some(p.try_into()?),
+                },
+                wireless: r.u8()?,
+            }),
             req::GET_OUTPUTS => Response::Outputs { host: r.u8()?.try_into()?, offered: r.u8()?, taken: r.u8()? },
             req::GET_MODULE_LOG => Response::ModuleLog {
                 first: r.u32()?,
@@ -4561,6 +4785,12 @@ mod tests {
             Request::PlaceCursor(Placement::Others),
             Request::PlaceCursor(Placement::Off),
             Request::SetConfig(ConfigValue::AbsPointer(true)),
+            Request::SetConfig(ConfigValue::SoundCard(true)),
+            Request::SetConfig(ConfigValue::SoundMaster(SoundVolume { percent: 0, muted: true })),
+            Request::SetConfig(ConfigValue::SoundVolume(3, SoundVolume::FULL)),
+            Request::SetConfig(ConfigValue::MicRoute(MicRoute::Pc4)),
+            Request::SetConfig(ConfigValue::MicVolume(SoundVolume::HALF)),
+            Request::SetConfig(ConfigValue::PhoneVolume(SoundVolume { percent: 30, muted: true })),
             Request::SetConfig(ConfigValue::HopAccel(Accel::Adaptive)),
             Request::SetConfig(ConfigValue::HopSpeed(-7)),
             Request::SetConfig(ConfigValue::HopResistance(250)),
@@ -4613,6 +4843,8 @@ mod tests {
             Request::GetBaseLayer(Device::Aux2),
             Request::SetBaseLayer(Device::Wireless3, 5),
             Request::GetOutputs(Host::Bt3),
+            Request::GetSound,
+            Request::SoundTest(5),
             Request::SetConfig(ConfigValue::ProfileFallback(5, Some(2))),
             Request::SetConfig(ConfigValue::HostLayout(Host::Bt2, 12)),
             Request::GetModuleLog(70_000),
@@ -4828,6 +5060,24 @@ mod tests {
             ),
             (req::GET_OVERRIDE, Response::Override(Device::Mouse, 0, None)),
             (req::GET_BASE_LAYER, Response::BaseLayer(Device::Aux1, 7)),
+            (req::GET_SOUND, Response::Sound(SoundInfo::NONE)),
+            (
+                req::GET_SOUND,
+                Response::Sound(SoundInfo {
+                    state: SoundState::Playing,
+                    port: Some(Port::Aux1),
+                    microphone: true,
+                    ppm: -120,
+                    packets: 1_000_000,
+                    missed: 3,
+                    errors: 1,
+                    playing: 0b11,
+                    stops: 7,
+                    lost: 2,
+                    listener: Some(Host::Bt2),
+                    wireless: wireless_sound::PHONE | wireless_sound::HEADSET_PLAYS,
+                }),
+            ),
             (
                 req::GET_OUTPUTS,
                 Response::Outputs { host: Host::Bt1, offered: 0x1F, taken: outputs::KEYBOARD | outputs::MOUSE },

@@ -5,6 +5,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+# The shared modules' Classic parts (`devices.rs`) are for the dual-mode chips' firmwares: the ESP32-C3 is LE only.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("classic", "bt-audio", "le-audio", "external-ram"))'] }
+
 [dependencies]
 kvm-proto = { path = "../../crates/kvm-proto" }
 esp-hal = { version = "1.2", features = ["esp32c3", "unstable"] }

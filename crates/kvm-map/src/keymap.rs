@@ -524,29 +524,47 @@ const NO_KEY_OVERRIDE: KeyOverride = KeyOverride {
 };
 const NO_ALT_REPEAT: AltRepeat = AltRepeat { keycode: 0, alt_keycode: 0, allowed_mods: 0, options: 0 };
 
-impl Keymap {
-    /// In every keymap every control does what it says on layer 0, layers 1–7 are transparent, every axis rule is;
-    /// no dynamic entries.
-    pub const fn new() -> Self {
-        Keymap {
-            layers: [FRESH; KEYMAPS],
-            active: 0,
-            axes: Rules::new(),
-            macros: [0; MACRO_BUFFER],
-            settings: Settings::DEFAULT,
-            tap_dances: [NO_TAP_DANCE; TAP_DANCES],
-            combos: [NO_COMBO; COMBOS],
-            key_overrides: [NO_KEY_OVERRIDE; KEY_OVERRIDES],
-            alt_repeats: [NO_ALT_REPEAT; ALT_REPEATS],
-            dirty: 0,
-            changes: 0,
+/// Writes `[FRESH; KEYMAPS]` to `p`.
+///
+/// # Safety
+/// `p` is valid for writes and aligned.
+unsafe fn fresh(p: *mut [[[u16; POSITIONS]; LAYERS]; KEYMAPS]) {
+    // SAFETY: every keycode of the nested arrays at `p`, which lie one after the other.
+    unsafe {
+        let first = p.cast::<u16>();
+        for i in 0..KEYMAPS * LAYERS * POSITIONS {
+            let (layer, at) = (i / POSITIONS % LAYERS, i % POSITIONS);
+            first.add(i).write(if layer == 0 { identity(at) } else { KC_TRNS });
         }
     }
+}
 
+kvm_proto::placed! {
+    impl Keymap {
+        /// In every keymap every control does what it says on layer 0, layers 1–7 are transparent, every axis rule is;
+        /// no dynamic entries.
+        pub const fn new, place;
+        layers: [FRESH; KEYMAPS] => fresh,
+        active: 0,
+        axes: Rules::new() => Rules::place,
+        macros: [0; MACRO_BUFFER],
+        settings: Settings::DEFAULT,
+        tap_dances: [NO_TAP_DANCE; TAP_DANCES],
+        combos: [NO_COMBO; COMBOS],
+        key_overrides: [NO_KEY_OVERRIDE; KEY_OVERRIDES],
+        alt_repeats: [NO_ALT_REPEAT; ALT_REPEATS],
+        dirty: 0,
+        changes: 0,
+    }
+}
+
+impl Keymap {
     /// Back to [`Keymap::new`], and every item due to be written.
     pub fn reset(&mut self) {
         let (changes, active) = (self.changes, self.active);
-        *self = Keymap { changes, active, ..Keymap::new() };
+        // SAFETY: `self` is a place for a keymap, and a keymap has nothing to drop. In place: the image holds no copy.
+        unsafe { Keymap::place(self) };
+        (self.changes, self.active) = (changes, active);
         self.mark(DIRTY_ALL);
     }
 
@@ -840,6 +858,19 @@ impl Keymap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_place_is_the_new_keymap() {
+        let (differ, written) = kvm_proto::place::check::differences(Keymap::new, Keymap::place);
+        assert!(differ.is_empty(), "{} bytes differ, from {}", differ.len(), differ[0]);
+        assert!(written > core::mem::size_of::<Keymap>() * 9 / 10);
+        // A reset one is it too, but for the marks to write it.
+        let mut k = Keymap::new();
+        k.layers = [[[KC_NO; POSITIONS]; LAYERS]; KEYMAPS];
+        k.active = 2;
+        k.reset();
+        assert!(k.layers == [FRESH; KEYMAPS] && k.active == 2 && k.dirty == DIRTY_ALL);
+    }
 
     #[test]
     fn items_round_trip() {

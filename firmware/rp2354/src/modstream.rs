@@ -51,7 +51,7 @@ fn wanted_sha(chip: Chip) -> Option<[u8; 32]> {
     match chip {
         Chip::Esp32C3 => built::MODULE_SHA256_ESP32C3,
         Chip::Esp32 => built::MODULE_SHA256_ESP32,
-        Chip::Unknown => None,
+        Chip::Esp32S31 | Chip::Unknown => None,
     }
 }
 

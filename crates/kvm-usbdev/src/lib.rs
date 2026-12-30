@@ -11,4 +11,4 @@ pub mod device;
 pub mod requests;
 
 pub use device::{Cmd, Endpoints, Host, UsbCore};
-pub use requests::{Action, DeviceState, Setup};
+pub use requests::{Action, DeviceState, Setup, Volume};

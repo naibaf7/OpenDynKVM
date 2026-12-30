@@ -8,8 +8,9 @@ use kvm_proto::ctrl::{
     Accel, Advertised, AutoReason, BOX_INPUTS, BT_HOSTS, BoxSetting, BtPointer, BtPolicy, ConfigValue, DEVICES, Device,
     DevicePairing, ErrorCode, FaultKind, FwState, GamepadOut, HOP_CORNER_MAX, HOP_RESISTANCE_MAX, HOP_SPEED, HopState,
     Host, Hotkey, HotkeyAction, HotkeyBinding, HotkeyKind, KeyAction, LearnEnd, LinkState, MAX_ARRANGEMENTS,
-    MAX_PROFILES, Mapping, MiddleState, PROFILE_NAME_MAX, PcInfo, Polling, Port, PortMode, PortState, PowerSource,
-    ProfileName, Rgb, Routing, Screen, Speed, Status, Supply, SwitchSource, Units, VialMode, class, diag, key,
+    MAX_PROFILES, Mapping, MicRoute, MiddleState, PCS, PROFILE_NAME_MAX, PcInfo, Polling, Port, PortMode, PortState,
+    PowerSource, ProfileName, Rgb, Routing, Screen, SoundVolume, Speed, Status, Supply, SwitchSource, Units, VialMode,
+    class, diag, key,
 };
 use kvm_proto::link::bt::appearance;
 
@@ -82,8 +83,39 @@ pub fn device_kind(a: u16) -> String {
         appearance::DIGITIZER | appearance::DIGITAL_PEN => fl!("device-kind-pen"),
         appearance::TOUCHPAD => fl!("device-kind-touchpad"),
         appearance::PRESENTER => fl!("device-kind-presenter"),
+        appearance::PHONE => fl!("device-kind-phone"),
+        appearance::COMPUTER => fl!("device-kind-computer"),
+        appearance::HEADSET => fl!("device-kind-headset"),
+        appearance::HEADPHONES => fl!("device-kind-headphones"),
+        appearance::SPEAKER => fl!("device-kind-speaker"),
         _ => fl!("device-kind-other"),
     }
+}
+
+/// What a connected Bluetooth headset does (`SoundInfo.wireless`).
+pub fn headset(wireless: u8) -> Option<String> {
+    use kvm_proto::ctrl::wireless_sound as w;
+    if wireless & w::HEADSET == 0 {
+        return None;
+    }
+    Some(if wireless & w::HEADSET_TALKS != 0 {
+        fl!("sound-headset-talks")
+    } else if wireless & w::HEADSET_PLAYS != 0 {
+        fl!("sound-headset-plays")
+    } else {
+        fl!("sound-headset-ready")
+    })
+}
+
+/// What a Bluetooth host does with the KVM's sound; None: it hasn't it.
+pub fn host_sound(h: &crate::client::BtHostView) -> Option<String> {
+    Some(match (h.plays(), h.records()) {
+        (true, true) => format!("{}, {}", fl!("host-sound-plays"), fl!("host-sound-records")),
+        (true, false) => fl!("host-sound-plays"),
+        (false, true) => fl!("host-sound-records"),
+        (false, false) if h.has_sound() => fl!("host-sound-ready"),
+        _ => return None,
+    })
 }
 
 /// How far pairing a Bluetooth device got.
@@ -872,6 +904,15 @@ pub const CONFIG_NAMES: &[(&str, u16)] = &[
     ("layout-host3", key::LAYOUT_BASE + 6),
     ("layout-host4", key::LAYOUT_BASE + 7),
     ("abs-pointer", key::ABS_POINTER),
+    ("sound-card", key::SOUND_CARD),
+    ("sound-master", key::SOUND_MASTER),
+    ("mic-route", key::MIC_ROUTE),
+    ("mic-volume", key::MIC_VOLUME),
+    ("sound-volume-pc1", key::SOUND_VOLUME_BASE),
+    ("sound-volume-pc2", key::SOUND_VOLUME_BASE + 1),
+    ("sound-volume-pc3", key::SOUND_VOLUME_BASE + 2),
+    ("sound-volume-pc4", key::SOUND_VOLUME_BASE + 3),
+    ("sound-volume-phone", key::PHONE_VOLUME),
     ("hop-accel", key::HOP_ACCEL),
     ("hop-speed", key::HOP_SPEED),
     ("hop-resistance", key::HOP_RESISTANCE),
@@ -1078,13 +1119,42 @@ pub fn format_value(v: &ConfigValue) -> String {
         | ConfigValue::StandbyWake(b)
         | ConfigValue::StandbyGlow(b)
         | ConfigValue::RememberProfile(b)
-        | ConfigValue::AbsPointer(b) => on_off(*b),
+        | ConfigValue::AbsPointer(b)
+        | ConfigValue::SoundCard(b) => on_off(*b),
+        ConfigValue::MicRoute(r) => MIC_ROUTES.iter().find(|(m, _)| m == r).map_or("?", |(_, n)| n).into(),
+        ConfigValue::SoundMaster(v)
+        | ConfigValue::MicVolume(v)
+        | ConfigValue::SoundVolume(_, v)
+        | ConfigValue::PhoneVolume(v) => {
+            format!("{}{}", v.percent, if v.muted { " muted" } else { "" })
+        }
         ConfigValue::HopAccel(a) => a.name().into(),
         ConfigValue::HopSpeed(v) => v.to_string(),
         ConfigValue::HopResistance(v) | ConfigValue::HopCorner(v) => v.to_string(),
         ConfigValue::HopMapping(_, m) => m.name().into(),
         ConfigValue::HopUnits(_, u) => u.name().into(),
         ConfigValue::Screen(_, _, s) => format_screen(s),
+    }
+}
+
+const MIC_ROUTES: [(MicRoute, &str); 6] = [
+    (MicRoute::Off, "off"),
+    (MicRoute::Active, "active"),
+    (MicRoute::Pc1, "pc1"),
+    (MicRoute::Pc2, "pc2"),
+    (MicRoute::Pc3, "pc3"),
+    (MicRoute::Pc4, "pc4"),
+];
+
+/// A volume: `0`–`100`, and `muted` behind it to keep it but play nothing.
+fn parse_volume(s: &str) -> Result<SoundVolume, String> {
+    let (percent, muted) = match s.trim().strip_suffix("muted") {
+        Some(p) => (p.trim_end(), true),
+        None => (s.trim(), false),
+    };
+    match percent.parse::<u8>() {
+        Ok(percent) if percent <= 100 => Ok(SoundVolume { percent, muted }),
+        _ => Err(fl!("parse-number", value = s, max = 100)),
     }
 }
 
@@ -1168,6 +1238,18 @@ pub fn parse_value(k: u16, s: &str) -> Result<ConfigValue, String> {
             ConfigValue::ProfileName((k - key::PROFILE_NAME_BASE) as u8, parse_profile_name(s)?)
         }
         key::ABS_POINTER => ConfigValue::AbsPointer(parse_bool(s)?),
+        key::SOUND_CARD => ConfigValue::SoundCard(parse_bool(s)?),
+        key::SOUND_MASTER => ConfigValue::SoundMaster(parse_volume(s)?),
+        key::MIC_ROUTE => {
+            let name = s.trim().to_lowercase();
+            let route = MIC_ROUTES.iter().find(|(_, n)| *n == name).map(|(r, _)| *r);
+            ConfigValue::MicRoute(route.ok_or_else(|| fl!("parse-mic-route", value = s))?)
+        }
+        key::MIC_VOLUME => ConfigValue::MicVolume(parse_volume(s)?),
+        key::PHONE_VOLUME => ConfigValue::PhoneVolume(parse_volume(s)?),
+        k if let Some(i) = key::in_range(k, key::SOUND_VOLUME_BASE, PCS) => {
+            ConfigValue::SoundVolume(i, parse_volume(s)?)
+        }
         key::HOP_ACCEL => ConfigValue::HopAccel(
             Accel::from_name(s.trim())
                 .ok_or_else(|| fl!("parse-one-of", value = s, choices = "flat, precision, adaptive"))?,

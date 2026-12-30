@@ -1,0 +1,10 @@
+[build]
+target = "riscv32imafc-unknown-none-elf"
+
+[target.riscv32imafc-unknown-none-elf]
+# Over PC4 (the chip's USB Serial/JTAG port) or the UART pads.
+runner = "espflash flash --monitor --chip esp32s31 --flash-size 16mb --partition-table partitions.csv"
+rustflags = ["-C", "force-frame-pointers", "-C", "link-arg=-Tlinkall.x", "-C", "link-arg=-Tdefmt.x"]
+
+[env]
+DEFMT_LOG = "info"

@@ -2,7 +2,8 @@
 //! `embassy-usb-driver` host traits so that `embassy-usb-host` does enumeration and the hub (software.md §4.2).
 //!
 //! - **EPX** (the one software-scheduled endpoint) carries every control transfer, one packet per transaction:
-//!   SETUP, each data packet, then the status packet. Control pipes share it through [`EPX_LOCK`].
+//!   SETUP, each data packet, then the status packet. Control pipes share it through [`EPX_LOCK`], a transaction at a
+//!   time, so that a sound card's isochronous packet ([`iso_out`]) gets its turn every frame.
 //! - **Interrupt pipes** each own one of the 15 hardware-polled slots (`ADDR_ENDP1..15`, `INT_EP_CTRL`).
 //! - **The Bluetooth module on a front port** (software.md §4.13): its bulk endpoints are polled by interrupt slots too,
 //!   every millisecond (a device answers IN and OUT tokens the same whatever the host's schedule), so that EPX carries
@@ -27,7 +28,8 @@ use embassy_rp::pac::usb::regs::{AddrEndp, AddrEndpX, BuffStatus, Int, SieCtrl, 
 use embassy_rp::pac::usb_dpram::regs::{EpBufferControl, EpControl};
 use embassy_rp::pac::usb_dpram::vals::EpControlEndpointType as EpType;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::mutex::Mutex;
+use embassy_sync::mutex::{Mutex, MutexGuard};
+use embassy_sync::signal::Signal;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Timer, with_timeout};
 use embassy_usb_driver::host::{
@@ -43,6 +45,9 @@ const SETUP_PACKET: usize = DPRAM;
 const EPX_BUF_CTRL: usize = DPRAM + 0x80;
 const EPX_CTRL: usize = DPRAM + 0x100;
 const EPX_DATA_OFFSET: u16 = 0x180;
+/// The isochronous packets' buffer, behind the interrupt slots'.
+const ISO_DATA_OFFSET: u16 = 0x600;
+const ISO_ROOM: usize = 0x100;
 const SLOTS: usize = 15;
 
 static EPX_WAKER: AtomicWaker = AtomicWaker::new();
@@ -54,8 +59,39 @@ static CONN_WAKER: AtomicWaker = AtomicWaker::new();
 static SLOTS_USED: AtomicU16 = AtomicU16::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Serialises EPX transfers between all control pipes.
-pub static EPX_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+/// Held for one EPX transaction (a bulk transfer: for all of it).
+static EPX_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+/// Held for a whole control transfer: another's SETUP to the same device would end it.
+static CONTROL_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+/// EPX was let go: the audio task, which runs above the others, takes it before they do.
+static EPX_FREE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+struct Epx(Option<MutexGuard<'static, CriticalSectionRawMutex, ()>>);
+
+impl Epx {
+    async fn lock() -> Epx {
+        Epx(Some(EPX_LOCK.lock().await))
+    }
+
+    /// For the audio task. It doesn't queue on the mutex: that keeps one waker, and two waiting tasks would wake each
+    /// other for as long as EPX is taken.
+    async fn lock_audio() -> Epx {
+        loop {
+            if let Ok(g) = EPX_LOCK.try_lock() {
+                return Epx(Some(g));
+            }
+            EPX_FREE.wait().await;
+        }
+    }
+}
+
+impl Drop for Epx {
+    fn drop(&mut self) {
+        // Unlocked first: the signal runs the audio task at once.
+        self.0 = None;
+        EPX_FREE.signal(());
+    }
+}
 
 fn slot_ctrl(n: usize) -> usize {
     DPRAM + 0x08 + 8 * (n - 1)
@@ -80,7 +116,8 @@ fn rd(addr: usize) -> u32 {
 
 fn copy_to_dpram(offset: u16, data: &[u8]) {
     compiler_fence(Ordering::SeqCst);
-    // SAFETY: the DPRAM buffer at `offset` is at least 64 bytes and owned by the caller's endpoint.
+    // SAFETY: the DPRAM buffer at `offset` holds `data` (64 bytes, `ISO_ROOM` for isochronous packets) and is owned by the
+    // caller's endpoint.
     let dst = unsafe { core::slice::from_raw_parts_mut((DPRAM + offset as usize) as *mut u8, data.len()) };
     dst.copy_from_slice(data);
     compiler_fence(Ordering::SeqCst);
@@ -206,11 +243,13 @@ async fn epx(
     timeout: Duration,
 ) -> Result<usize, PipeError> {
     let r = pac::USB;
+    let iso = t.ty == EpType::ISOCHRONOUS;
+    let buffer = if iso { ISO_DATA_OFFSET } else { EPX_DATA_OFFSET };
     let mut ctrl = EpControl(0);
     ctrl.set_enable(true);
     ctrl.set_interrupt_per_buff(true);
     ctrl.set_endpoint_type(t.ty);
-    ctrl.set_buffer_address(EPX_DATA_OFFSET);
+    ctrl.set_buffer_address(buffer);
     wr(EPX_CTRL, ctrl.0);
 
     let mut bc = EpBufferControl(0);
@@ -225,7 +264,7 @@ async fn epx(
             wr(EPX_BUF_CTRL, 0);
         }
         Stage::Out => {
-            copy_to_dpram(EPX_DATA_OFFSET, out);
+            copy_to_dpram(buffer, out);
             bc.set_length(0, out.len() as u16);
             bc.set_full(0, true);
             arm_buffer(EPX_BUF_CTRL, bc);
@@ -247,6 +286,8 @@ async fn epx(
 
     let mut sc = base_sie_ctrl();
     sc.set_preamble_en(t.preamble);
+    // A sound packet goes out right after the next SOF: at any other time it could run into it.
+    sc.set_sof_sync(iso && stage == Stage::Out);
     match stage {
         Stage::Setup => sc.set_send_setup(true),
         Stage::In => sc.set_receive_data(true),
@@ -295,8 +336,64 @@ async fn epx(
     }
     let done = EpBufferControl(rd(EPX_BUF_CTRL));
     let n = (done.length(0) as usize).min(inbuf.len());
-    copy_from_dpram(EPX_DATA_OFFSET, &mut inbuf[..n]);
+    copy_from_dpram(buffer, &mut inbuf[..n]);
     Ok(n)
+}
+
+/// [`epx`] for a control transfer: EPX is free again after each transaction.
+async fn epx_once(
+    t: &Target,
+    stage: Stage,
+    data1: bool,
+    out: &[u8],
+    inbuf: &mut [u8],
+    timeout: Duration,
+) -> Result<usize, PipeError> {
+    let _epx = Epx::lock().await;
+    epx(t, stage, data1, out, inbuf, timeout).await
+}
+
+/// An isochronous transaction ends in the frame it is for, or the next.
+const ISO_TIMEOUT: Duration = Duration::from_millis(3);
+
+fn iso_target(addr: u8, ep: u8, mps: u16) -> Target {
+    Target { addr, ep: ep & 0x0F, preamble: false, ty: EpType::ISOCHRONOUS, mps: mps.min(ISO_ROOM as u16) }
+}
+
+/// Sends one isochronous packet (at most 256 bytes) right after the next SOF. Nothing acknowledges it. Only for the
+/// audio task.
+pub async fn iso_out(addr: u8, ep: u8, data: &[u8]) -> Result<(), PipeError> {
+    let data = &data[..data.len().min(ISO_ROOM)];
+    let _epx = Epx::lock_audio().await;
+    epx(&iso_target(addr, ep, data.len() as u16), Stage::Out, false, data, &mut [], ISO_TIMEOUT).await.map(|_| ())
+}
+
+/// Reads one isochronous packet of at most `buf.len()` bytes, now. Only for the audio task, early in a frame.
+pub async fn iso_in(addr: u8, ep: u8, buf: &mut [u8]) -> Result<usize, PipeError> {
+    let _epx = Epx::lock_audio().await;
+    epx(&iso_target(addr, ep, buf.len() as u16), Stage::In, false, &[], buf, ISO_TIMEOUT).await
+}
+
+/// What a sound card holds of the controller: nothing here, its packets go over EPX.
+pub struct SoundChannels(());
+
+pub fn sound_channels(_n: u8) -> Option<SoundChannels> {
+    Some(SoundChannels(()))
+}
+
+/// The sound card's streams end: nothing was held for them.
+pub fn iso_close() {}
+
+/// Before a device's endpoints take their slots: here nothing else ever has one of those.
+pub struct Opening(());
+
+pub async fn opening() -> Opening {
+    Opening(())
+}
+
+/// The number of the last SOF sent (11 bits).
+pub fn frame() -> u16 {
+    pac::USB.sof_rd().read().0 as u16 & 0x7FF
 }
 
 /// Errata E1 (hardware/errata.md): on the 0.12.0 board the service switch U601 crosses D+ and D− between the RP2354B
@@ -304,7 +401,7 @@ async fn epx(
 /// (`USB_MUXING.SWAP_DPDM`), and the boot ROM's UF2 mode on the service port, which starts with it cleared, needs
 /// nothing. A board with the crossing fixed is recognised at run time, because the board has no ID to tell: only Hub-0
 /// is ever on the root port and a hub is never low speed, so a low-speed attach means its D+ pull-up arrives on our D−.
-/// The root port then flips the swap once and looks again ([`RpHost::wait_for_device_event`]).
+/// The root port then flips the swap once and looks again ([`Host::wait_for_device_event`]).
 const CROSSED_AT_START: bool = true;
 
 /// Resets the USB controller and starts it in host mode, with D+/D− swapped in the PHY if `swap`.
@@ -315,7 +412,7 @@ fn start_controller(swap: bool) {
     resets.reset().modify(|w| w.set_usbctrl(false));
     while !resets.reset_done().read().usbctrl() {}
     // Clear DPRAM control words (registers and buffers we use).
-    for off in (0..0x600).step_by(4) {
+    for off in (0..ISO_DATA_OFFSET as usize + ISO_ROOM).step_by(4) {
         wr(DPRAM + off, 0);
     }
     let r = pac::USB;
@@ -347,7 +444,7 @@ fn start_controller(swap: bool) {
 }
 
 /// The root port: Hub-0 on the full-speed bus.
-pub struct RpHost {
+pub struct Host {
     connected: bool,
     /// D+/D− swapped in the PHY ([`CROSSED_AT_START`]).
     swapped: bool,
@@ -355,7 +452,7 @@ pub struct RpHost {
     flipped: bool,
 }
 
-impl RpHost {
+impl Host {
     /// Takes the USB controller into host mode. `_usb` proves ownership of the peripheral.
     pub fn new(_usb: embassy_rp::Peri<'static, embassy_rp::peripherals::USB>) -> Self {
         if STARTED.swap(true, Ordering::AcqRel) {
@@ -371,13 +468,13 @@ impl RpHost {
 }
 
 #[derive(Clone, Copy)]
-pub struct RpAlloc;
+pub struct Alloc;
 
-impl<'d> UsbHostController<'d> for RpHost {
-    type Allocator = RpAlloc;
+impl<'d> UsbHostController<'d> for Host {
+    type Allocator = Alloc;
 
-    fn allocator(&self) -> RpAlloc {
-        RpAlloc
+    fn allocator(&self) -> Alloc {
+        Alloc
     }
 
     async fn wait_for_device_event(&mut self) -> DeviceEvent {
@@ -443,7 +540,7 @@ pub struct RpPipe<T: pipe::Type, D: pipe::Direction> {
     _p: PhantomData<(T, D)>,
 }
 
-impl<'d> UsbHostAllocator<'d> for RpAlloc {
+impl<'d> UsbHostAllocator<'d> for Alloc {
     type Pipe<T: pipe::Type, D: pipe::Direction> = RpPipe<T, D>;
 
     fn alloc_pipe<T: pipe::Type, D: pipe::Direction>(
@@ -458,7 +555,7 @@ impl<'d> UsbHostAllocator<'d> for RpAlloc {
             EndpointType::Control => EpType::CONTROL,
             EndpointType::Bulk => EpType::BULK,
             EndpointType::Interrupt => EpType::INTERRUPT,
-            EndpointType::Isochronous => return Err(HostError::Other("isochronous pipes are not supported")),
+            EndpointType::Isochronous => return Err(HostError::Other("isochronous: iso_out, iso_in")),
         };
         let dir_in = D::is_in();
         let mut p = RpPipe {
@@ -587,10 +684,10 @@ impl<T: pipe::Type, D: pipe::Direction> RpPipe<T, D> {
         inbuf: &mut [u8],
         device_to_host: bool,
     ) -> Result<usize, PipeError> {
-        let _epx = EPX_LOCK.lock().await;
+        let _control = CONTROL_LOCK.lock().await;
         let timeout = self.data_timeout();
         let mut none = [0u8; 0];
-        epx(&self.target, Stage::Setup, false, setup, &mut none, timeout).await?;
+        epx_once(&self.target, Stage::Setup, false, setup, &mut none, timeout).await?;
         let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
         let mps = self.target.mps as usize;
         let mut done = 0;
@@ -598,21 +695,21 @@ impl<T: pipe::Type, D: pipe::Direction> RpPipe<T, D> {
         if device_to_host {
             let want = length.min(inbuf.len());
             while done < want {
-                let n = epx(&self.target, Stage::In, data1, &[], &mut inbuf[done..want], timeout).await?;
+                let n = epx_once(&self.target, Stage::In, data1, &[], &mut inbuf[done..want], timeout).await?;
                 done += n;
                 data1 = !data1;
                 if n < mps {
                     break;
                 }
             }
-            epx(&self.target, Stage::Out, true, &[], &mut none, timeout).await?;
+            epx_once(&self.target, Stage::Out, true, &[], &mut none, timeout).await?;
         } else {
             for chunk in out[..length.min(out.len())].chunks(mps) {
-                epx(&self.target, Stage::Out, data1, chunk, &mut none, timeout).await?;
+                epx_once(&self.target, Stage::Out, data1, chunk, &mut none, timeout).await?;
                 data1 = !data1;
                 done += chunk.len();
             }
-            epx(&self.target, Stage::In, true, &[], &mut none, timeout).await?;
+            epx_once(&self.target, Stage::In, true, &[], &mut none, timeout).await?;
         }
         Ok(done)
     }
@@ -717,7 +814,7 @@ impl<T: pipe::Type, D: pipe::Direction> UsbPipe<T, D> for RpPipe<T, D> {
             return self.slot_in(buf).await;
         }
         // Bulk IN over EPX: packets until a short one (NAKs are retried by the controller).
-        let _epx = EPX_LOCK.lock().await;
+        let _epx = Epx::lock().await;
         let mps = self.target.mps as usize;
         let mut done = 0;
         while done < buf.len() {
@@ -740,7 +837,7 @@ impl<T: pipe::Type, D: pipe::Direction> UsbPipe<T, D> for RpPipe<T, D> {
         if self.slot != 0 {
             return self.slot_out(buf).await;
         }
-        let _epx = EPX_LOCK.lock().await;
+        let _epx = Epx::lock().await;
         let mps = self.target.mps as usize;
         let mut none = [0u8; 0];
         for chunk in buf.chunks(mps) {

@@ -11,17 +11,20 @@
 //! - **A CP210x bridge:** vendor requests (Silicon Labs AN571) enable its UART, set 8N1 and its speed (the link's
 //!   `BRIDGE_BAUD`, the ROM's 115 200 and the transfer's 921 600), and its DTR/RTS (SET_MHS). Those drive the board's EN
 //!   and GPIO0 through the usual two transistors: esptool's `ClassicReset` into the ROM, RTS alone out of it. The bridge
-//!   stays on USB while the chip restarts, so a session goes on over the same line (`bt.rs`).
+//!   stays on USB while the chip restarts, so a session goes on over the same line (`module.rs`).
 
 use core::sync::atomic::Ordering;
 
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use embassy_usb_driver::host::{PipeError, UsbPipe, pipe};
+use embassy_usb_driver::host::{PipeError, UsbHostAllocator, UsbPipe, pipe};
+use embassy_usb_driver::{Direction, EndpointAddress, EndpointInfo, EndpointType};
+use embassy_usb_host::handler::EnumerationInfo;
 use heapless::String;
-use kvm_core::bt::DongleKind;
+use kvm_core::bt::{DongleEps, DongleKind};
 use kvm_proto::ctrl::Port;
 
 use crate::espisp::Line;
+use crate::host::Handle;
 use crate::usbh::{self, RpPipe};
 
 type Ctl = RpPipe<pipe::Control, pipe::InOut>;
@@ -43,7 +46,7 @@ mod cp210x {
     pub const LINE_8N1: u16 = 0x0800;
 }
 
-/// A front port's ESP32-C3 board, handed from its port task to the module's (`bt::dongle_task`).
+/// A front port's ESP32-C3 board, handed from its port task to the module's (`module::dongle_task`).
 pub struct Dongle {
     pub port: Port,
     pub line: UsbLine,
@@ -63,6 +66,30 @@ pub struct UsbLine {
     pkt: [u8; 64],
     pos: usize,
     len: usize,
+}
+
+/// Pipes to an ESP32-C3's USB serial port: its own control pipe (DTR/RTS) and the CDC data interface's bulk endpoints.
+pub fn open(handle: &Handle, info: &EnumerationInfo, eps: DongleEps) -> Option<UsbLine> {
+    let ep0 = EndpointInfo {
+        addr: EndpointAddress::from_parts(0, Direction::In),
+        ep_type: EndpointType::Control,
+        max_packet_size: info.device_desc.max_packet_size0 as u16,
+        interval_ms: 0,
+    };
+    // The bulk endpoints on interrupt slots, polled every millisecond (`usbh`: EPX stays for control transfers).
+    let data = |n: u8, dir| EndpointInfo {
+        addr: EndpointAddress::from_parts(n as usize, dir),
+        ep_type: EndpointType::Interrupt,
+        max_packet_size: eps.mps,
+        interval_ms: 1,
+    };
+    let addr = info.device_address;
+    let ctl = handle.alloc_pipe::<pipe::Control, pipe::InOut>(addr, &ep0, info.split()).ok()?;
+    let rx =
+        handle.alloc_pipe::<pipe::Interrupt, pipe::In>(addr, &data(eps.ep_in, Direction::In), info.split()).ok()?;
+    let tx =
+        handle.alloc_pipe::<pipe::Interrupt, pipe::Out>(addr, &data(eps.ep_out, Direction::Out), info.split()).ok()?;
+    Some(UsbLine::new(ctl, rx, tx, eps.comm, eps.kind))
 }
 
 impl UsbLine {

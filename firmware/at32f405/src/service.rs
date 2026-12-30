@@ -58,6 +58,8 @@ pub async fn run(role: u8) {
                 // The RP2354B's link (re)started: tell it who this is. It doesn't answer this one (software.md §6.2).
                 info!("RP2354B says hello (protocol {})", proto);
                 hello(role).await;
+                usb::send_volume(Dev::Hs);
+                usb::send_volume(Dev::Fs);
             }
             LinkMsg::DescBegin { total_len, crc32: c } => {
                 desc_crc = c;
@@ -143,7 +145,9 @@ pub async fn run(role: u8) {
             | LinkMsg::ProtocolChanged { .. }
             | LinkMsg::Status(_)
             | LinkMsg::PortStatus(_)
-            | LinkMsg::PortEvent(_) => {}
+            | LinkMsg::PortEvent(_)
+            | LinkMsg::Audio { .. }
+            | LinkMsg::Volume { .. } => {}
         }
     }
 }

@@ -1,4 +1,4 @@
-//! `cargo xtask dist [--out DIR]`: builds the three firmwares and writes everything needed to flash and update a KVM
+//! `cargo xtask dist [--out DIR]`: builds the firmwares and writes everything needed to flash and update a KVM
 //! (software.md §4.9, §4.13, §10):
 //!
 //! | File | Use |
@@ -6,14 +6,17 @@
 //! | `kvm-first.uf2` | Blank board, or one with the partition table of firmware before 0.1.51: copy onto the `RP2350` drive. Partition table and the firmware in partition A, B's start erased; the data partition is left as it is. |
 //! | `kvm-rp2354.uf2` | Board with the partition table: copy onto the drive; the ROM writes the partition not booted. |
 //! | `kvm-rp2354.bin` | `odkvmctl update kvm-rp2354.bin` |
+//! | `kvm-esp32s31.bin` | The same for the ESP32-S31 port (hardware 2.x; experimental, in no package or release): `odkvmctl update kvm-esp32s31.bin` |
+//! | `kvm-first-esp32s31.bin` | The same port on a blank chip, its flash from offset 0 (bootloader, partition table, firmware): `espflash write-bin 0x0` |
 //! | `kvm-module-esp32c3.bin`, `kvm-module-esp32.bin` | The Bluetooth module's firmware for each chip as the host software streams it to the module (`kvm_proto::modimage`); the RP2354B firmware takes only these (their SHA-256) |
 //! | `kvm-at32f405.bin` | AT32F405 flash image at 0x0800_0000 (USB DFU or SWD; normally the RP2354B flashes it itself) |
 //! | `kvm-esp32c3.bin`, `kvm-esp32.bin` | The Bluetooth module's flash from offset 0 (bootloader, partition table, firmware); for `espflash write-bin 0x0` on the bench |
 //! | `pt.json` | The partition table for `picotool partition create` |
 //!
-//! The Bluetooth module's images are made with espflash (`cargo install espflash`), the ESP32's firmware with the Xtensa
-//! toolchain (`espup install --targets esp32`); without either there is no image for that chip, and the RP2354B
-//! firmware updates no such module.
+//! The ESP32-S31's and the Bluetooth module's images are made with espflash (`cargo install espflash`, 4.7 or later for
+//! the ESP32-S31's), the ESP32's firmware with the Xtensa toolchain (`espup install --targets esp32`); without either
+//! there is no image for that chip, and the RP2354B firmware updates no such module. Without espflash there is no image
+//! for the ESP32-S31 either.
 //!
 //! `cargo xtask package [--out DIR] [--native]` builds the host software's installers instead (`package.rs`), after a
 //! `dist` into the same folder: each package carries that firmware (`kvm-rp2354.bin`, `kvm-module-*.bin`,
@@ -84,6 +87,9 @@ fn u16_at(b: &[u8], at: usize) -> usize {
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
+
+/// What the RP2354B image may take of its 896 KB partition before a build asks whether that is meant.
+const RP_IMAGE_LIMIT: usize = 720 * 1024;
 
 /// Flash contents of an ELF32 little-endian file: every loadable segment at its load address, relative to
 /// `base`, which the image must not leave.
@@ -260,6 +266,44 @@ fn build_module(root: &Path, esp: &Esp, espflash: &Path) -> Result<Module> {
     Ok(Module { chip: esp.chip, flash, image: Some(image), file })
 }
 
+/// The ESP32-S31 port's images: the application (`odkvmctl update`) and its whole flash (a blank chip).
+struct S31 {
+    app: Vec<u8>,
+    first: Vec<u8>,
+}
+
+/// Builds the ESP32-S31 port with the AT32F405's `at32_elf` in it, and its images. None without espflash.
+fn build_s31(root: &Path, at32_elf: &Path, espflash: &Path) -> Result<Option<S31>> {
+    use kvm_proto::s31image::{self, TABLE_MAGIC, layout};
+    let dir = root.join("firmware/esp32s31");
+    build_firmware(&dir, &[("KVM_AT32_ELF", at32_elf.as_os_str())])?;
+    let release = dir.join("target/riscv32imafc-unknown-none-elf/release");
+    let image = |file: &str, merged: bool| -> Result<Option<Vec<u8>>> {
+        let bin = release.join(file);
+        let mut cmd = Command::new(espflash);
+        cmd.args(["save-image", "--chip", "esp32s31", "--flash-size", "16mb", "--partition-table"]);
+        cmd.arg(dir.join("partitions.csv"));
+        if merged {
+            cmd.args(["--merge", "--skip-padding"]);
+        }
+        let status = cmd.arg(release.join("kvm-esp32s31")).arg(&bin).status();
+        if !matches!(status, Ok(s) if s.success()) {
+            println!("warning: espflash failed or is missing (the ESP32-S31 needs 4.7 or later): no image for it");
+            return Ok(None);
+        }
+        Ok(Some(fs::read(&bin)?))
+    };
+    let (Some(app), Some(first)) = (image("kvm-esp32s31.bin", false)?, image("kvm-first-esp32s31.bin", true)?) else {
+        return Ok(None);
+    };
+    ensure!(s31image::check(&app), "the ESP32-S31 port's image isn't one for that chip");
+    ensure!(app.len() <= layout::SLOT_LEN as usize, "the ESP32-S31's image doesn't fit its slot");
+    let at = |offset: u32, bytes: &[u8]| first.get(offset as usize..).is_some_and(|f| f.starts_with(bytes));
+    ensure!(at(layout::TABLE, &TABLE_MAGIC), "the ESP32-S31's partition table isn't where its bootloader looks");
+    ensure!(at(layout::SLOT_0, &app[..32]), "the ESP32-S31's firmware isn't in its first slot");
+    Ok(Some(S31 { app, first }))
+}
+
 fn dist(out: &Path) -> Result<()> {
     let root = root();
     let at32_dir = root.join("firmware/at32f405");
@@ -282,9 +326,18 @@ fn dist(out: &Path) -> Result<()> {
     }
     let rp_env: Vec<(&str, &std::ffi::OsStr)> = rp_env.iter().map(|(k, v)| (k.as_str(), v.as_os_str())).collect();
     build_firmware(&rp_dir, &rp_env)?;
+    let s31 = build_s31(&root, &at32_elf, &espflash)?;
 
     let at32 = flash_image(&fs::read(&at32_elf)?, AT32_FLASH.0, AT32_FLASH.1)?;
     let rp = flash_image(&fs::read(&rp_elf)?, RP_XIP, PARTITION_SECTORS * SECTOR)?;
+    // One large static with a single non-zero byte is in the image whole: that once took 267 KB unnoticed.
+    ensure!(
+        rp.len() <= RP_IMAGE_LIMIT,
+        "the RP2354B image is {} KB, over the {} KB limit: look for large statics whose initial value isn't all zeros \
+         (software.md §4.9), or raise RP_IMAGE_LIMIT if the code really needs it",
+        rp.len() / 1024,
+        RP_IMAGE_LIMIT / 1024
+    );
     if let Err(e) = kvm_proto::rpimage::check_rp2350_arm(&rp) {
         bail!("the RP2354B image has no usable IMAGE_DEF: {e:?}");
     }
@@ -294,6 +347,18 @@ fn dist(out: &Path) -> Result<()> {
         if let Some((_, v)) = &m.image {
             ensure!(*v == version, "the {} module's firmware is {v:#x}, the RP2354B's {version:#x}", m.chip.name());
         }
+    }
+
+    if let Some(k) = &s31 {
+        let id = kvm_proto::rpimage::fw_id(&k.app).context("the ESP32-S31's image has no firmware ID (FwId)")?;
+        let want = (version, kvm_proto::HARDWARE_VERSION_2.0);
+        ensure!(
+            id == want,
+            "the ESP32-S31's image is firmware {:#x} for hardware {}.x, not {:#x}",
+            id.0,
+            id.1,
+            version
+        );
     }
 
     let parts = partitions();
@@ -308,6 +373,17 @@ fn dist(out: &Path) -> Result<()> {
         ("pt.json", pt::json(pt::ACCEPTS_ABSOLUTE, &parts, PT_VERSION).into_bytes()),
     ];
     let mut files: Vec<(String, Vec<u8>)> = files.drain(..).map(|(n, d)| (n.to_string(), d)).collect();
+    match &s31 {
+        Some(k) => {
+            files.push((odkvmctl::firmware::S31_BIN.into(), k.app.clone()));
+            files.push(("kvm-first-esp32s31.bin".into(), k.first.clone()));
+        }
+        None => {
+            for old in [odkvmctl::firmware::S31_BIN, "kvm-first-esp32s31.bin"] {
+                let _ = fs::remove_file(out.join(old));
+            }
+        }
+    }
     // From before the images were one per chip.
     let _ = fs::remove_file(out.join("kvm-module.bin"));
     for m in &modules {
@@ -335,13 +411,22 @@ fn dist(out: &Path) -> Result<()> {
         })
         .collect();
     println!(
-        "firmware {} for hardware {hw_major}.x: RP2354B image {} KB of {} KB, AT32F405 image {} KB, {}",
+        "firmware {} for hardware {}.x: RP2354B image {} KB of {} KB, AT32F405 image {} KB, {}",
         odkvmctl::names::version(version),
+        odkvmctl::image::hardware(hw_major),
         rp.len() / 1024,
         PARTITION_SECTORS * 4,
         at32.len() / 1024,
         sizes.join(", ")
     );
+    if let Some(k) = &s31 {
+        let slot = kvm_proto::s31image::layout::SLOT_LEN / 1024;
+        println!(
+            "firmware {} for the ESP32-S31: {} KB of {slot} KB",
+            odkvmctl::names::version(version),
+            k.app.len() / 1024
+        );
+    }
     Ok(())
 }
 
@@ -387,7 +472,8 @@ mod tests {
 
     #[test]
     fn layout_matches_the_firmware() {
-        // firmware/rp2354/src/flash.rs: A at 8 KB, 896 KB each, the data partition at 1800 KB up to the last sector.
+        // firmware/rp2354/src/chip/flash.rs: A at 8 KB, 896 KB each, the data partition at 1800 KB up to the last
+        // sector.
         let p = partitions();
         let starts: Vec<u32> = p.iter().map(|p| p.first_sector * 4).collect();
         let ends: Vec<u32> = p.iter().map(|p| (p.last_sector + 1) * 4).collect();

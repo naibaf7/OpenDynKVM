@@ -3,7 +3,7 @@
 use heapless::Vec;
 use kvm_hid::normalized;
 use kvm_proto::ctrl::{GamepadOut, INTERFACE_STRING, Polling, Port, VIAL_INTERFACE_STRING};
-use kvm_proto::descset::{self, iface as ifl, tag};
+use kvm_proto::descset::{self, AUDIO_EP, AUDIO_MPS, MIC_EP, MIC_MPS, iface as ifl, tag};
 use kvm_proto::wire::WireError;
 
 use crate::usbdesc::{DeviceDesc, InterfaceInfo, dt, encode_string};
@@ -16,7 +16,8 @@ pub const MAX_MIRRORS: usize = MIRROR_EPS.len();
 /// Microsoft OS 1.0 vendor request code used for the XInput compat ID.
 pub const MSOS_VENDOR_CODE: u8 = 0x20;
 /// Endpoint numbers mirrors take, in this order: EP5–EP7, then EP1–EP3 where the KVM's own interfaces leave them free
-/// (OUT always, IN only without the normalized interfaces, `Params::normalized`).
+/// (OUT always, but for EP3, which is the sound card's ([`AUDIO_EP`]); IN only without the normalized interfaces,
+/// `Params::normalized`).
 const MIRROR_EPS: [u8; 6] = [5, 6, 7, 1, 2, 3];
 const LAST_EP: u8 = 7;
 /// The Vial interface's IN endpoint when present (it has no OUT endpoint: its requests come as SET_REPORT).
@@ -30,7 +31,14 @@ pub mod strings {
     pub const SERIAL: u8 = 3;
     pub const CONTROL: u8 = 4;
     pub const VIAL: u8 = 5;
+    pub const SOUND: u8 = 6;
+    pub const MIC: u8 = 7;
 }
+
+/// The sound card's name on the PC.
+pub const SOUND_STRING: &str = "OpenDynKVM Sound";
+/// The microphone's.
+pub const MIC_STRING: &str = "OpenDynKVM Microphone";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -68,6 +76,10 @@ pub struct Presentation {
     /// or none.
     pub gamepad: GamepadOut,
     pub xinput: Option<Function>,
+    /// The sound card's control interface.
+    pub sound: Option<u8>,
+    /// The microphone's.
+    pub mic: Option<u8>,
     pub mirrors: Vec<MirrorMap, MAX_MIRRORS>,
     pub identity: Option<Port>,
 }
@@ -96,6 +108,8 @@ impl Presentation {
             mouse_abs: false,
             gamepad: GamepadOut::Off,
             xinput: None,
+            sound: None,
+            mic: None,
             mirrors: Vec::new(),
             identity: None,
         }
@@ -154,6 +168,10 @@ pub struct Params<'a> {
     pub mouse_abs: bool,
     /// The virtual gamepad (`Hid` only with the normalized interfaces); `XInput` takes a mirror's endpoints.
     pub gamepad: GamepadOut,
+    /// Add a sound card: what the PC plays on it goes to the KVM's sound output.
+    pub sound: bool,
+    /// Add a microphone, which carries the sound card's.
+    pub mic: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +230,62 @@ fn endpoint(addr: u8, mps: u16, interval: u8) -> [u8; 7] {
     [7, dt::ENDPOINT, addr, 3, m0, m1, interval]
 }
 
+/// A USB Audio Class 1 sound card: 48 kHz, 16-bit stereo output with a volume control, on interfaces `n` (control) and
+/// `n + 1` (the stream, silent in alternate setting 0). Its endpoint is adaptive: the KVM follows the PC's clock.
+fn sound_card(n: u8) -> [u8; 101] {
+    const CS_IFACE: u8 = 0x24;
+    const CS_ENDPOINT: u8 = 0x25;
+    /// Units: the PC's stream → the volume control → the speaker.
+    const STREAM: u8 = 1;
+    const CONTROL: u8 = 2;
+    const SPEAKER: u8 = 3;
+    let [m0, m1] = AUDIO_MPS.to_le_bytes();
+    let [r0, r1, r2, _] = 48_000u32.to_le_bytes();
+    let s = n + 1;
+    #[rustfmt::skip]
+    let d = [
+        9, dt::INTERFACE, n, 0, 0, 1, 1, 0, strings::SOUND,
+        9, CS_IFACE, 1, 0x00, 0x01, 9 + 12 + 10 + 9, 0, 1, s,
+        12, CS_IFACE, 2, STREAM, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+        10, CS_IFACE, 6, CONTROL, STREAM, 1, 0x03, 0, 0, 0,
+        9, CS_IFACE, 3, SPEAKER, 0x01, 0x03, 0, CONTROL, 0,
+        9, dt::INTERFACE, s, 0, 0, 1, 2, 0, strings::SOUND,
+        9, dt::INTERFACE, s, 1, 1, 1, 2, 0, strings::SOUND,
+        7, CS_IFACE, 1, STREAM, 1, 0x01, 0x00,
+        11, CS_IFACE, 2, 1, 2, 2, 16, 1, r0, r1, r2,
+        9, dt::ENDPOINT, AUDIO_EP, 0x09, m0, m1, 4, 0, 0,
+        7, CS_ENDPOINT, 1, 0, 0, 0, 0,
+    ];
+    d
+}
+
+/// A USB Audio Class 1 microphone: 48 kHz, 16-bit mono, on interfaces `n` and `n + 1` as [`sound_card`]'s. A function of
+/// its own, so that either comes and goes without the other. Its endpoint is asynchronous: the KVM sends a sample more or
+/// less now and then as its clock runs against the PC's. Volume and mute are the KVM's (`mic-volume`).
+fn microphone(n: u8) -> [u8; 91] {
+    const CS_IFACE: u8 = 0x24;
+    const CS_ENDPOINT: u8 = 0x25;
+    const MICROPHONE: u8 = 1;
+    const STREAM: u8 = 2;
+    let [m0, m1] = MIC_MPS.to_le_bytes();
+    let [r0, r1, r2, _] = 48_000u32.to_le_bytes();
+    let s = n + 1;
+    #[rustfmt::skip]
+    let d = [
+        9, dt::INTERFACE, n, 0, 0, 1, 1, 0, strings::MIC,
+        9, CS_IFACE, 1, 0x00, 0x01, 9 + 12 + 9, 0, 1, s,
+        12, CS_IFACE, 2, MICROPHONE, 0x01, 0x02, 0, 1, 0, 0, 0, 0,
+        9, CS_IFACE, 3, STREAM, 0x01, 0x01, 0, MICROPHONE, 0,
+        9, dt::INTERFACE, s, 0, 0, 1, 2, 0, strings::MIC,
+        9, dt::INTERFACE, s, 1, 1, 1, 2, 0, strings::MIC,
+        7, CS_IFACE, 1, STREAM, 1, 0x01, 0x00,
+        11, CS_IFACE, 2, 1, 1, 2, 16, 1, r0, r1, r2,
+        9, dt::ENDPOINT, 0x80 | MIC_EP, 0x05, m0, m1, 4, 0, 0,
+        7, CS_ENDPOINT, 1, 0, 0, 0, 0,
+    ];
+    d
+}
+
 /// Builds the descriptor set into `out`; returns its length and the function map.
 pub fn build(p: &Params, out: &mut [u8]) -> Result<(usize, Presentation), BuildError> {
     let interval = hs_interval(p.polling);
@@ -220,10 +294,10 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<(usize, Presentation), BuildE
     let mut pres = Presentation { identity: p.identity.as_ref().map(|i| i.port), ..Presentation::default() };
     let mut next_iface = 0u8;
     let xinput = p.gamepad == GamepadOut::XInput;
-    let mut ins = MIRROR_EPS
-        .into_iter()
-        .filter(|&e| !(p.normalized && e <= 3 || p.vial && e == VIAL_EP || xinput && e == XINPUT_EP));
-    let mut outs = MIRROR_EPS.into_iter().filter(|&e| !(xinput && e == XINPUT_EP));
+    let mut ins = MIRROR_EPS.into_iter().filter(|&e| {
+        !(p.normalized && e <= 3 || p.vial && e == VIAL_EP || xinput && e == XINPUT_EP || p.mic && e == MIC_EP)
+    });
+    let mut outs = MIRROR_EPS.into_iter().filter(|&e| !(p.sound && e == AUDIO_EP || xinput && e == XINPUT_EP));
     let mut xinput_ifaces: Vec<u8, MAX_MIRRORS> = Vec::new();
     let mut report_descs: Vec<(u8, &[u8]), MAX_MIRRORS> = Vec::new();
 
@@ -383,6 +457,17 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<(usize, Presentation), BuildE
         pres.mirrors.push(map).map_err(|_| BuildError::TooManyEndpoints)?;
     }
 
+    if p.sound {
+        cfg.put(&sound_card(next_iface))?;
+        pres.sound = Some(next_iface);
+        next_iface += 2;
+    }
+    if p.mic {
+        cfg.put(&microphone(next_iface))?;
+        pres.mic = Some(next_iface);
+        next_iface += 2;
+    }
+
     let total = cfg.n as u16;
     let c = cfg.data();
     c[2..4].copy_from_slice(&total.to_le_bytes());
@@ -426,6 +511,8 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<(usize, Presentation), BuildE
         (strings::SERIAL, serial),
         (strings::CONTROL, INTERFACE_STRING),
         (strings::VIAL, if pres.vial.is_some() { VIAL_INTERFACE_STRING } else { "" }),
+        (strings::SOUND, if p.sound { SOUND_STRING } else { "" }),
+        (strings::MIC, if p.mic { MIC_STRING } else { "" }),
     ] {
         if !s.is_empty() {
             let n = encode_string(s, &mut sbuf);
@@ -444,6 +531,9 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<(usize, Presentation), BuildE
     if let Some(v) = pres.vial {
         w.record(tag::HID_REPORT, v.iface, kvm_map::REPORT_DESC)?;
         w.record(tag::IFACE, v.iface, &[ifl::LOCAL_HID])?;
+    }
+    if let Some(n) = pres.sound {
+        w.record(tag::IFACE, n, &[ifl::AUDIO])?;
     }
     for (n, rd) in &report_descs {
         w.record(tag::HID_REPORT, *n, rd)?;
@@ -503,6 +593,8 @@ mod tests {
                 normalized: true,
                 mouse_abs: false,
                 gamepad: GamepadOut::Off,
+                sound: false,
+                mic: false,
             },
             &mut out,
         )
@@ -549,6 +641,8 @@ mod tests {
             normalized: true,
             mouse_abs: false,
             gamepad: GamepadOut::Off,
+            sound: false,
+            mic: false,
         };
         let (n, pres) = build(&params, &mut out).unwrap();
         let set = DescSet::parse(&out[..n]).unwrap();
@@ -587,6 +681,8 @@ mod tests {
             normalized: true,
             mouse_abs: false,
             gamepad: GamepadOut::Off,
+            sound: false,
+            mic: false,
         };
         let mut out = [0u8; 4096];
         let (n, pres) = build(&params(&two), &mut out).unwrap();
@@ -622,6 +718,8 @@ mod tests {
             normalized: false,
             mouse_abs: true,
             gamepad: GamepadOut::Off,
+            sound: false,
+            mic: false,
         };
         let mut out = [0u8; 4096];
         let (n, pres) = build(&params(false), &mut out).unwrap();
@@ -655,6 +753,8 @@ mod tests {
             normalized: true,
             mouse_abs,
             gamepad: GamepadOut::Off,
+            sound: false,
+            mic: false,
         };
         let mut plain = [0u8; 4096];
         let (n0, p0) = build(&params(false), &mut plain).unwrap();
@@ -668,6 +768,92 @@ mod tests {
         let cfg = parse_config(set.config().unwrap()).unwrap();
         assert_eq!(cfg.interfaces[1].in_ep().unwrap().max_packet as usize, normalized::MOUSE_ABS_LEN);
         assert_ne!(&out[..n], &plain[..n0]);
+    }
+
+    #[test]
+    fn the_sound_card_comes_after_the_rest_and_changes_nothing_else() {
+        let mouse = parse_config(GAMING_MOUSE_CONFIG).unwrap();
+        let mirrors = [MirrorSource { port: Port::Mouse, iface: &mouse.interfaces[1], report_desc: RD }];
+        let params = |sound| Params {
+            polling: Polling::Us125,
+            serial: "",
+            mirrors: &mirrors,
+            identity: None,
+            vial: true,
+            normalized: true,
+            mouse_abs: false,
+            gamepad: GamepadOut::Off,
+            sound,
+            mic: false,
+        };
+        let (mut a, mut b) = ([0u8; 4096], [0u8; 4096]);
+        let (na, without) = build(&params(false), &mut a).unwrap();
+        let (nb, with) = build(&params(true), &mut b).unwrap();
+        assert_eq!(Presentation { sound: None, ..with.clone() }, without);
+        let (a, b) = (DescSet::parse(&a[..na]).unwrap(), DescSet::parse(&b[..nb]).unwrap());
+        let (ca, cb) = (a.config().unwrap(), b.config().unwrap());
+        assert_eq!(ca[9..], cb[9..ca.len()]);
+        let n = with.sound.unwrap();
+        assert_eq!((n, cb[4]), (ca[4], ca[4] + 2));
+        assert_eq!(cb[ca.len()..], sound_card(n));
+        assert_eq!(u16::from_le_bytes([cb[2], cb[3]]) as usize, cb.len());
+        assert_eq!(b.iface_flags(n), ifl::AUDIO);
+        assert_eq!(decode_string::<32>(b.find(tag::STRING, strings::SOUND).unwrap()).as_str(), SOUND_STRING);
+        // Its own descriptors add up, and the KVM's own parser takes it for the sound card it looks for in others.
+        let mut at = 0;
+        while at < sound_card(n).len() {
+            at += sound_card(n)[at] as usize;
+        }
+        assert_eq!(at, sound_card(n).len());
+        let card = kvm_audio::uac1::find(cb).unwrap();
+        assert_eq!((card.playback.ep, card.capture.is_none()), (AUDIO_EP, true));
+    }
+
+    #[test]
+    fn the_microphone_takes_ep5_and_the_sound_card_ep3() {
+        let mouse = parse_config(GAMING_MOUSE_CONFIG).unwrap();
+        // Interface 1 has an IN and an OUT endpoint.
+        let mirror = || MirrorSource { port: Port::Mouse, iface: &mouse.interfaces[1], report_desc: RD };
+        let eps = |sound, mic, mirrors: &[MirrorSource]| {
+            let mut out = [0u8; 4096];
+            let p = Params {
+                polling: Polling::Us125,
+                serial: "",
+                mirrors,
+                identity: None,
+                vial: false,
+                normalized: false,
+                mouse_abs: false,
+                gamepad: GamepadOut::Off,
+                sound,
+                mic,
+            };
+            let (n, pres) = build(&p, &mut out)?;
+            let set = DescSet::parse(&out[..n]).unwrap();
+            let cfg = set.config().unwrap().to_vec();
+            if let Some(n) = pres.mic {
+                assert_eq!(cfg[cfg.len() - 91..], microphone(n));
+                assert_eq!((cfg[4], u16::from_le_bytes([cfg[2], cfg[3]]) as usize), (n + 2, cfg.len()));
+                let (mut at, d) = (0, microphone(n));
+                while at < d.len() {
+                    at += d[at] as usize;
+                }
+                assert_eq!(at, d.len());
+                assert_eq!(decode_string::<32>(set.find(tag::STRING, strings::MIC).unwrap()).as_str(), MIC_STRING);
+            }
+            if sound && mic {
+                let card = kvm_audio::uac1::find(&cfg).unwrap();
+                let c = card.capture.unwrap();
+                assert_eq!((card.playback.ep, c.ep, c.channels, c.max_packet), (AUDIO_EP, 0x80 | MIC_EP, 1, MIC_MPS));
+            }
+            Ok::<_, BuildError>(
+                pres.mirrors.iter().map(|m| (m.f.ep_in & 0x7F, m.f.ep_out)).collect::<std::vec::Vec<_>>(),
+            )
+        };
+        let six = [mirror(), mirror(), mirror(), mirror(), mirror(), mirror()];
+        assert_eq!(eps(false, false, &six).unwrap(), [(5, 5), (6, 6), (7, 7), (1, 1), (2, 2), (3, 3)]);
+        assert_eq!(eps(true, true, &six[..5]).unwrap(), [(6, 5), (7, 6), (1, 7), (2, 1), (3, 2)]);
+        assert!(eps(false, true, &six).is_err() && eps(true, false, &six).is_err());
     }
 
     #[test]
@@ -686,6 +872,8 @@ mod tests {
                 normalized: true,
                 mouse_abs: false,
                 gamepad: GamepadOut::Off,
+                sound: false,
+                mic: false,
             },
             &mut out,
         );

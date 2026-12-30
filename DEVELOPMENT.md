@@ -15,8 +15,9 @@ Using the KVM is in the [README](README.md).
 | [`hardware/errata.md`](hardware/errata.md) | Faults of boards already ordered: which versions, the firmware workaround, the fix for the next board |
 | [`hardware/case/`](hardware/case/) | The 3D-printable cases (the KVM's, and one for both switch boxes): STEP for CAD, 3MF for the slicer, generated from the boards by `gen_case.py` and `gen_box_case.py` |
 | [`analysis.md`](analysis.md), [`report.md`](report.md) | Design reviews of the schematic and the routed board, and the router's development report |
-| `crates/` | Shared Rust crates: protocols (`kvm-proto`), HID parsing (`kvm-hid`), the KVM logic (`kvm-core`), the USB device core (`kvm-usbdev`), Vial and the keymap engine (`kvm-map`) |
-| `firmware/rp2354/`, `firmware/at32f405/`, `firmware/esp32c3/`, `firmware/esp32/` | The firmware images (each its own Cargo workspace); the ESP32-C3 and ESP32 ones are for the optional Bluetooth module (the ESP32's dual mode, with Bluetooth Classic) |
+| `crates/` | Shared Rust crates: protocols (`kvm-proto`), HID parsing (`kvm-hid`), the KVM logic (`kvm-core`), the USB device core (`kvm-usbdev`), the sound output of DAC Share (`kvm-audio`), LE Audio (`kvm-leaudio`, with the codec `lc3`), Vial and the keymap engine (`kvm-map`) |
+| `firmware/rp2354/`, `firmware/esp32s31/`, `firmware/at32f405/`, `firmware/esp32c3/`, `firmware/esp32/` | The firmware images (each its own Cargo workspace): the RP2354B's, an experimental port of it to the ESP32-S31 (software.md §4.15), the AT32F405s', and the ESP32-C3's and ESP32's for the optional Bluetooth module (the ESP32's dual mode, with Bluetooth Classic) |
+| `firmware/common/` | What the RP2354B's firmware and the ESP32-S31 port share: everything but the chip's own drivers (software.md §4.15) |
 | `software/odkvmctl/` | `odkvmctl` (command line) and `opendyn-kvm` (window and tray icon) for Windows, Linux and macOS |
 | `xtask/` | `cargo xtask dist`: the firmwares and the files to flash; `cargo xtask package`: the host software's installers; `cargo xtask release`: a GitHub release of them; `cargo xtask desktop`: the development build's menu entry and icons (Linux) |
 | [`branding/`](branding/) | The logo, the wordmark and the application icons as SVG, and the script that draws them |
@@ -25,11 +26,13 @@ Using the KVM is in the [README](README.md).
 ## Prerequisites
 
 **Software and firmware**
-- **Rust** from [rustup](https://rustup.rs) (stable). The firmware directories pin their targets in
-  `rust-toolchain.toml`, so rustup installs `thumbv8m.main-none-eabihf`, `thumbv7em-none-eabihf` and
-  `riscv32imc-unknown-none-elf` on first use. A distribution `rustc` without these targets (Fedora's, for example)
-  won't build the firmware: put `~/.cargo/bin` first in `PATH`.
-- **espflash** (`cargo install espflash`) for the Bluetooth module's flash images in `cargo xtask dist`.
+- **Rust** from [rustup](https://rustup.rs) (stable, 1.95 or later for the tests and the ESP32-S31 port: Bluetooth's
+  sound codec needs it). The firmware directories pin their targets in `rust-toolchain.toml`, so rustup installs
+  `thumbv8m.main-none-eabihf`, `thumbv7em-none-eabihf`, `riscv32imc-unknown-none-elf` and
+  `riscv32imafc-unknown-none-elf` (the ESP32-S31) on first use. A distribution `rustc` without these targets (Fedora's,
+  for example) won't build the firmware: put `~/.cargo/bin` first in `PATH`.
+- **espflash** (`cargo install espflash`) for the Bluetooth module's and the ESP32-S31's flash images in `cargo xtask
+  dist` (the ESP32-S31's needs 4.7 or later).
 - **The Xtensa toolchain** for the ESP32 module's firmware (`firmware/esp32`): `cargo install espup`, then
   `espup install --targets esp32` (with `~/.cargo/bin` in `PATH`). Its `rust-toolchain.toml` picks the `esp` channel;
   `cargo xtask dist` finds the Xtensa linker by itself, a build by hand needs `. ~/export-esp.sh` first. Without it
@@ -93,6 +96,7 @@ OPENDYN_SIM_BOX=aux2 OPENDYN_SIM_BOARD=0.12 cargo run -p odkvmctl --bin opendyn-
 OPENDYN_SIM_BOXES=3 OPENDYN_SIM_PC4=box cargo run -p odkvmctl --bin odkvmctl -- --sim box list  # 1–3 boxes in the chain (default 2)
 OPENDYN_SIM_BT=1 cargo run -p odkvmctl --bin opendyn-kvm -- --sim   # the same with the Bluetooth module
 OPENDYN_SIM_BT=dongle cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # the module as an ESP32-C3 board on Aux 2
+OPENDYN_SIM_BT=sound cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # the ESP32-S31 port's Bluetooth, hosts with sound, a DAC
 OPENDYN_SIM_BT=needs-update cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # a module waiting for its firmware
 OPENDYN_SIM_HOP=1 cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # the same with screen hop set up
 OPENDYN_SIM_PAD=1 cargo run -p odkvmctl --bin opendyn-kvm -- --sim  # a gamepad on Aux 2 (the Keymaps page, calibration)
@@ -168,12 +172,13 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 
 | What | Now | Where it is set |
 |---|---|---|
-| Hardware | **0.21.0** ordered 2026-12-14 (the second prototype run, with Type B on one panel). **0.12.0** is the one board built so far (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports |
+| Hardware | **0.21.0** ordered 2026-12-14 (the second prototype run, with Type B on one panel). **0.12.0** is the one board built so far (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports, or `HARDWARE_VERSION_1` / `HARDWARE_VERSION_2` for the boards to come |
 | Extension boxes (Type A and Type B) | **0.2.0**: Type B ordered 2026-12-14 on the KVM's panel, Type A not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
-| Firmware, RP2354B and both AT32F405s alike | **0.1.82** | `kvm_proto::FIRMWARE_VERSION` |
-| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.82** | `version` in the root `Cargo.toml` |
+| Firmware, the main chip and both AT32F405s alike | **0.1.83** | `kvm_proto::FIRMWARE_VERSION` |
+| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.83** | `version` in the root `Cargo.toml` |
 
-- **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, 2.0.0 a new design.
+- **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, made from
+  0.21.0, and 2.0.0 a new design.
   Minor versions are revisions of the same board. When a board is ordered:
   1. Tag the commit that was sent to the fab, `hw-vX.Y.Z` (that tag is the record of what was built).
   2. Set `kvm_proto::HARDWARE_VERSION` to that version (or `HARDWARE_VERSION_PCS4`, for a board the firmware tells by
@@ -185,9 +190,13 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 - **Firmware:** its version follows the host software's, but it doesn't move with every host release. A release that
   changes the firmware gives it that release's version; a host release without firmware changes leaves it alone. A
   test keeps the firmware from running ahead of the host software.
-- **One image per board:** a firmware image is built for one hardware major version and says so in its `FwId`.
-  `odkvmctl update` and the app refuse an image for another board. If hardware 2.0.0 needs its own build, each board
-  gets an image of the same firmware version.
+- **One image per main chip:** `kvm-rp2354.bin` runs on 0.12.0, 0.21.0 and 1.0.0, `kvm-esp32s31.bin` is for
+  the ESP32-S31 port (hardware 2.x), of the same firmware version. An image says in its `FwId` which hardware major
+  version it is for (0 stands for 0.x and 1.x); `odkvmctl update` and the app take the one for the KVM at hand and
+  refuse the other.
+- **Which board it is**, the RP2354B's firmware finds out at boot (`firmware/rp2354/src/straps.rs`): 0.12.0 has no
+  service switches on PC3/PC4, and 1.0.0 has **a 10 kΩ pull-up on `DBG_TX` (GPIO36)**, which 0.21.0 lacks. The 1.0.0
+  board has to have it, or its firmware calls it 0.21.0.
 - **Control protocol:** reported in `Info`. It goes up when the wire format changes ([software.md §8](software.md)).
 
 ## Working on the hardware
@@ -266,7 +275,7 @@ firmware 0.1.17 at its last check. Faults of the board itself, with their workar
   - DDC/CI (0.1.28): the monitors found and named, their input read and set, the capability string, on Apple silicon
     (over USB-C/DisplayPort and over the HDMI port, which on some models takes chip address 0xB7) and on an Intel Mac
     (the `IOI2CRequest` layout, and AMD's reply wait).
-- **Board 0.21.0** (firmware 0.1.68): no board yet. To check on the first one:
+- **Board 0.21.0** (firmware 0.1.68 on): ordered 2026-12-14, no board here yet. To check on the first one:
   - the board found as 0.21.0 (the app shows hardware 0.21.0 and four PCs), and a board with the TUSB320s silent shown
     as degraded;
   - PC3 and PC4 at full speed on the AT32F405s' OTGFS1, their CC roles (Try.SNK at boot, the swap to source for a

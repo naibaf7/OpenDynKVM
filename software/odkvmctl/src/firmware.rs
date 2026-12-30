@@ -5,6 +5,9 @@
 //!   (`kvm-module-esp32c3.bin`, `kvm-module-esp32.bin`), `kvm-rp2354.uf2` and `kvm-first.uf2`, in `/usr/share/opendyn-kvm/firmware` (Linux) or in `firmware\` next to the programs
 //!   (Windows).
 //!   `OPENDYN_FIRMWARE` names another folder; programs run from a build tree (`target/...`) take its `dist/`.
+//! - **The ESP32-S31 port** (hardware 2.x, experimental, in no release) takes `kvm-esp32s31.bin`, over a PC port only:
+//!   its Bluetooth is on the same chip, so no module image follows, and its boot ROM has no drive (a new board:
+//!   `espflash`, DEVELOPMENT.md).
 //! - **A path** is one of those files, or a folder holding them. Over a PC port the KVM gets an image ([`for_pc`]: a
 //!   `.bin` or an update UF2; a folder's `kvm-rp2354.bin`). The boot ROM's drive gets the UF2 its board takes
 //!   ([`for_bootloader`]): a KVM an update UF2 (made from the `.bin` if need be), a new board `kvm-first.uf2`, taken
@@ -23,12 +26,14 @@ use kvm_proto::modimage;
 use crate::{fl, image};
 
 pub const UPDATE_BIN: &str = "kvm-rp2354.bin";
+/// The ESP32-S31 port's image (hardware 2.x).
+pub const S31_BIN: &str = "kvm-esp32s31.bin";
 /// The module images, one per chip ([`module_bin`]).
 pub const MODULE_BINS: [&str; 2] = ["kvm-module-esp32c3.bin", "kvm-module-esp32.bin"];
 pub const UPDATE_UF2: &str = "kvm-rp2354.uf2";
 pub const FIRST_UF2: &str = "kvm-first.uf2";
 
-/// A firmware file chosen for installing, and checked to be RP2354B firmware.
+/// A firmware file chosen for installing, and checked to be a KVM's firmware.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chosen {
     /// The file it came from.
@@ -109,16 +114,19 @@ fn is_first(file: &Path) -> bool {
     read(file).is_ok_and(|b| image::uf2_family(&b) == Some(image::UF2_FAMILY_ABSOLUTE))
 }
 
-/// The image to send over a PC port: `path` (a `.bin` or an update UF2), or a folder's `kvm-rp2354.bin`. The
-/// caller checks it against the KVM's hardware ([`image::check_hardware`]).
-pub fn for_pc(path: &Path) -> Result<Chosen, String> {
+/// The files of a release that hold the image for a KVM of hardware `hw`, the first choice first.
+fn update_files(hw: u32) -> &'static [&'static str] {
+    if image::image_major(hw) == kvm_proto::HARDWARE_VERSION_2.0 { &[S31_BIN] } else { &[UPDATE_BIN, UPDATE_UF2] }
+}
+
+/// The image to send over a PC port to a KVM of hardware `hw`: `path` (a `.bin` or an update UF2), or a folder's for
+/// that hardware. The caller checks it against the KVM's hardware ([`image::check_hardware`]).
+pub fn for_pc(path: &Path, hw: u32) -> Result<Chosen, String> {
     let file = if is_dir(path) {
-        in_folder(path, &[UPDATE_BIN, UPDATE_UF2])?
+        in_folder(path, update_files(hw))?
     } else if is_first(path) {
         // The first-install UF2 is for the boot ROM; over a PC port its folder's image.
-        path.parent()
-            .map(|d| in_folder(d, &[UPDATE_BIN, UPDATE_UF2]))
-            .ok_or_else(|| fl!("img-uf2-partition-table"))??
+        path.parent().map(|d| in_folder(d, update_files(hw))).ok_or_else(|| fl!("img-uf2-partition-table"))??
     } else {
         path.to_path_buf()
     };
@@ -162,9 +170,19 @@ pub struct Module {
     pub data: Vec<u8>,
 }
 
+/// Whether a KVM of hardware `hw` has a Bluetooth module with firmware of its own (the ESP32-S31 port's Bluetooth is in
+/// its image).
+pub fn has_module(hw: u32) -> bool {
+    image::image_major(hw) != kvm_proto::HARDWARE_VERSION_2.0
+}
+
 /// The Bluetooth module's firmware for `chip` of the release at `path` (any of its files, or its folder; a module
-/// image named is taken as it is), checked to be one; None if the release has none for that chip.
-pub fn module_for(path: &Path, chip: Chip) -> Result<Option<Module>, String> {
+/// image named is taken as it is), checked to be one; None if the release has none for that chip, or if a KVM of
+/// hardware `hw` has no module.
+pub fn module_for(path: &Path, hw: u32, chip: Chip) -> Result<Option<Module>, String> {
+    if !has_module(hw) {
+        return Ok(None);
+    }
     let name = module_bin(chip);
     let file = if is_dir(path) {
         path.join(&name)
@@ -181,9 +199,10 @@ pub fn module_for(path: &Path, chip: Chip) -> Result<Option<Module>, String> {
     Ok(Some(Module { file, version: h.version, chip: Chip::from_u8(h.chip), data }))
 }
 
-/// The version and hardware major version of the firmware at `path` (any of the release's files, or its folder).
-pub fn describe(path: &Path) -> Result<(u32, u8), String> {
-    for_pc(path).or_else(|e| for_bootloader(path, true).map_err(|_| e)).map(|c| (c.version, c.hw_major))
+/// The version and hardware major version of the firmware at `path` (any of the release's files, or its folder) that a
+/// KVM of hardware `hw` would get.
+pub fn describe(path: &Path, hw: u32) -> Result<(u32, u8), String> {
+    for_pc(path, hw).or_else(|e| for_bootloader(path, true).map_err(|_| e)).map(|c| (c.version, c.hw_major))
 }
 
 /// The page's release in a browser (the web build): the files the page names (`OPENDYN_FIRMWARE_URL`, set by the
@@ -217,8 +236,8 @@ pub mod web {
     }
 
     /// Fetches the page's release, if it names one: the RP2354B's image, which must be this app's version (the host
-    /// software and the firmware speak one protocol), and each chip's module image of the same version. `done` runs
-    /// once they are here.
+    /// software and the firmware speak one protocol), the ESP32-S31 port's and each chip's module image of the same
+    /// version. `done` runs once they are here.
     pub async fn load(done: impl Fn()) {
         let fetch = |name: &'static str| async move {
             match crate::webio::fetch_firmware(name).await {
@@ -236,6 +255,13 @@ pub mod web {
             return;
         }
         let mut files = vec![(super::UPDATE_BIN.to_string(), rp)];
+        if let Some(d) = fetch(super::S31_BIN).await {
+            if kvm_proto::rpimage::fw_id(&d).map(|(v, _)| v) == version {
+                files.push((super::S31_BIN.to_string(), d));
+            } else {
+                crate::webio::console_warn(&format!("firmware {}: not this app's version", super::S31_BIN));
+            }
+        }
         for name in super::MODULE_BINS {
             if let Some(d) = fetch(name).await {
                 if kvm_proto::modimage::check(&d).is_some_and(|h| h.version == crate::sim::FW_VERSION) {
@@ -253,7 +279,10 @@ pub mod web {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::tests::{firmware, first_uf2};
+    use crate::image::tests::{firmware, first_uf2, s31_firmware};
+
+    const HW: u32 = 0x00_15_00;
+    const HW2: u32 = 0x02_00_00;
 
     struct Release(PathBuf);
 
@@ -267,6 +296,7 @@ mod tests {
             for f in files {
                 let data = match *f {
                     UPDATE_BIN => fw.clone(),
+                    S31_BIN => s31_firmware(),
                     UPDATE_UF2 => image::update_uf2(&fw),
                     FIRST_UF2 => first_uf2(&fw),
                     _ => unreachable!(),
@@ -288,11 +318,27 @@ mod tests {
         let r = Release::new("pc", &[UPDATE_BIN, UPDATE_UF2, FIRST_UF2]);
         let fw = firmware();
         for path in [r.0.clone(), r.0.join(UPDATE_BIN), r.0.join(UPDATE_UF2), r.0.join(FIRST_UF2)] {
-            let c = for_pc(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let c = for_pc(&path, HW).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert_eq!((&c.data[..fw.len()], c.version, c.hw_major), (&fw[..], 0x100, 0), "{}", path.display());
         }
-        assert_eq!(for_pc(&r.0).unwrap().file, r.0.join(UPDATE_BIN));
-        assert_eq!(describe(&r.0), Ok((0x100, 0)));
+        assert_eq!(for_pc(&r.0, HW).unwrap().file, r.0.join(UPDATE_BIN));
+        assert_eq!(describe(&r.0, HW), Ok((0x100, 0)));
+        assert!(for_pc(&r.0, HW2).unwrap_err().contains(S31_BIN), "a release without the ESP32-S31 port's image");
+    }
+
+    #[test]
+    fn each_board_takes_its_own_image_from_one_folder() {
+        let r = Release::new("boards", &[UPDATE_BIN, S31_BIN]);
+        for (hw, name) in [(0x00_0C_00, UPDATE_BIN), (HW, UPDATE_BIN), (0x01_00_00, UPDATE_BIN), (HW2, S31_BIN)] {
+            let c = for_pc(&r.0, hw).unwrap();
+            assert_eq!(c.file, r.0.join(name));
+            assert_eq!(image::check_hardware(c.version, c.hw_major, hw), Ok(()));
+        }
+        // A file named is taken as it is, and the check refuses it.
+        let c = for_pc(&r.0.join(UPDATE_BIN), HW2).unwrap();
+        assert!(image::check_hardware(c.version, c.hw_major, HW2).is_err());
+        // The ESP32-S31 port has no module, whatever chip its status names.
+        assert_eq!(module_for(&r.0, HW2, Chip::Unknown), Ok(None));
     }
 
     #[test]
@@ -318,7 +364,7 @@ mod tests {
         let e = for_bootloader(&r.0.join(UPDATE_BIN), true).unwrap_err();
         assert!(e.contains(FIRST_UF2), "{e}");
         let empty = Release::new("empty", &[]);
-        assert!(for_pc(&empty.0).unwrap_err().contains(UPDATE_BIN));
+        assert!(for_pc(&empty.0, HW).unwrap_err().contains(UPDATE_BIN));
     }
 
     #[test]

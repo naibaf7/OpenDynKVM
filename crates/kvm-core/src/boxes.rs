@@ -15,6 +15,7 @@ use kvm_proto::ext::Uid;
 use kvm_proto::ext::master::{Known, Master, MasterEvent};
 use kvm_proto::ext::msg::{EventKind, NO_INPUT};
 use kvm_proto::ext::usb::REPORT_LEN;
+use kvm_proto::place::each;
 
 /// What happened on the chains, for the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,11 +113,15 @@ pub fn box_info(index: u8, at: ChainPort, d: &Known) -> BoxInfo {
     }
 }
 
-impl Boxes {
-    pub const fn new() -> Self {
-        Self { chains: [const { Master::new() }; CHAIN_PORTS], turn: 0 }
+kvm_proto::placed! {
+    impl Boxes {
+        pub const fn new, place;
+        chains: [const { Master::new() }; CHAIN_PORTS] => |p| each(p, Master::place),
+        turn: 0,
     }
+}
 
+impl Boxes {
     /// A LINK device enumerated at `c` (the chain's first box): the master walks the chain.
     pub fn attach(&mut self, c: ChainPort, now: u32) {
         self.chains[c.index()].attach(now);

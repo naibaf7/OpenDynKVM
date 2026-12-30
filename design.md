@@ -2,7 +2,7 @@
 
 Implements [specs.md](specs.md). The KiCad project is generated from scripts in [hardware/](hardware/) (§14).
 
-This describes **board 0.21.0**: designed and routed, not yet ordered. **0.12.0** is the only board built so far, and
+This describes **board 0.21.0**, ordered 2026-12-14 and not run yet. **0.12.0** is the only board built so far, and
 where it differs the text says so, marked "0.12.0:". The versions in between were designed but never ordered; their
 changes are in the git history.
 
@@ -139,13 +139,14 @@ Why the AT32F405:
 - mouse;
 - NKRO + consumer + system;
 - control interface;
-- **3 left for mirrored interfaces**, or 2 while the Vial interface is shown ("Keymap and Vial" in §4).
+- **3 left for mirrored interfaces**, less one while the Vial interface is shown ("Keymap and Vial" in §4) and one while
+  the microphone is on.
 
 **When the keyboard and the mouse are both mirrored** and need more than that, the first three carry nothing: no port
-runs Normalized. The KVM then leaves them out, and the mirrors get **6** (5 with Vial). The PCs see the devices' own
+runs Normalized. The KVM then leaves them out, and the mirrors get **6** (less the same). The PCs see the devices' own
 interfaces plus the control interface. A setup that fits without it keeps all four, so a device plugged in later is
-normalized without re-enumerating the PCs. OUT endpoints are never short: only the control interface has one, so
-mirrors get the other 6.
+normalized without re-enumerating the PCs. OUT endpoints are never short: only the control interface has one, and
+the sound card while it is on, so mirrors get 6 or 5.
 
 A mirrored device that doesn't fit runs Normalized if its keys and buttons fit that format, otherwise Passthrough.
 All front ports are decided together: a port already mirrored keeps its endpoints against one that asks later, and
@@ -220,7 +221,7 @@ is active. The modes and routings of every device are a profile, and the key on 
 
 ### Auto policy (default)
 - Any non-HID interface → **Passthrough**, except XInput pads (below). That covers flash drives, webcams and audio;
-  such devices cannot be "connected" to two PCs at once.
+  such devices cannot be "connected" to two PCs at once.  (A sound card on Aux 1 is the exception, below.)
 - **Keyboard and Mouse ports:**
   - all input usages fit the normalized format → **Normalized**;
   - otherwise (vendor-page inputs, more than 16 buttons, absolute axes, unknown usage pages) → **Mirrored**.
@@ -229,6 +230,12 @@ is active. The modes and routings of every device are a profile, and the key on 
 - **Aux 2 port, HID device** → **Mirrored**, as long as the endpoint budget allows; otherwise Passthrough.
 - **Aux 1 port** (no router): HID devices as on Aux 2, but where Aux 2 would fall back to Passthrough it can
   only run Normalized or stay Off; a non-HID device (a flash drive, a webcam) is not served there.
+- **A USB sound card (DAC) on Aux 1** → **Normalized**: the KVM is its host and plays to it.  This is **DAC Share**.
+  **Aux 1 is the recommended port for a DAC**: it needs no setting, and the ports with a router
+  stay free for devices that need one.  On Aux 2, and on the 0.12.0 board's Other port, Auto passes a sound card through
+  to the active PC as before; set the port to Normalized to make it the KVM's.  With the setting `sound-card` on,
+  every PC gets a sound card that plays there, all at once, whichever PC has the input.  `mic-route` gives the DAC's
+  microphone to the active PC or to a fixed one, never to two.
 
 ### The Aux 2 port in practice: webcam or gamepad
 - **Webcam** (UVC video + audio classes): **Passthrough** at full 480 Mbit/s, straight to the PC's hub.
@@ -925,9 +932,10 @@ normalized or off, following the active host or pinned to one (§4). A host's so
 the module, once the KVM's key allowed that host (§8). Firmware and control protocol: software.md §4.13.
 
 - **Module:** ESP32-MINI-1-N4 (U1701, LCSC C2980305), pre-certified, with its PCB antenna: the original ESP32, the one
-  Espressif chip with Bluetooth Classic as well as LE, so Classic-only devices (some pads, keyboards and mice) pair
-  too.  It runs `firmware/esp32`, the same as an ESP32 board on a front port.  Its RAM is the limit (128 KB of main
-  DRAM with the radio on; software.md §4.13), and its LE controller is the older 4.2 one.
+  Espressif chip with Bluetooth Classic as well as LE, so a gamepad that pairs only over Classic (the PS5 controller)
+  works too; the firmware reads no Classic keyboards or mice. It runs `firmware/esp32`, the same as an ESP32 board on
+  a front port. Its RAM is the limit (128 KB of main DRAM with the radio on; software.md §4.13), and its LE controller
+  is the older 4.2 one.
 - **Placement:** on the top side near the south-east corner (centre 207.3 / 156.0), its antenna end at x 219.5, 0.45 mm
   inside the east edge (nothing overhangs the board), south-east of Hub-2's lanes; its UART pads face south.  A rule
   area keeps every copper layer, every plane included, out from the antenna's start to the edge and 15 mm along the

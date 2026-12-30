@@ -14,12 +14,15 @@
 //! it waits for it. Its keyboard types what is sent to [`SimTransport::simulated_keyboard`]: the GUI sends the keys
 //! pressed in its window while a hotkey is learned.
 //!
-//! With `OPENDYN_SIM_BT=1` the board has the Bluetooth module: a tablet in slot 1, connected, and a phone
-//! in slot 2, bonded and away (connect-when-selected). Pairing finds a "Laptop" that asks for a passkey (any six digits
-//! do), selecting the phone connects it after a moment. With `OPENDYN_SIM_BT=needs-update` the module is fitted, but
-//! runs another firmware; streaming it the module's (`update --module`, the GUI's *Update the wireless module*) acts
-//! out programming it, and then it is up as above. With `OPENDYN_SIM_BT=dongle` the board has no module, and an ESP32-C3 board on the Aux 2 port is
-//! it (software.md §4.13), with the same hosts. Without any of these there is no module, as on most boards.
+//! With `OPENDYN_SIM_BT=1` the board has the Bluetooth module: a tablet in slot 1, connected, and a phone in slot 2,
+//! bonded and away (connect-when-selected). Pairing finds a "Laptop" that asks for a passkey (any six digits do),
+//! selecting the phone connects it after a moment. With `OPENDYN_SIM_BT=needs-update` the module is fitted, but runs
+//! another firmware; streaming it the module's (`update --module`, the GUI's *Update the wireless module*) acts out
+//! programming it, and then it is up as above. With `OPENDYN_SIM_BT=dongle` the board has no module, and an ESP32-C3
+//! board on the Aux 2 port is it (software.md §4.13), with the same hosts. With `OPENDYN_SIM_BT=sound` the hosts have
+//! the sound the ESP32-S31 port gives them: the tablet plays over its one connection (LE Audio), the phone is connected
+//! and has a second one over Classic, and a DAC is on Aux 1; a computer without LE Audio has none yet. Without any of
+//! these there is no module, as on most boards.
 //!
 //! With `OPENDYN_SIM_HOP=1` screen hop is set up and on in the first profile: the absolute pointer, PC1 with a
 //! 2560×1440 main screen and a 1920×1080 one left of it, PC2 with a 3840×2160 screen at 150 % to the right. That
@@ -674,6 +677,7 @@ impl SimTransport {
         match crate::env_var("OPENDYN_SIM_BT").as_deref() {
             Some("1") => Self::with_module(BtModule::Up),
             Some("wireless") => Self::over_wireless(),
+            Some("sound") => Self::with_host_sound(),
             Some("needs-update") => Self::with_module(BtModule::NeedsUpdate),
             Some("dongle") => Self::with_dongle(),
             _ => Self::with_module(BtModule::Absent),
@@ -689,6 +693,39 @@ impl SimTransport {
             hosts[0].flags |= host_flags::CONTROL;
             sim.engine.bt_host(hosts[0]);
         }
+        sim.boot_drain();
+        sim
+    }
+
+    /// The simulated KVM with the ESP32-S31's Bluetooth, two hosts that have sound, and a DAC.
+    pub fn with_host_sound() -> Self {
+        use kvm_proto::ctrl::{SoundInfo, SoundState, wireless_sound};
+        use kvm_proto::link::bt::{ADDR_CLASSIC, Chip};
+        let mut sim = Self::with_module(BtModule::Up);
+        sim.engine.set_bt_chip(Chip::Esp32S31);
+        if let Some(hosts) = sim.bt.as_mut() {
+            hosts[0].flags |= host_flags::SOUND | host_flags::PLAYS;
+            // Its public address, which it has over Classic too.
+            hosts[1] = HostState { addr: [0, 0x5A, 0x6E, 0x3B, 0x21, 0xC4, 2], ..sim_host(2, BT_READY) };
+            hosts[2] = sim_host(3, BT_READY);
+            for h in hosts {
+                sim.engine.bt_host(*h);
+            }
+        }
+        let name = kvm_proto::ctrl::ConfigValue::BtName(2, kvm_proto::ctrl::ProfileName::new("Notebook"));
+        let _ = sim.engine.set_config(name, kvm_core::config::Origin::Device);
+        let addr = [ADDR_CLASSIC, 0x5A, 0x6E, 0x3B, 0x21, 0xC4, 2];
+        sim.devices[1] = Some(SimDevice { addr, name: "Phone", appearance: appearance::PHONE, map: &[], rssi: -55 });
+        sim.device_to_engine(2, DEVICE_READY);
+        sim.engine.set_sound(SoundInfo {
+            state: SoundState::Playing,
+            port: Some(Port::Aux1),
+            microphone: true,
+            packets: 60_000,
+            playing: 1,
+            wireless: wireless_sound::PHONE,
+            ..SoundInfo::NONE
+        });
         sim.boot_drain();
         sim
     }
@@ -1600,6 +1637,22 @@ mod tests {
         c.switch(kvm_proto::ctrl::Target::Toggle).unwrap();
         let st = c.status().unwrap();
         assert_eq!((st.bt_active, st.active), (0, Pc::Pc1));
+    }
+
+    #[test]
+    fn a_host_with_a_second_connection_for_its_sound_is_one_host() {
+        let mut c = Client::new(Box::new(SimTransport::with_host_sound()));
+        let s = c.snapshot().unwrap();
+        assert!(s.has_host_sound() && !s.lone_phone());
+        let of = |h: &crate::client::BtHostView| (h.has_sound(), h.plays());
+        assert_eq!([0, 1, 2].map(|i| of(&s.bt[i])), [(true, true), (true, false), (false, false)]);
+        // The phone's Classic connection is no device of its own, to the user or to the routing.
+        assert!(s.device(2).is_some_and(|d| d.of_host()));
+        assert!(!s.routed_devices().contains(&Device::Wireless2));
+        // Forgetting the host forgets both.
+        c.bt_forget(2).unwrap();
+        let s = c.snapshot().unwrap();
+        assert!(!s.bt[1].bonded() && s.device(2).is_none_or(|d| !d.bonded()));
     }
 
     #[test]

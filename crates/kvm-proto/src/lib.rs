@@ -15,7 +15,9 @@ pub mod descset;
 pub mod ext;
 pub mod link;
 pub mod modimage;
+pub mod place;
 pub mod rpimage;
+pub mod s31image;
 pub mod wire;
 
 /// A version as carried in `Hello` and `Info`: `major << 16 | minor << 8 | patch`.
@@ -23,14 +25,15 @@ pub const fn version_u32(major: u8, minor: u8, patch: u8) -> u32 {
     (major as u32) << 16 | (minor as u32) << 8 | patch as u32
 }
 
-/// The firmware's version, the same on the RP2354B and both AT32F405s (DEVELOPMENT.md "Versions"): the host software's version
+/// The firmware's version, the same on the main chip and both AT32F405s (DEVELOPMENT.md "Versions"): the host software's version
 /// of the release that last changed the firmware. It is never ahead of the host software and doesn't move with every
 /// host release.
-pub const FIRMWARE_VERSION: (u8, u8, u8) = (0, 1, 82);
+pub const FIRMWARE_VERSION: (u8, u8, u8) = (0, 1, 83);
 
-/// The board the firmware is built for (DEVELOPMENT.md "Versions"). A new major version is a different board with its own
-/// firmware image; minor versions are revisions of one board, which one image serves. The board carries no ID of its
-/// own, so this is the version `Info` reports, or [`HARDWARE_VERSION_PCS4`] on a board with four rear PC ports.
+/// The board the firmware is built for (DEVELOPMENT.md "Versions"). A new major version is a different board; minor
+/// versions are revisions of one. One RP2354B image serves 0.12.0, 0.21.0 and [`HARDWARE_VERSION_1`], the ESP32-S31
+/// port ([`HARDWARE_VERSION_2`]) has its own. The board carries no ID, so this is the version `Info` reports, or
+/// [`HARDWARE_VERSION_PCS4`] on a board with four rear PC ports.
 pub const HARDWARE_VERSION: (u8, u8, u8) = (0, 12, 0);
 
 /// The first board with four rear PC ports (PC3 / PC4 on the middle ports, the PWR/SERVICE port gone) and the Aux 1
@@ -38,6 +41,14 @@ pub const HARDWARE_VERSION: (u8, u8, u8) = (0, 12, 0);
 /// controllers (scratch/4USB_firmware_plan.md §2), and then reports this version (`ctrl::caps::PCS4`). Boards 0.13.0 to
 /// 0.20.0 were never built.
 pub const HARDWARE_VERSION_PCS4: (u8, u8, u8) = (0, 21, 0);
+
+/// The production board: 0.21.0's circuit and pins, and the RP2354B's image. It tells itself apart by a 10 kΩ pull-up on
+/// DBG_TX (GPIO36), which the firmware reads at boot.
+pub const HARDWARE_VERSION_1: (u8, u8, u8) = (1, 0, 0);
+
+/// The ESP32-S31 port (experimental): that chip in place of the RP2354B and the Bluetooth module, with its own image.
+/// The rest is 0.21.0's.
+pub const HARDWARE_VERSION_2: (u8, u8, u8) = (2, 0, 0);
 
 #[cfg(test)]
 mod tests {

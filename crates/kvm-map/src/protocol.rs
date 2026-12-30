@@ -56,12 +56,18 @@ impl Default for Vial {
     }
 }
 
-impl Vial {
-    pub const fn new() -> Self {
-        const LOCKED: Session = Session { unlocked: false, unlocking: false, held_since: None };
-        Self { keymap: Keymap::new(), remap: Remap::new(), sessions: [LOCKED; 2] }
-    }
+const LOCKED: Session = Session { unlocked: false, unlocking: false, held_since: None };
 
+kvm_proto::placed! {
+    impl Vial {
+        pub const fn new, place;
+        keymap: Keymap::new() => Keymap::place,
+        remap: Remap::new() => Remap::place,
+        sessions: [LOCKED; 2],
+    }
+}
+
+impl Vial {
     /// Locks both PCs' sessions (the interface went away).
     pub fn lock(&mut self) {
         self.sessions = [Session::default(); 2];

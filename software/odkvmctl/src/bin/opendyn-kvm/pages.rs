@@ -12,7 +12,7 @@ use kvm_proto::ctrl::{
     caps, class, diag, selftest, status_flags,
 };
 use odkvmctl::client::{DeviceSlot, Snapshot};
-use odkvmctl::{autostart, fl, i18n, local, names};
+use odkvmctl::{autostart, fl, i18n, image, local, names};
 
 use crate::look::{self, BAD, GOOD, WARN, card, chip, ink, note};
 use crate::worker::{MirrorInfo, MirrorPick, UiCmd};
@@ -1674,7 +1674,7 @@ impl App {
             };
             rows.extend(
                 [
-                    Some(("RP2354B".to_string(), names::version(s.info.rp_fw))),
+                    Some((image::chip(image::image_major(s.info.hw)).to_string(), names::version(s.info.rp_fw))),
                     Some((
                         "AT32F405 #1 / #2".to_string(),
                         format!("{} / {}", names::version(s.info.at_fw[0]), names::version(s.info.at_fw[1])),

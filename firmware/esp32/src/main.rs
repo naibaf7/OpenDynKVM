@@ -9,7 +9,8 @@
 //!
 //! - [`link`]: UART0 (GPIO1 TX, GPIO3 RX) at the board's 3 Mbaud or the bridge's `BRIDGE_BAUD`, whichever the first
 //!   valid frame comes at; no log pin.
-//! - [`radio`]: the controller as the LE stack's HCI, with the Classic traffic taken out for [`classic`].
+//! - [`radio`]: the controller, and [`split`]: it as the LE stack's HCI, with the Classic traffic taken out for
+//!   [`classic`].
 //! - [`classic`]: inquiry, pairing (Secure Simple Pairing, Just Works), the link keys in the device slots, L2CAP's HID
 //!   channels, and the pads' reports.
 //!
@@ -27,10 +28,12 @@ extern crate alloc;
 mod ble;
 #[path = "../../esp32c3/src/bonds.rs"]
 mod bonds;
-#[cfg_attr(not(feature = "classic"), allow(dead_code))]
+#[cfg(feature = "classic")]
 mod classic;
 #[path = "../../esp32c3/src/devices.rs"]
 mod devices;
+#[path = "../../esp32c3/src/flash.rs"]
+mod flash;
 mod hang;
 #[path = "../../esp32c3/src/link.rs"]
 mod link;
@@ -39,6 +42,9 @@ mod log;
 mod radio;
 #[path = "../../esp32c3/src/romout.rs"]
 mod romout;
+mod split;
+#[path = "../../esp32c3/src/stacklog.rs"]
+mod stacklog;
 #[path = "../../esp32c3/src/stall.rs"]
 mod stall;
 

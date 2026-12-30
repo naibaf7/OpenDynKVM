@@ -1,0 +1,26 @@
+# lc3 0.2.0 (https://github.com/jj2218/lc3-rs), Bluetooth LE Audio's codec in Rust, for a chip without an operating
+# system: the published crate needs `std`. The changes, marked "OpenDynKVM:", take what it uses from `core` and `alloc`,
+# and the three float functions `core` doesn't have from `libm`; the output is the same bit for bit. The version differs
+# from the published one's so that the tests can compare the two.
+[package]
+name = "lc3"
+version = "0.2.0+opendynkvm"
+edition = "2024"
+rust-version = "1.88"
+description = "Pure-Rust LC3 (Bluetooth LE Audio) codec, ported from liblc3 (OpenDynKVM's copy, without std)"
+license = "Apache-2.0"
+repository = "https://github.com/jj2218/lc3-rs"
+publish = false
+
+[dependencies]
+libm = "0.2"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(portable)", "cfg(amr_nb_arrays)", "cfg(codec_stages)", "cfg(oracle)"]
+
+[lints.clippy]
+all = "allow"

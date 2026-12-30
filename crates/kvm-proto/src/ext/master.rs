@@ -154,21 +154,22 @@ fn after(now: u32, t: u32) -> bool {
     now.wrapping_sub(t) < u32::MAX / 2
 }
 
-impl Master {
-    pub const fn new() -> Self {
-        Self {
-            devices: Vec::new(),
-            walk: None,
-            pending: None,
-            next_id: 1,
-            commands: Deque::new(),
-            events: Deque::new(),
-            out: Deque::new(),
-            asm: Assembler::new(),
-            attached: false,
-        }
+crate::placed! {
+    impl Master {
+        pub const fn new, place;
+        devices: Vec::new(),
+        walk: None,
+        pending: None,
+        next_id: 1,
+        commands: Deque::new(),
+        events: Deque::new(),
+        out: Deque::new(),
+        asm: Assembler::new(),
+        attached: false,
     }
+}
 
+impl Master {
     /// The chain's first device is there (it enumerated): walk it from hop 0.
     pub fn attach(&mut self, now: u32) {
         self.detach();

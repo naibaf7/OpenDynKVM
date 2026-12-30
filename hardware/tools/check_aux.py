@@ -33,7 +33,8 @@ import sys
 import pcbnew
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PCB = os.path.join(HERE, 'kvm.kicad_pcb')
+BOARD = sys.argv[sys.argv.index('--board') + 1] if '--board' in sys.argv else 'kvm'     # kvm, or a variant of it
+PCB = os.path.join(HERE, f'{BOARD}.kicad_pcb')
 MM = pcbnew.ToMM
 POWER = {'GND', '+3V3', '+5V', '+1V1'}
 # the chips whose pins an auxiliary part should sit beside

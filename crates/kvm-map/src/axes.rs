@@ -189,6 +189,20 @@ impl Rules {
         Rules { rules: [[[Rule::TRANSPARENT; INPUTS]; LAYERS]; KEYMAPS] }
     }
 
+    /// Writes [`Rules::new`] to `p` in place (`kvm_proto::place`).
+    ///
+    /// # Safety
+    /// `p` is valid for writes and aligned.
+    pub(crate) unsafe fn place(p: *mut Self) {
+        // SAFETY: every rule of the nested arrays at `p`, which lie one after the other.
+        unsafe {
+            let first = (&raw mut (*p).rules).cast::<Rule>();
+            for i in 0..KEYMAPS * LAYERS * INPUTS {
+                first.add(i).write(Rule::TRANSPARENT);
+            }
+        }
+    }
+
     pub fn get(&self, keymap: usize, layer: usize, input: usize) -> Rule {
         self.rules
             .get(keymap)

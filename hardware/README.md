@@ -5,8 +5,8 @@ edit the generator scripts in `tools/`, not the schematic or board in eeschema /
 
 | File | Made by |
 |---|---|
-| `KVM.kicad_sym` | `tools/gen_symbols.py` (custom symbols: AT32F405CCT7, TS3USB3031, TS3USB221, TUSB320LAI, TPS2121, TPS2553, TPS259472A, SK6812SIDE-A, ESP32-MINI-1; for the switch boxes TMUXHS4612, TPS2552, PI3DPX1203B, PI3HDX12311; and THVD1406, which no board uses any more) |
-| `CustomFootprints.pretty/` | `tools/gen_footprints.py` (TPS2121 RUX, TPS25947 RPW, SK6812SIDE-A and the ESP32-MINI-1 from JLC's EasyEDA land patterns, MX switch in a Kailh hot-swap socket, the OpenDynKVM logo as silkscreen from `../branding/`; for the switch boxes the TMUXHS4612, both video receptacles, both redrivers and the side button from EasyEDA too, and the TUSB320LAI by hand, which the KVM uses as well); the HRO USB-C footprint is copied from OpenRower |
+| `KVM.kicad_sym` | `tools/gen_symbols.py` (custom symbols: AT32F405CCT7, TS3USB3031, TS3USB221, TUSB320LAI, TPS2121, TPS2553, TPS259472A, SK6812SIDE-A, ESP32-MINI-1, ESP32-S31-WROOM-1; for the switch boxes TMUXHS4612, TPS2552, PI3DPX1203B, PI3HDX12311; and THVD1406, which no board uses any more) |
+| `CustomFootprints.pretty/` | `tools/gen_footprints.py` (TPS2121 RUX, TPS25947 RPW, SK6812SIDE-A and the ESP32-MINI-1 from JLC's EasyEDA land patterns, MX switch in a Kailh hot-swap socket, the OpenDynKVM logo as silkscreen from `../branding/`; for the switch boxes the TMUXHS4612, both video receptacles, both redrivers and the side button from EasyEDA too, and the TUSB320LAI by hand, which the KVM uses as well; the ESP32-S31-WROOM-1 by hand from Espressif's land pattern); the HRO USB-C footprint is copied from OpenRower |
 | `kvm.kicad_sch` | `tools/gen_schematic.py`: the whole netlist, block by block |
 | `kvm.kicad_pcb` | `tools/gen_pcb.py` (placement), then `tools/route.py` (routing, planes) |
 | `bom/<name>/`, `fab/<name>/`, `<name>_gerbers.zip` | `tools/make_fab.py` |

@@ -33,6 +33,8 @@ pub enum UiCmd {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     WebSimulator,
     Switch(Target),
+    /// The test tone on the KVM's sound output, for this many seconds.
+    SoundTest(u8),
     /// One of the KVM's switch boxes: onto an input (0 = A), or blinking its LED.
     BoxSelect(u8, u8),
     BoxIdentify(u8),
@@ -613,6 +615,7 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
         UiCmd::BtForgetDevice(n) => c.bt_forget_device(n).await,
         UiCmd::FactoryReset => c.factory_reset().await,
         UiCmd::Identify => c.identify(5).await,
+        UiCmd::SoundTest(seconds) => c.sound_test(seconds).await,
         UiCmd::RetryAt32 => c.reboot(RebootTarget::At32Retry).await,
         UiCmd::Learn(false) => c.stop_learning().await,
         UiCmd::Diagnose => {
@@ -636,15 +639,15 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
             Ok(())
         }
         UiCmd::Update(path) => {
-            // The same checks as `odkvmctl update`: RP2354B firmware (a file, or a release's folder), for this board and
+            // The same checks as `odkvmctl update`: a KVM's firmware (a file, or a release's folder), for this board and
             // its flash layout, with the module's firmware of the same release if it has one.
             let info = c.info().await?;
             shared.lock().unwrap().finished = None;
-            let chosen = firmware::for_pc(&path).and_then(|f| {
+            let chosen = firmware::for_pc(&path, info.hw).and_then(|f| {
                 image::check_hardware(f.version, f.hw_major, info.hw)?;
                 image::check_layout(info.rp_fw, f.version)?;
                 // Its version only (every chip's image is the release's): the module's turn comes after the KVM's.
-                let module = firmware::module_for(&path, Chip::Unknown)?;
+                let module = firmware::module_for(&path, info.hw, Chip::Unknown)?;
                 match &module {
                     Some(m) if m.version != f.version => Err(module_mismatch(m, f.version)),
                     _ => Ok((f, module.is_some())),
@@ -955,9 +958,9 @@ async fn run(c: &mut Client, cmd: UiCmd, shared: &Mutex<Shared>, wake: &Wake) ->
         }
         UiCmd::UpdateModule(path) => {
             // Only the KVM's own release's: its firmware takes no other.
-            let rp_fw = c.info().await?.rp_fw;
+            let kvm_proto::ctrl::Info { rp_fw, hw, .. } = c.info().await?;
             let chip = c.status().await?.bt_chip;
-            let chosen = firmware::module_for(&path, chip).and_then(|m| match m {
+            let chosen = firmware::module_for(&path, hw, chip).and_then(|m| match m {
                 Some(m) if m.version == rp_fw => Ok(m),
                 Some(m) => Err(module_mismatch(&m, rp_fw)),
                 None => Err(fl!("fw-no-module", folder = path.display().to_string())),
@@ -1567,8 +1570,8 @@ mod tests {
     #[test]
     fn an_update_from_the_window_ends_afresh() {
         let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist");
-        let fits = firmware::for_pc(&dist).is_ok_and(|f| f.version == FW_VERSION_U32)
-            && firmware::module_for(&dist, Chip::Unknown).is_ok_and(|m| m.is_some());
+        let fits = firmware::for_pc(&dist, 0).is_ok_and(|f| f.version == FW_VERSION_U32)
+            && firmware::module_for(&dist, 0, Chip::Unknown).is_ok_and(|m| m.is_some());
         if !fits {
             return;
         }

@@ -71,24 +71,25 @@ fn upsert<T: Copy>(v: &mut Vec<(Source, T), MAX_SOURCES>, s: Source, val: T) {
     }
 }
 
-impl Merger {
-    pub const fn new() -> Self {
-        Self {
-            keys: Vec::new(),
-            buttons: Vec::new(),
-            consumer: Vec::new(),
-            system: Vec::new(),
-            pads: Vec::new(),
-            hat_owner: None,
-            axis_owner: [None; gamepad::AXES],
-            last_pad: GamepadInput { buttons: 0, hat: HAT_CENTRE, axes: [0; gamepad::AXES], present: 0 },
-            last_keys: KeyState::EMPTY,
-            last_buttons: 0,
-            last_consumer: ConsumerState { usages: [0; kvm_hid::normalized::CONSUMER_SLOTS] },
-            last_system: 0,
-        }
+kvm_proto::placed! {
+    impl Merger {
+        pub const fn new, place;
+        keys: Vec::new(),
+        buttons: Vec::new(),
+        consumer: Vec::new(),
+        system: Vec::new(),
+        pads: Vec::new(),
+        hat_owner: None,
+        axis_owner: [None; gamepad::AXES],
+        last_pad: GamepadInput { buttons: 0, hat: HAT_CENTRE, axes: [0; gamepad::AXES], present: 0 },
+        last_keys: KeyState::EMPTY,
+        last_buttons: 0,
+        last_consumer: ConsumerState { usages: [0; kvm_hid::normalized::CONSUMER_SLOTS] },
+        last_system: 0,
     }
+}
 
+impl Merger {
     pub fn keys(&self) -> KeyState {
         self.last_keys
     }

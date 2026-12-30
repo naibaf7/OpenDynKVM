@@ -21,6 +21,8 @@ pub mod flags {
     pub const ACKV: u8 = 1 << 3;
     /// The sender has seen our `SYN` and re-synchronised to it.
     pub const SYNACK: u8 = 1 << 4;
+    /// The frame carries sound (without `DATA`): not numbered, not acknowledged, and lost if the frame is.
+    pub const AUDIO: u8 = 1 << 5;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

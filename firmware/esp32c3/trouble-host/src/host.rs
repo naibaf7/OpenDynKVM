@@ -13,7 +13,8 @@ use bt_hci::cmd::controller_baseband::{
     SetEventMaskPage2,
 };
 use bt_hci::cmd::info::ReadBdAddr;
-#[cfg(feature = "subrating")]
+// OpenDynKVM: `iso` uses it too.
+#[cfg(any(feature = "iso", feature = "subrating"))]
 use bt_hci::cmd::le::LeSetHostFeature;
 #[cfg(feature = "shorter-connection-intervals")]
 use bt_hci::cmd::le::LeSetHostFeatureV2;

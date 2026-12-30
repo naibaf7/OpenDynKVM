@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 kvm-proto = { path = "../../crates/kvm-proto", features = ["defmt"] }
 kvm-hid = { path = "../../crates/kvm-hid", features = ["defmt"] }
 kvm-core = { path = "../../crates/kvm-core", features = ["defmt"] }
+kvm-audio = { path = "../../crates/kvm-audio", features = ["defmt"] }
 # `imagedef-none`: main.rs supplies the IMAGE_DEF (with a VERSION item).
 embassy-rp = { version = "0.10", features = ["rp235xb", "time-driver", "critical-section-impl", "unstable-pac", "defmt", "binary-info", "imagedef-none"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }

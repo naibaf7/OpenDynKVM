@@ -12,6 +12,8 @@ use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::Timer;
+use kvm_audio::ring::Ring;
+use kvm_proto::link::msg::{AUDIO_CHUNK, Dev};
 use kvm_proto::link::{Arq, FRAME_LEN, LinkMsg, MAX_MSG, Msg};
 
 use crate::board;
@@ -34,6 +36,8 @@ static ARQ: Mutex<RefCell<Arq<QUEUE>>> = Mutex::new(RefCell::new(Arq::new(0)));
 
 /// Messages from the RP2354B, in order.
 pub static INBOX: Channel<CriticalSectionRawMutex, Msg, 24> = Channel::new();
+/// The microphone for each controller's PC, while it is the one that hears it; for `microphone` in main.rs.
+pub static MIC: [Ring<1024>; 2] = [const { Ring::new() }; 2];
 pub static SHORT_FRAMES: AtomicU32 = AtomicU32::new(0);
 pub static INBOX_STALLS: AtomicU32 = AtomicU32::new(0);
 
@@ -130,7 +134,12 @@ fn EXINT4() {
         }
         let got = if usable { arq.receive(rx) } else { arq.receive(&[0; FRAME_LEN]) };
         if let Some(m) = got {
-            let _ = INBOX.try_send(m);
+            // The microphone goes straight to its buffer: it must not wait behind a descriptor set.
+            if let Ok(LinkMsg::Audio { dev, data }) = LinkMsg::decode(&m) {
+                MIC[dev as usize].push(data.chunks_exact(2).map(|b| [i16::from_le_bytes([b[0], b[1]]); 2]));
+            } else {
+                let _ = INBOX.try_send(m);
+            }
         }
         let f = arq.next_frame();
         f.encode(unsafe { &mut *BUF.tx.get() });
@@ -149,6 +158,19 @@ pub fn try_send(m: &LinkMsg) -> bool {
         board::set_irq(arq.has_pending());
         ok
     })
+}
+
+/// Hands over sound the PC plays, in pieces of whole frames. What finds no room is lost: it would only come late.
+pub fn send_audio(dev: Dev, sound: &[u8]) {
+    let mut buf = [0u8; MAX_MSG];
+    for data in sound.chunks(AUDIO_CHUNK) {
+        let Ok(n) = (LinkMsg::Audio { dev, data }).encode(&mut buf) else { return };
+        critical_section::with(|cs| {
+            let mut arq = ARQ.borrow_ref_mut(cs);
+            arq.push_audio(&buf[..n]);
+            board::set_irq(arq.has_pending());
+        });
+    }
 }
 
 /// Queues a message, waiting for room.

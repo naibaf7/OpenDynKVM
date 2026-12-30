@@ -16,6 +16,7 @@ mod look;
 mod pages;
 mod screens;
 mod single;
+mod sound;
 mod tray;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -48,15 +49,18 @@ enum Page {
     Bluetooth,
     /// Screen hop; only for firmware that has it.
     Screens,
+    /// Only with a USB sound card on a front port, or while the PCs have the KVM's.
+    Sound,
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 10] = [
         Page::Overview,
         Page::Ports,
         Page::Bluetooth,
         Page::Displays,
         Page::Screens,
+        Page::Sound,
         Page::Keyboard,
         Page::Keymaps,
         Page::Settings,
@@ -69,6 +73,7 @@ impl Page {
         match self {
             Page::Bluetooth => s.is_some_and(|s| s.status.bt_module != kvm_proto::ctrl::diag::BtModule::Absent),
             Page::Screens | Page::Keymaps => s.is_some(),
+            Page::Sound => s.is_some_and(sound::shown),
             _ => true,
         }
     }
@@ -84,6 +89,7 @@ impl Page {
             Page::Firmware => fl!("page-firmware"),
             Page::Bluetooth => fl!("page-wireless"),
             Page::Screens => fl!("page-screens"),
+            Page::Sound => fl!("page-sound"),
         }
     }
 
@@ -99,6 +105,7 @@ impl Page {
             Page::Firmware => ("⬆", Color32::from_rgb(255, 107, 107)),
             Page::Bluetooth => ("📶", bluetooth::violet()),
             Page::Screens => ("🖱", Color32::from_rgb(26, 188, 156)),
+            Page::Sound => ("🔊", Color32::from_rgb(38, 198, 218)),
         }
     }
 }
@@ -133,6 +140,8 @@ struct App {
     backup_window: bool,
     /// A wireless host's "may control the KVM" just turned on here: the KVM waits for its key until then.
     bt_allow_asked: Option<(u8, odkvmctl::time::Instant)>,
+    /// The host slot whose sound is to play here: the KVM is visible as a loudspeaker for it.
+    bt_sound_for: Option<u8>,
     hotkeys_loaded: bool,
     /// The hotkey row being learned from the KVM's keyboard, since when; how learning one last ended (Err: not learned).
     learning: Option<(usize, odkvmctl::time::Instant)>,
@@ -299,6 +308,7 @@ impl App {
             bt_erase_armed: false,
             adopt_armed: None,
             bt_allow_asked: None,
+            bt_sound_for: None,
             hotkeys_loaded: false,
             learning: None,
             learn_note: None,
@@ -611,6 +621,7 @@ impl App {
                 (Page::Keymaps, Some(s)) => self.keymaps(ui, s),
                 (Page::Bluetooth, Some(s)) => self.bluetooth(ui, s),
                 (Page::Screens, Some(s)) => self.screens(ui, s),
+                (Page::Sound, Some(s)) => self.sound(ui, s),
             });
         });
         self.backup_window(ui.ctx(), snap.as_ref());
@@ -1519,8 +1530,10 @@ mod tests {
                 wait("the passkey to type", &|s| s.status.bt_device_passkey.is_some());
                 shot(&mut app, format!("{theme_name}-bluetooth-device-passkey.ppm"), 1100);
                 wait("the keyboard paired", &|s| s.status.bt_device_pairing == kvm_proto::ctrl::DevicePairing::Paired);
-                app.send(UiCmd::BtForgetDevice(2));
-                wait("the keyboard forgotten", &|s| s.status.bt_devices_bonded == 0b1);
+                // In the first free slot: behind a host's sound connection with OPENDYN_SIM_BT=sound.
+                let last = 7 - shared.lock().unwrap().snap.as_ref().unwrap().status.bt_devices_bonded.leading_zeros();
+                app.send(UiCmd::BtForgetDevice(last as u8 + 1));
+                wait("the keyboard forgotten", &|s| s.status.bt_devices_bonded & (1 << last) == 0);
             }
             // The diagnostics, scrolled into view, healthy and then with a warning and a fault.
             app.page = Page::Firmware;

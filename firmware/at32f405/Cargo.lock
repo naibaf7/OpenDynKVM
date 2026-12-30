@@ -466,6 +466,7 @@ dependencies = [
  "embassy-usb-driver",
  "embassy-usb-synopsys-otg",
  "heapless",
+ "kvm-audio",
  "kvm-proto",
  "kvm-usbdev",
  "kvm-usbhost",
@@ -474,8 +475,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-audio"
+version = "0.1.83"
+dependencies = [
+ "defmt",
+]
+
+[[package]]
 name = "kvm-proto"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "defmt",
  "heapless",
@@ -483,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-usbdev"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "defmt",
  "embassy-futures",
@@ -494,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-usbhost"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "defmt",
  "embassy-usb-driver",

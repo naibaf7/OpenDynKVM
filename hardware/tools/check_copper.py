@@ -50,10 +50,13 @@ PAIR_W, PAIR_S = 0.15, 0.15      # the design's HS pair width and gap (design.md
 # A switch box's board (typeA.kicad_pcb, typeB.kicad_pcb, 2026-12-02) has its own pair geometry, 0.13 / 0.20 mm for
 # 100 ohm (its route_spec's globals): with the KVM's numbers here every one of its USB pairs read as a bad pair
 _BOX = os.path.splitext(os.path.basename(PCB))[0]
+_mod = None
 if _BOX != 'kvm' and os.path.isfile(os.path.join(HERE, _BOX, 'board.py')):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import hwlib  # noqa: E402
-    _spec = hwlib.load_board(_BOX).route_spec()
+    _mod = hwlib.load_board(_BOX)
+if hasattr(_mod, 'route_spec'):          # a KVM variant has none: the KVM's own pairs and geometry
+    _spec = _mod.route_spec()
     _g = _spec.get('globals', {})
     PAIR_W, PAIR_S = _g.get('PAIR_W', PAIR_W), _g.get('PAIR_S', PAIR_S)
     # its D+ / D- pairs are the ones its route spec routes as pairs (usb_links); Port B's lines are two signals

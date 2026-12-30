@@ -123,6 +123,11 @@ def add_rect(fp, layer, x0, y0, x1, y1, w):
 # Courtyard margin per footprint where the default 0.25 mm (IPC nominal) is too much: the boxes' video ESD sits in a
 # row of four behind each receptacle's pad row, 3.0 mm apart and as close to the pads as it can (2026-12-03), so the
 # ESD and both receptacles take IPC's least-density 0.1 mm.
+# shell legs whose EasyEDA slot and land are smaller than the maker's recommended PCB layout: each grows by this much
+# in both directions.  C5151728 (XFCN HDMI-A-19F-S-D drawing, 2025-11-19): slots 0.90 wide, 2.70 / 1.70 long, on
+# 1.50 x 3.30 / 1.50 x 2.30 lands, for a 0.50 mm shell; EasyEDA has every one 0.1 mm smaller.  (C7527520's EasyEDA
+# layout is its datasheet's: 0.60 x 2.20 / 1.70 slots on 1.20 lands.)
+SHELL_GROW = {'Video_Receptacle_A19F-S-D': 0.1}
 CRTYD_MARGIN = {'TI_USON-10_2.5x1.0mm_P0.5mm': 0.1, 'Video_Receptacle_A19F-S-D': 0.1,
                 'Video_Receptacle_XDPF-0205-20S': 0.1}
 
@@ -166,6 +171,8 @@ def from_easyeda(name, lcsc, desc, body_wh):
                 hole_w = 2 * float(f[9]) * UNIT
                 # f[13] is '0' for a round hole (it used to make a zero-length drill)
                 hole_l = float(f[13]) * UNIT if len(f) > 13 and f[13] and float(f[13]) > 0 else hole_w
+                g = SHELL_GROW.get(name, 0)
+                w, h, hole_w, hole_l = w + g, h + g, hole_w + g, hole_l + g
                 dw, dh = (hole_l, hole_w) if w >= h else (hole_w, hole_l)
                 if rot in (90, 270):
                     w, h = h, w
@@ -178,6 +185,11 @@ def from_easyeda(name, lcsc, desc, body_wh):
                              else pcbnew.PAD_SHAPE_OVAL)
                 pad.SetSize(pcbnew.F_Cu, V(w, h))
                 pad.SetDrillSize(V(dw, dh))
+                # a slot must say so: without the oblong shape KiCad drills a round hole of the smaller size (dw), and
+                # until 2026-12-24 both video receptacles' shell legs got 0.6 / 0.8 mm round holes in place of their
+                # slots - JLC could not insert the Type B order's DP receptacles (errata.md)
+                if abs(dw - dh) > 1e-6:
+                    pad.SetDrillShape(pcbnew.PAD_DRILL_SHAPE_OBLONG)
                 pad.SetLayerSet(pad.PTHMask())
                 if name in THT_PADS:
                     pad.SetNumber(THT_PADS[name][num])          # a pin keeps its number; a leg has none
@@ -474,8 +486,75 @@ def tusb320lai():
     return name, fp
 
 
+def esp32_s31_wroom1():
+    """ESP32-S31-WROOM-1: 18 x 25.5 mm module, PCB antenna at the -Y end.  Espressif's recommended land
+    pattern (ESP32-S31-WROOM-1 & WROOM-1U datasheet v0.5, figure 11-1), the origin at the module's centre:
+      - pads 1-14 down the -X side, 27-40 up the +X side and 15-26 along the +Y end: 1.5 x 0.9 mm at 1.27 mm, each
+        reaching 0.5 mm past the outline; pin 1 7.49 mm from the antenna end, pins 15 / 26 2.015 mm in from the sides
+      - pad 41 (GND): nine 0.9 mm squares at 1.4 mm, centred 7.5 mm from the -X side and 10.29 mm from the +Y end
+      - pads 42-61: 0.4 x 0.8 mm at 0.8 mm round pad 41 - 42-49 in a row 2.6 mm towards the antenna (42 at +X),
+        50-55 down a column 2.6 mm towards -X (50 first, 1.6 mm towards the antenna), 56-61 up one 2.6 mm towards +X.
+    The thermal vias between pad 41's squares are the router's (the figure's red circles); the antenna keep-out is the
+    board's (tools/gen_pcb.py ANT_KEEPOUT), so the footprint carries none."""
+    name = 'ESP32-S31-WROOM-1'
+    fp = pcbnew.FOOTPRINT(None)
+    fp.SetAttributes(pcbnew.FP_SMD)
+    W, L = 18.0, 25.5
+    ox, oy = W / 2, L / 2                       # datasheet origin (top-left, antenna at the top) -> centre
+
+    def pad(num, x, y, w, h):
+        p = pcbnew.PAD(fp)
+        p.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+        p.SetShape(pcbnew.F_Cu, pcbnew.PAD_SHAPE_RECT)
+        p.SetSize(pcbnew.F_Cu, V(w, h))
+        p.SetLayerSet(p.SMDMask())
+        p.SetNumber(str(num))
+        p.SetPosition(V(round(x - ox, 4), round(y - oy, 4)))
+        fp.Add(p)
+
+    for n in range(1, 15):
+        pad(n, 0.25, 7.49 + 1.27 * (n - 1), 1.5, 0.9)
+    for n in range(15, 27):
+        pad(n, 2.015 + 1.27 * (n - 15), 25.25, 0.9, 1.5)
+    for n in range(27, 41):
+        pad(n, 17.75, 24.0 - 1.27 * (n - 27), 1.5, 0.9)
+    gx, gy = 7.5, L - 10.29
+    for i in (-1, 0, 1):
+        for j in (-1, 0, 1):
+            pad(41, gx + 1.4 * i, gy + 1.4 * j, 0.9, 0.9)
+    for k in range(8):                          # 42 (+X) ... 49 (-X), towards the antenna
+        pad(42 + k, gx + 2.8 - 0.8 * k, gy - 2.6, 0.4, 0.8)
+    for k in range(6):                          # 50 (towards the antenna) ... 55, on the -X side
+        pad(50 + k, gx - 2.6, gy - 1.6 + 0.8 * k, 0.8, 0.4)
+    for k in range(6):                          # 56 (away from the antenna) ... 61, on the +X side
+        pad(56 + k, gx + 2.6, gy + 2.4 - 0.8 * k, 0.8, 0.4)
+    # fab: the outline and the antenna area; silk: the antenna end and the sides down to pin 1 / pin 40
+    add_rect(fp, pcbnew.F_Fab, -ox, -oy, ox, oy, 0.1)
+    add_line(fp, pcbnew.F_Fab, (-ox, -oy + 6.0), (ox, -oy + 6.0), 0.1)
+    s = 0.12
+    top = -oy - s
+    side = 7.49 - 0.45 - 0.3 - oy                # stops 0.3 mm short of pin 1's copper
+    add_line(fp, pcbnew.F_SilkS, (-ox - s, top), (ox + s, top), s)
+    add_line(fp, pcbnew.F_SilkS, (-ox - s, top), (-ox - s, side), s)
+    add_line(fp, pcbnew.F_SilkS, (ox + s, top), (ox + s, side), s)
+    add_line(fp, pcbnew.F_SilkS, (-ox - 1.0, -oy + 7.49), (-ox - 0.6, -oy + 7.49), s)   # pin-1 tick
+    add_rect(fp, pcbnew.F_CrtYd, -ox - 0.75, -oy - 0.25, ox + 0.75, oy + 0.75, 0.05)
+    fp.SetFPID(pcbnew.LIB_ID('CustomFootprints', name))
+    fp.SetLibDescription('Espressif ESP32-S31-WROOM-1 module, 18 x 25.5 mm, 61 pads, PCB antenna towards -Y; land '
+                         'pattern from the datasheet (v0.5, figure 11-1). The antenna keep-out is placed on the board '
+                         '(tools/gen_pcb.py)')
+    fp.Reference().SetPosition(V(0, -oy - 1.2))
+    fp.Reference().SetLayer(pcbnew.F_SilkS)
+    fp.Value().SetPosition(V(0, 0))
+    fp.Value().SetLayer(pcbnew.F_Fab)
+    return name, fp
+
+
 def main():
     os.makedirs(LIB, exist_ok=True)
+    name, fp = esp32_s31_wroom1()
+    pcbnew.FootprintSave(LIB, fp)
+    print(f'{name}: {len(fp.Pads())} pads')
     name, fp = mx_hotswap()
     pcbnew.FootprintSave(LIB, fp)
     print(f'{name}: MX holes + hot-swap socket pads')

@@ -1,4 +1,5 @@
-//! The four host slots and their bonds, in the last two sectors of the module's 4 MB flash.
+//! The four host slots and their bonds, in the last two sectors of the flash ([`crate::flash`]: 4 MB on the module,
+//! 16 MB on the ESP32-S31).
 //!
 //! The RP2354B reprograms the module from offset 0 up to its image's end (bootloader, partition table, application:
 //! well under 1 MB), so the bonds there survive every firmware update. The two sectors alternate: a write goes to the
@@ -25,12 +26,13 @@
 //! touches the hosts' sectors, nor theirs the devices'. Saves come only from pairing a device, forgetting one, and a
 //! device that lost its bond.
 
-use esp_storage::FlashStorage;
 use kvm_proto::link::bt::{MAP_MAX, MAX_DEVICES, MAX_HOSTS, NAME_MAX};
 use trouble_host::prelude::*;
 
+use crate::flash::{self, FlashStorage};
+
 const SECTOR: u32 = 4096;
-const BASE: u32 = 4 * 1024 * 1024 - 2 * SECTOR;
+const BASE: u32 = flash::SIZE - 2 * SECTOR;
 const DEVICE_BASE: u32 = BASE - 2 * SECTOR;
 const MAGIC: u32 = 0x4B56_4D42; // "KVMB"
 const SLOT_LEN: usize = 48;
@@ -55,6 +57,9 @@ pub mod notify {
     pub const POINTER: u8 = 1 << 3;
     // Bit 4: the battery level.
     pub const GAMEPAD: u8 = 1 << 5;
+    /// Everything of the sound services (`hostsound`), by the one that says the host uses them.
+    #[cfg(feature = "le-audio")]
+    pub const SOUND: u8 = 1 << 6;
     /// The bits below are the host's: set once it was seen. Until then the input reports count as on, which is what
     /// every HID host sets. The same bits as `kvm_proto::link::bt::reports`, which the RP2354B is told.
     pub const KNOWN: u8 = 1 << 7;

@@ -14,5 +14,7 @@ pub use frame::{FRAME_LEN, Frame, FrameError, MAX_MSG};
 pub use msg::LinkMsg;
 
 /// Link protocol version carried in `Hello`. 2: the AT32F405's second USB device (OTGFS1, the middle rear port),
-/// its modes and the LINK box pipe.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// its modes and the LINK box pipe. 3: the PCs' sound (`frame::flags::AUDIO`, `LinkMsg::Audio` and `Volume`).
+/// 4: `Volume` says whether the PC records. The RP2354B programs an AT32F405 that speaks another version, whatever its
+/// firmware version says.
+pub const PROTOCOL_VERSION: u8 = 4;

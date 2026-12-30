@@ -37,6 +37,8 @@ pub struct DeviceSummary {
     pub speed: Option<Speed>,
     pub max_power_ma: u16,
     pub interfaces: Vec<IfaceSummary, MAX_INTERFACES>,
+    /// The KVM can play the PCs' sound to it (`kvm_audio::uac1::find`).
+    pub dac: bool,
 }
 
 impl DeviceSummary {
@@ -49,6 +51,7 @@ impl DeviceSummary {
             speed: Some(speed),
             max_power_ma: cfg.max_power_ma,
             interfaces: Vec::new(),
+            dac: false,
         };
         for i in &cfg.interfaces {
             let kind = if i.is_hid() {
@@ -115,10 +118,15 @@ impl DeviceSummary {
     /// interface, gamepads too, since the mapping engine reads them (hid_mapping.md): to the virtual gamepad, or as the
     /// keymap says. XInput pads, wired or behind a wireless receiver, are decoded without a descriptor
     /// (`kvm_hid::xinput`).
-    pub fn normalizable(&self) -> bool {
+    pub fn takes_input(&self) -> bool {
         self.hid().any(|v| v.caps & (caps::KEYBOARD | caps::MOUSE | caps::CONSUMER | caps::SYSTEM | caps::GAMEPAD) != 0)
             || self.has_xinput()
             || self.has_xinput_wireless()
+    }
+
+    /// The KVM can use it itself: its input ([`takes_input`](Self::takes_input)), or as the sound output.
+    pub fn normalizable(&self) -> bool {
+        self.takes_input() || self.dac
     }
 
     /// IN and OUT endpoints a mirror of every HID and XInput interface needs.
@@ -172,12 +180,28 @@ pub struct Budget {
     pub identity_free: bool,
 }
 
+/// The KVM's optional interfaces that take an endpoint from the mirrors while they are on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Extras {
+    /// Vial: EP7 IN.
+    pub vial: bool,
+    /// The sound card: EP3 OUT.
+    pub sound: bool,
+    /// The microphone: EP5 IN.
+    pub mic: bool,
+}
+
 impl Budget {
     /// Everything, before any port is mirrored: EP5–EP7 IN, plus EP1–EP3 IN when `wide` (the KVM's own keyboard,
-    /// mouse and media interfaces are left out), less EP7 IN while `vial` (the Vial interface is on). OUT is always
-    /// EP1–EP3 and EP5–EP7: the KVM's own interfaces have no OUT endpoint there.
-    pub const fn room(wide: bool, vial: bool) -> Budget {
-        Budget { free_in: if wide { 6 } else { 3 } - vial as u8, free_out: 6, identity_free: true }
+    /// mouse and media interfaces are left out); EP1–EP3 and EP5–EP7 OUT, where those interfaces have none. Less what
+    /// the `extras` take.
+    pub const fn room(wide: bool, extras: Extras) -> Budget {
+        Budget {
+            free_in: if wide { 6 } else { 3 } - extras.vial as u8 - extras.mic as u8,
+            free_out: 6 - extras.sound as u8,
+            identity_free: true,
+        }
     }
 }
 
@@ -185,15 +209,15 @@ impl Budget {
 /// keyboard and mouse ports are both mirrored, no port runs Normalized (so nothing uses them), and the mirrors need
 /// more IN endpoints than EP5–EP7 have. A setup that fits without it keeps those interfaces, so a device plugged in
 /// later is normalized without re-enumerating the PCs. `modes`: each port's effective mode while the KVM hosts its
-/// device; `wireless`: a Bluetooth device is normalized (it needs the KVM's interfaces as a port would); `vial`: the
-/// Vial interface is on.
-pub fn wide(modes: [Option<PortMode>; PORTS], mirror_in: u8, wireless: bool, vial: bool) -> bool {
+/// device, but not a sound card's without keys (it uses none of the interfaces); `wireless`: a Bluetooth device is
+/// normalized (it needs the KVM's interfaces as a port would).
+pub fn wide(modes: [Option<PortMode>; PORTS], mirror_in: u8, wireless: bool, extras: Extras) -> bool {
     let mirrored = |p: Port| matches!(modes[p.index()], Some(PortMode::Mirrored | PortMode::MirroredIdentity));
     mirrored(Port::Keyboard)
         && mirrored(Port::Mouse)
         && !modes.contains(&Some(PortMode::Normalized))
         && !wireless
-        && mirror_in > Budget::room(false, vial).free_in
+        && mirror_in > Budget::room(false, extras).free_in
 }
 
 /// A port with a device, for [`decide_all`].
@@ -206,11 +230,13 @@ pub struct Candidate<'a> {
 
 /// The effective mode of every port with a device, indexed by port. Candidates are served in order, so the ports
 /// already mirrored go first and keep their endpoints against a newcomer. `wireless`: a Bluetooth device is
-/// normalized; `vial`: the Vial interface is on.
-pub fn decide_all(candidates: &[Candidate], wireless: bool, vial: bool) -> [Option<(PortMode, AutoReason)>; PORTS] {
+/// normalized.
+pub fn decide_all(candidates: &[Candidate], wireless: bool, extras: Extras) -> [Option<(PortMode, AutoReason)>; PORTS] {
     let serve = |mut b: Budget| {
         let mut out = [None; PORTS];
         let mut mirror_in = 0;
+        // The modes as `wide` counts them.
+        let mut modes = [None; PORTS];
         for c in candidates {
             let (mode, why) = decide(c.setting, c.port, c.dev, &b);
             if matches!(mode, PortMode::Mirrored | PortMode::MirroredIdentity) {
@@ -221,22 +247,23 @@ pub fn decide_all(candidates: &[Candidate], wireless: bool, vial: bool) -> [Opti
                 mirror_in += i;
             }
             out[c.port.index()] = Some((mode, why));
+            modes[c.port.index()] = (mode != PortMode::Normalized || c.dev.takes_input()).then_some(mode);
         }
-        (out, mirror_in)
+        (out, modes, mirror_in)
     };
     // Try with EP1–EP3 first; keep that only if the result is a layout that actually leaves them out.
-    let (out, mirror_in) = serve(Budget::room(true, vial));
-    if wide(out.map(|d| d.map(|(mode, _)| mode)), mirror_in, wireless, vial) {
-        out
-    } else {
-        serve(Budget::room(false, vial)).0
-    }
+    let (out, modes, mirror_in) = serve(Budget::room(true, extras));
+    if wide(modes, mirror_in, wireless, extras) { out } else { serve(Budget::room(false, extras)).0 }
 }
 
 /// The effective mode of a port and why.
 pub fn decide(setting: PortMode, port: Port, d: &DeviceSummary, b: &Budget) -> (PortMode, AutoReason) {
     match decide_routed(setting, port, d, b) {
         // Aux 1 has no router (design.md §4): what would go to a PC's own USB runs Normalized where it can, else off.
+        // A sound card there is the KVM's: every PC plays to it.
+        (PortMode::Passthrough, AutoReason::NonHid) if !port.has_router() && setting == PortMode::Auto && d.dac => {
+            (PortMode::Normalized, AutoReason::FitsNormalized)
+        }
         (PortMode::Passthrough, _) if !port.has_router() => {
             (if d.normalizable() { PortMode::Normalized } else { PortMode::Off }, AutoReason::NeedsPassthrough)
         }
@@ -306,8 +333,9 @@ mod tests {
 
     const FITS_MOUSE: Verdict = Verdict { caps: caps::MOUSE, misfit: 0 };
     const KB_VENDOR: Verdict = Verdict { caps: caps::KEYBOARD | caps::VENDOR_INPUT, misfit: misfit::VENDOR_INPUT };
+    const NONE: Extras = Extras { vial: false, sound: false, mic: false };
     /// EP5–EP7, no Vial.
-    const ROOM: Budget = Budget::room(false, false);
+    const ROOM: Budget = Budget::room(false, NONE);
 
     #[test]
     fn mouse_that_fits_is_normalized() {
@@ -317,6 +345,21 @@ mod tests {
         // On the Aux ports the same device is mirrored.
         assert_eq!(decide(PortMode::Auto, Port::Aux2, &d, &ROOM), (PortMode::Mirrored, AutoReason::AuxPortHid));
         assert_eq!(decide(PortMode::Auto, Port::Aux1, &d, &ROOM), (PortMode::Mirrored, AutoReason::AuxPortHid));
+    }
+
+    #[test]
+    fn a_sound_card_is_the_kvms_on_aux1() {
+        let sound = |number| IfaceSummary { number, kind: IfaceKind::Audio, has_in: false, has_out: number == 1 };
+        let mut d = DeviceSummary { dac: true, ..Default::default() };
+        d.interfaces.extend([sound(0), sound(1)]);
+        assert_eq!(decide(PortMode::Auto, Port::Aux1, &d, &ROOM), (PortMode::Normalized, AutoReason::FitsNormalized));
+        // Elsewhere Auto gives it to the active PC, until the port is set to Normalized.
+        assert_eq!(decide(PortMode::Auto, Port::Aux2, &d, &ROOM), (PortMode::Passthrough, AutoReason::NonHid));
+        assert_eq!(decide(PortMode::Normalized, Port::Aux2, &d, &ROOM), (PortMode::Normalized, AutoReason::NotAuto));
+        assert_eq!(decide(PortMode::Off, Port::Aux1, &d, &ROOM), (PortMode::Off, AutoReason::NotAuto));
+        // One the KVM can't play to stays off there.
+        d.dac = false;
+        assert_eq!(decide(PortMode::Auto, Port::Aux1, &d, &ROOM), (PortMode::Off, AutoReason::NeedsPassthrough));
     }
 
     #[test]
@@ -401,26 +444,30 @@ mod tests {
         let squeezed = Some((PortMode::Normalized, AutoReason::EndpointBudget));
         // 2 + 2 IN endpoints: more than EP5–EP7 have, and nothing runs Normalized.
         let both = [c(Port::Keyboard, PortMode::Mirrored), c(Port::Mouse, PortMode::Mirrored)];
-        assert_eq!(decide_all(&both, false, false), [mirrored, mirrored, None, None]);
-        assert!(wide([Some(PortMode::Mirrored), Some(PortMode::Mirrored), None, None], 4, false, false));
+        assert_eq!(decide_all(&both, false, NONE), [mirrored, mirrored, None, None]);
+        assert!(wide([Some(PortMode::Mirrored), Some(PortMode::Mirrored), None, None], 4, false, NONE));
         // A normalized Bluetooth keyboard needs the KVM's interfaces as a port's would.
-        assert_eq!(decide_all(&both, true, false), [mirrored, squeezed, None, None]);
+        assert_eq!(decide_all(&both, true, NONE), [mirrored, squeezed, None, None]);
         // With Vial on, 5 are left: an XInput pad on Aux 2 still fits.
         let with_pad = [both[0], both[1], Candidate { port: Port::Aux2, setting: PortMode::Auto, dev: &pad }];
-        let all = decide_all(&with_pad, false, true);
+        let all = decide_all(&with_pad, false, Extras { vial: true, ..NONE });
         assert_eq!(all, [mirrored, mirrored, None, Some((PortMode::Mirrored, AutoReason::XInput))]);
+        // The microphone takes one more: 2 + 2 still fit, the pad doesn't.
+        let mic = Extras { vial: true, mic: true, ..NONE };
+        assert_eq!(decide_all(&both, false, mic), [mirrored, mirrored, None, None]);
+        assert_ne!(decide_all(&with_pad, false, mic), all);
         // A port running Normalized needs the KVM's interfaces: the port served last loses its mirror.
         let other = c(Port::Aux2, PortMode::Normalized);
         let normalized = Some((PortMode::Normalized, AutoReason::NotAuto));
-        assert_eq!(decide_all(&[both[0], both[1], other], false, false), [mirrored, squeezed, None, normalized]);
-        assert_eq!(decide_all(&[both[1], both[0], other], false, false), [squeezed, mirrored, None, normalized]);
+        assert_eq!(decide_all(&[both[0], both[1], other], false, NONE), [mirrored, squeezed, None, normalized]);
+        assert_eq!(decide_all(&[both[1], both[0], other], false, NONE), [squeezed, mirrored, None, normalized]);
         // So does a mouse in Auto that fits the normalized format.
         let auto = [both[0], c(Port::Mouse, PortMode::Auto)];
         assert_eq!(
-            decide_all(&auto, false, false),
+            decide_all(&auto, false, NONE),
             [mirrored, Some((PortMode::Normalized, AutoReason::FitsNormalized)), None, None]
         );
         // A setup that fits EP5–EP7 keeps the KVM's interfaces.
-        assert!(!wide([Some(PortMode::Mirrored), Some(PortMode::Mirrored), None, None], 3, false, false));
+        assert!(!wide([Some(PortMode::Mirrored), Some(PortMode::Mirrored), None, None], 3, false, NONE));
     }
 }

@@ -6,6 +6,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+kvm-audio = { path = "../../crates/kvm-audio", features = ["defmt"] }
 kvm-proto = { path = "../../crates/kvm-proto", features = ["defmt"] }
 kvm-usbdev = { path = "../../crates/kvm-usbdev", features = ["defmt"] }
 kvm-usbhost = { path = "../../crates/kvm-usbhost", features = ["defmt"] }

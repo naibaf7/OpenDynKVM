@@ -20,13 +20,16 @@ use core::sync::atomic::{AtomicU16, Ordering};
 
 use defmt::{info, unwrap, warn};
 use embassy_executor::Spawner;
-use embassy_futures::select::select;
-use embassy_time::{Duration, Instant, Ticker};
-use embassy_usb_driver::{Endpoint as _, EndpointIn as _, EndpointOut as _};
+use embassy_futures::select::{Either, select};
+use embassy_time::{Duration, Instant, Ticker, Timer};
+use embassy_usb_driver::{Direction, Endpoint as _, EndpointAddress, EndpointIn as _, EndpointOut as _};
 use embassy_usb_synopsys_otg as synopsys;
+use kvm_audio::mic::{Feed, MAX_BYTES};
+use kvm_proto::descset::{AUDIO_EP, AUDIO_MPS, MIC_EP, MIC_MPS};
 use kvm_proto::link::LinkMsg;
 use kvm_proto::link::msg::{Dev, PortRole, PortStatus, Status, UsbSpeed, UsbState};
 use kvm_usbdev::UsbCore;
+use kvm_usbdev::device::OUT_BUFFER;
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
 
@@ -46,6 +49,8 @@ struct FwId {
 #[used]
 static FW_ID: FwId = FwId { magic: *b"KVMAT32\x01", version: FW_VERSION };
 
+const _: () = assert!(MAX_BYTES == MIC_MPS as usize);
+
 type Core = UsbCore<'static, otg::Driver>;
 
 #[embassy_executor::task(pool_size = 2)]
@@ -54,7 +59,7 @@ async fn usb_task(core: &'static mut Core, dev: Dev) -> ! {
     core.run(&mut host).await
 }
 
-#[embassy_executor::task(pool_size = 14)]
+#[embassy_executor::task(pool_size = 12)]
 async fn ep_in(mut ep: synopsys::Endpoint<'static, synopsys::In>, dev: Dev, index: usize) -> ! {
     loop {
         let r = usb::dev(dev).in_queues[index].receive().await;
@@ -63,13 +68,94 @@ async fn ep_in(mut ep: synopsys::Endpoint<'static, synopsys::In>, dev: Dev, inde
     }
 }
 
-#[embassy_executor::task(pool_size = 14)]
+#[embassy_executor::task(pool_size = 12)]
 async fn ep_out(mut ep: synopsys::Endpoint<'static, synopsys::Out>, dev: Dev, index: usize) -> ! {
     let mut buf = [0u8; 64];
     loop {
         ep.wait_enabled().await;
         if let Ok(n) = ep.read(&mut buf).await {
             link::send(&LinkMsg::Report { dev, ep: index as u8 + 1, data: &buf[..n] }).await;
+        }
+    }
+}
+
+/// EP3 OUT: the sound card's stream, a packet every millisecond while the PC plays, straight on to the RP2354B;
+/// or a mirrored device's reports while the sound card is off.
+///
+/// An isochronous endpoint takes packets in odd or in even (micro)frames only. At full speed the next packet comes in the
+/// next frame, of the other kind. At high speed it comes 8 microframes on, of the same kind; which one that is only
+/// trying tells, so while no packet comes the other is tried.
+#[embassy_executor::task(pool_size = 2)]
+async fn sound(mut ep: synopsys::Endpoint<'static, synopsys::Out>, dev: Dev) -> ! {
+    const EP: usize = AUDIO_EP as usize;
+    let addr = EndpointAddress::from_parts(EP, Direction::Out);
+    let port = usb::port(dev);
+    let mut buf = [0u8; AUDIO_MPS as usize];
+    loop {
+        ep.wait_enabled().await;
+        if !port.is_isochronous(addr) {
+            if let Ok(n) = ep.read(&mut buf).await {
+                link::send(&LinkMsg::Report { dev, ep: AUDIO_EP, data: &buf[..n.min(64)] }).await;
+            }
+            continue;
+        }
+        match select(ep.read(&mut buf), Timer::after_millis(4)).await {
+            Either::First(Ok(n)) => {
+                if !port.is_high_speed() {
+                    port.set_iso_out_odd(EP, port.frame_number() & 1 == 0);
+                }
+                // Whole frames only (a PC sends nothing else).
+                link::send_audio(dev, &buf[..n & !3]);
+            }
+            Either::First(Err(_)) => {}
+            Either::Second(()) => {
+                if port.is_high_speed() {
+                    port.set_iso_out_odd(EP, !port.iso_out_odd(EP));
+                }
+            }
+        }
+    }
+}
+
+/// EP5 IN: the microphone, a packet every millisecond while the PC records; or a mirrored device's reports
+/// while the microphone is off. Odd and even (micro)frames as in [`sound`]: here the packet waits, and goes out as soon
+/// as its kind is right.
+#[embassy_executor::task(pool_size = 2)]
+async fn microphone(mut ep: synopsys::Endpoint<'static, synopsys::In>, dev: Dev) -> ! {
+    const EP: usize = MIC_EP as usize;
+    let addr = EndpointAddress::from_parts(EP, Direction::In);
+    let port = usb::port(dev);
+    let reports = &usb::dev(dev).in_queues[EP - 1];
+    loop {
+        if !port.is_isochronous(addr) {
+            if let Either::First(r) = select(reports.receive(), usb::MIC_ON[dev as usize].wait()).await {
+                // A disabled endpoint (not configured yet) drops the report.
+                let _ = ep.write(&r).await;
+            }
+            continue;
+        }
+        ep.wait_enabled().await;
+        let mut feed = Feed::new();
+        let mut odd = false;
+        let mut buf = [0u8; MAX_BYTES];
+        let mut n = feed.packet(&link::MIC[dev as usize], &mut buf);
+        while port.is_isochronous(addr) {
+            // Waits until the packet before has gone.
+            match select(ep.write(&buf[..n]), Timer::after_millis(4)).await {
+                Either::First(Ok(())) => {
+                    if !port.is_high_speed() {
+                        odd = port.frame_number() & 1 == 0;
+                    }
+                    port.set_iso_in_odd(EP, odd);
+                    n = feed.packet(&link::MIC[dev as usize], &mut buf);
+                }
+                // Switched off.
+                Either::First(Err(_)) => break,
+                Either::Second(()) => {
+                    odd = !odd;
+                    port.set_iso_in_odd(EP, odd);
+                }
+            }
         }
     }
 }
@@ -116,11 +202,7 @@ async fn status_task() -> ! {
         let usb_state = if port.no_vbus() { UsbState::Unpowered } else { usb::usb_state(Dev::Hs) };
         let speed = match usb_state {
             UsbState::Default | UsbState::Addressed | UsbState::Configured | UsbState::Suspended => {
-                if otg::Port::Hs.is_high_speed() {
-                    UsbSpeed::High
-                } else {
-                    UsbSpeed::Full
-                }
+                if otg::Port::Hs.is_high_speed() { UsbSpeed::High } else { UsbSpeed::Full }
             }
             _ => UsbSpeed::Unknown,
         };
@@ -185,19 +267,27 @@ async fn main(spawner: Spawner) {
     }
     usb::set_running();
 
-    static EP_OUT_BUF: StaticCell<[[u8; 64 * 8]; 2]> = StaticCell::new();
+    static EP_OUT_BUF: StaticCell<[[u8; OUT_BUFFER]; 2]> = StaticCell::new();
     static CORES: StaticCell<[Core; 2]> = StaticCell::new();
-    let [hs_buf, fs_buf] = EP_OUT_BUF.init([[0; 64 * 8]; 2]);
+    let [hs_buf, fs_buf] = EP_OUT_BUF.init([[0; OUT_BUFFER]; 2]);
     let (hs, hs_eps) = unwrap!(UsbCore::new(otg::Driver::new(otg::Port::Hs, hs_buf)).ok());
     let (fs, fs_eps) = unwrap!(UsbCore::new(otg::Driver::new(otg::Port::Fs, fs_buf)).ok());
     let [hs, fs] = CORES.init([hs, fs]);
 
     for (dev, eps) in [(Dev::Hs, hs_eps), (Dev::Fs, fs_eps)] {
         for (i, ep) in eps.ins.into_iter().enumerate() {
-            spawner.spawn(unwrap!(ep_in(ep, dev, i)));
+            if i + 1 == MIC_EP as usize {
+                spawner.spawn(unwrap!(microphone(ep, dev)));
+            } else {
+                spawner.spawn(unwrap!(ep_in(ep, dev, i)));
+            }
         }
         for (i, ep) in eps.outs.into_iter().enumerate() {
-            spawner.spawn(unwrap!(ep_out(ep, dev, i)));
+            if i + 1 == AUDIO_EP as usize {
+                spawner.spawn(unwrap!(sound(ep, dev)));
+            } else {
+                spawner.spawn(unwrap!(ep_out(ep, dev, i)));
+            }
         }
     }
     spawner.spawn(unwrap!(service::run(role)));

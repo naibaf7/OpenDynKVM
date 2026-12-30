@@ -4,6 +4,10 @@
 //! after it. A frame sent in transaction *t* is reflected in the `ack` of the peer's frame in *t + 1*, because each end
 //! builds its next frame between transactions. A message still unacknowledged one transaction after it was sent is
 //! therefore lost (or the peer was slow), and the sender goes back to the oldest unacknowledged message.
+//!
+//! Sound ([`Arq::push_audio`]) travels outside of that: a lost piece is a click, a piece sent again would be a late
+//! one that also holds up the reports behind it. It takes the exchanges that nothing else needs, and at least every
+//! [`AUDIO_TURN`]th.
 
 use heapless::{Deque, Vec};
 
@@ -49,6 +53,10 @@ impl Stats {
 
 /// High-priority messages sent in a row before a low one that waits gets its turn.
 pub const HI_RUN: u8 = 3;
+/// Exchanges with messages in a row before waiting sound gets one.
+pub const AUDIO_TURN: u8 = 2;
+/// Pieces of sound that wait at most (3 are 1 ms of one PC's).
+pub const AUDIO_QUEUE: usize = 12;
 
 pub struct Arq<const Q: usize> {
     // Transmit side.
@@ -63,6 +71,9 @@ pub struct Arq<const Q: usize> {
     lo: Deque<Msg, Q>,
     /// High-priority messages sent in a row: after [`HI_RUN`] a low one that waits goes first.
     hi_run: u8,
+    audio: Deque<Msg, AUDIO_QUEUE>,
+    /// Exchanges with messages in a row while sound waited.
+    data_run: u8,
     // Receive side.
     expected: Option<u8>,
     peer_syn: bool,
@@ -89,6 +100,8 @@ impl<const Q: usize> Arq<Q> {
             hi: Deque::new(),
             lo: Deque::new(),
             hi_run: 0,
+            audio: Deque::new(),
+            data_run: 0,
             expected: None,
             peer_syn: false,
             stats: Stats {
@@ -113,6 +126,11 @@ impl<const Q: usize> Arq<Q> {
         q.push_back(m).map_err(|_| QueueFull)
     }
 
+    /// Queues a piece of sound; `false` if too many wait already (it is lost then).
+    pub fn push_audio(&mut self, msg: &[u8]) -> bool {
+        Msg::from_slice(msg).is_ok_and(|m| self.audio.push_back(m).is_ok())
+    }
+
     pub fn free(&self, prio: Prio) -> usize {
         match prio {
             Prio::High => Q - self.hi.len(),
@@ -127,7 +145,7 @@ impl<const Q: usize> Arq<Q> {
     /// Something is queued, unsent or unacknowledged: the master should run another transaction soon, and the slave
     /// holds its IRQ line high.
     pub fn has_pending(&self) -> bool {
-        !self.hi.is_empty() || !self.lo.is_empty() || self.outstanding() != 0 || self.syn
+        !self.hi.is_empty() || !self.lo.is_empty() || self.outstanding() != 0 || self.syn || !self.audio.is_empty()
     }
 
     /// The peer has acknowledged our restart (or we never restarted since it did).
@@ -147,6 +165,17 @@ impl<const Q: usize> Arq<Q> {
         }
         if self.peer_syn {
             f.flags |= flags::SYNACK;
+        }
+
+        if let Some(m) = self.audio_turn() {
+            f.flags |= flags::AUDIO;
+            f.seq = self.next_seq;
+            f.len = m.len() as u8;
+            f.msg[..m.len()].copy_from_slice(&m);
+            if self.has_pending() {
+                f.flags |= flags::MORE;
+            }
+            return f;
         }
 
         let seq = if self.send_ptr != self.next_seq {
@@ -189,6 +218,22 @@ impl<const Q: usize> Arq<Q> {
             f.flags |= flags::MORE;
         }
         f
+    }
+
+    /// The piece of sound the coming exchange carries, if it is its turn.
+    fn audio_turn(&mut self) -> Option<Msg> {
+        if self.audio.is_empty() {
+            self.data_run = 0;
+            return None;
+        }
+        let queued = !self.hi.is_empty() || !self.lo.is_empty();
+        let message = self.send_ptr != self.next_seq || (queued && self.outstanding() < WINDOW);
+        if message && self.data_run < AUDIO_TURN {
+            self.data_run += 1;
+            return None;
+        }
+        self.data_run = 0;
+        self.audio.pop_front()
     }
 
     /// Process the peer's frame from the transaction that just ended. Returns the message it delivered, if any.
@@ -249,6 +294,8 @@ impl<const Q: usize> Arq<Q> {
                 return Some(Msg::from_slice(f.message()).unwrap_or_default());
             }
             self.stats.dropped += 1;
+        } else if f.has(flags::AUDIO) {
+            return Some(Msg::from_slice(f.message()).unwrap_or_default());
         }
         None
     }
@@ -446,5 +493,45 @@ mod tests {
             assert!(nums.windows(2).all(|w| w[1] > w[0]), "seed {seed}: {nums:?}");
             assert!(!a.has_pending(), "seed {seed}");
         }
+    }
+
+    #[test]
+    fn sound_yields_to_messages_and_never_disturbs_them() {
+        let mut rng = XorShift(99);
+        for loss in [0, 10] {
+            let (mut a, mut b) = (Ep::new(3), Ep::new(77));
+            let (mut sent, mut got, mut audio_sent, mut audio_got) = (0u32, StdVec::new(), 0u32, 0u32);
+            let mut last = None;
+            for _ in 0..20_000 {
+                while sent < 5_000 && a.push(&msg(b'a', sent), Prio::High).is_ok() {
+                    sent += 1;
+                }
+                if a.push_audio(&[0xFF, audio_sent as u8, (audio_sent >> 8) as u8]) {
+                    audio_sent += 1;
+                }
+                let (_, m) = exchange(&mut a, &mut b, &mut rng, loss);
+                match m {
+                    Some(m) if m[0] == 0xFF => {
+                        let n = u16::from_le_bytes([m[1], m[2]]);
+                        assert!(last.is_none_or(|l| n > l), "in order and never twice");
+                        last = Some(n);
+                        audio_got += 1;
+                    }
+                    Some(m) => got.push(m.to_vec()),
+                    None => {}
+                }
+            }
+            assert_eq!(got, (0..5_000).map(|n| msg(b'a', n)).collect::<StdVec<_>>(), "loss {loss}%");
+            assert!(audio_got > 5_000 && audio_got <= audio_sent, "{audio_got} of {audio_sent}");
+        }
+    }
+
+    #[test]
+    fn a_report_waits_for_one_piece_of_sound_at_most() {
+        let mut a = Ep::new(0);
+        while a.push_audio(&[0xFF]) {}
+        a.push(b"r", Prio::High).unwrap();
+        assert!(a.next_frame().has(flags::DATA));
+        assert!(a.has_pending());
     }
 }

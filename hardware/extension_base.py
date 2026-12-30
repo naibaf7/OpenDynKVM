@@ -26,7 +26,7 @@ X0, Y0, W, H = 100.0, 100.0, 70.0, 64.0
 X1, Y1 = X0 + W, Y0 + H
 EDGE_MIN = 1.0
 GAP = 0.35
-HW_VERSION = '0.2.0'
+HW_VERSION = '0.2.1'
 VERSION_AT = (159.6, 118.0)   # 2026-12-03: 1.5 mm south (was 116.5), off PC C's video ESD row; from (166.5, 116.5) on 2026-12-02 (Type A's PC C HPD FET); free on both boxes
 
 # -- shared south-edge / east-side geometry -------------------------------------------------

@@ -45,6 +45,8 @@ pub enum Chip {
     Esp32C3 = 1,
     /// The original ESP32, dual mode: LE and Classic (gamepads that pair only over Classic).
     Esp32 = 2,
+    /// The ESP32-S31, dual mode as the ESP32: Bluetooth is part of the main firmware, not a module's.
+    Esp32S31 = 3,
 }
 
 impl Chip {
@@ -52,6 +54,7 @@ impl Chip {
         match v {
             1 => Chip::Esp32C3,
             2 => Chip::Esp32,
+            3 => Chip::Esp32S31,
             _ => Chip::Unknown,
         }
     }
@@ -62,6 +65,7 @@ impl Chip {
             Chip::Unknown => "unknown",
             Chip::Esp32C3 => "esp32c3",
             Chip::Esp32 => "esp32",
+            Chip::Esp32S31 => "esp32s31",
         }
     }
 }
@@ -327,6 +331,13 @@ pub mod host_flags {
     /// The host enabled notifications of the control service's answers: its host software has a session open
     /// ([`super::control`]), so the KVM's events go there too. Never kept with the bond: each session subscribes anew.
     pub const CONTROL: u8 = 1 << 4;
+    /// The host has the KVM as its sound device: over LE Audio (the ESP32-S31 port only), or, set by the main chip in
+    /// `ctrl::BtHostInfo` only, over its Classic connection ([`super::device_flags::OF_HOST`]).
+    pub const SOUND: u8 = 1 << 5;
+    /// It plays into the KVM's mix now.
+    pub const PLAYS: u8 = 1 << 6;
+    /// It records from the KVM's microphone now.
+    pub const RECORDS: u8 = 1 << 7;
 }
 
 /// `DeviceState.flags` bits.
@@ -339,6 +350,9 @@ pub mod device_flags {
     pub const ENCRYPTED: u8 = 1 << 2;
     /// Its input reports are subscribed to: input comes.
     pub const READY: u8 = 1 << 3;
+    /// Set by the main chip in `ctrl::BtDeviceInfo` only: this is no device of its own but the sound connection, over
+    /// Classic, of a host in a host slot. The host software shows the two as one.
+    pub const OF_HOST: u8 = 1 << 5;
     /// Set by the RP2354B in `ctrl::BtDeviceInfo` only: it holds the device's report map, so its reports are read.
     pub const MAP_HELD: u8 = 1 << 6;
     /// Set by the RP2354B in `ctrl::BtDeviceInfo` only: the device's report map came whole, and the KVM's parser can't
@@ -394,7 +408,8 @@ pub struct HostState {
     pub interval: u16,
     /// Peripheral latency (connection events the module may skip).
     pub latency: u16,
-    /// The host's identity address, type byte (0 public, 1 random) then 6 bytes, little-endian as on air.
+    /// The host's address, type byte (0 public, 1 random, 2 and 3 the same resolved by the controller) then 6 bytes,
+    /// most significant first.
     pub addr: [u8; 7],
     /// Received signal strength in dBm (0 = unknown).
     pub rssi: i8,
@@ -721,9 +736,30 @@ pub mod appearance {
     pub const TOUCHPAD: u16 = 0x03C9;
     pub const PRESENTER: u16 = 0x03CA;
 
+    pub const PHONE: u16 = 0x0040;
+    pub const COMPUTER: u16 = 0x0080;
+    pub const SPEAKER: u16 = 0x0841;
+    pub const HEADSET: u16 = 0x0942;
+    pub const HEADPHONES: u16 = 0x0943;
+
     /// The Human Interface Device category (0x03C0–0x03FF).
     pub const fn is_hid(a: u16) -> bool {
         a >> 6 == 0x03C0 >> 6
+    }
+
+    /// Plays the KVM's sound.
+    pub const fn plays(a: u16) -> bool {
+        matches!(a, SPEAKER | HEADSET | HEADPHONES)
+    }
+
+    /// Has sound for the KVM.
+    pub const fn has_sound(a: u16) -> bool {
+        matches!(a, PHONE | COMPUTER)
+    }
+
+    /// Has sound for the KVM or takes it, and no input.
+    pub const fn is_sound(a: u16) -> bool {
+        has_sound(a) || plays(a)
     }
 }
 

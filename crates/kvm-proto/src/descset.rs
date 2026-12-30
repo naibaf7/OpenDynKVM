@@ -11,6 +11,14 @@ pub const MAGIC: &[u8; 4] = b"KDS1";
 pub const HEADER_LEN: usize = 8;
 /// Largest set an AT32F405 accepts.
 pub const MAX_LEN: usize = 4096;
+/// The OUT endpoint the PC's sound comes in on while the KVM's sound card is on; otherwise a mirror's.
+pub const AUDIO_EP: u8 = 3;
+/// Its packets: 1 ms of 48 kHz, 16-bit stereo, and one frame more.
+pub const AUDIO_MPS: u16 = 196;
+/// The IN endpoint of the microphone while it is on; otherwise a mirror's.
+pub const MIC_EP: u8 = 5;
+/// Its packets: 1 ms of 48 kHz, 16-bit mono, and one sample more.
+pub const MIC_MPS: u16 = 98;
 
 pub mod tag {
     /// Device descriptor (18 bytes).
@@ -40,6 +48,8 @@ pub mod iface {
     pub const BOOT_KEYBOARD: u8 = 1 << 2;
     /// Boot-protocol mouse: likewise.
     pub const BOOT_MOUSE: u8 = 1 << 3;
+    /// The sound card's control interface: volume and mute are answered by the AT32F405 and reported to the RP2354B.
+    pub const AUDIO: u8 = 1 << 4;
 }
 
 /// Header flags.

@@ -10,9 +10,9 @@ use kvm_proto::ctrl::{
     ConfigValue, Controls, DEVICES, Device, DeviceMsg, ErrorCode, Event, FW_CHUNK, FieldOverride, FwState, FwTarget,
     HOSTS, Host, Hotkey, Info, KEYCODES_PER, LearnEnd, MACRO_PIECE, MAX_ARRANGEMENTS, MAX_PROFILES, MAX_SCREENS,
     Mapping, PORTS, PROTOCOL_VERSION, Pc, PcInfo, Port, PortInfo, PortMode, PortState, RebootTarget, Request, Response,
-    Routing, Screen, Status, StringKind, Target, Units, caps, diag, key, status_flags,
+    Routing, Screen, Status, StringKind, Target, Units, caps, diag, key, status_flags, wireless_sound,
 };
-use kvm_proto::link::bt::{device_flags, host_flags};
+use kvm_proto::link::bt::{appearance, device_flags, host_flags};
 
 use crate::fl;
 use crate::transport::{Link, Transport};
@@ -125,6 +125,8 @@ pub struct Snapshot {
     pub pcs: Vec<PcInfo>,
     /// The switch boxes on the KVM's LINK chains (middle rear ports, front ports).
     pub boxes: Vec<BoxInfo>,
+    /// The sound output.
+    pub sound: kvm_proto::ctrl::SoundInfo,
 }
 
 /// What a Bluetooth device slot holds, from its flags.
@@ -135,6 +137,8 @@ pub trait DeviceSlot {
     fn ready(&self) -> bool;
     /// The KVM can't parse its report map: connected or not, its input goes nowhere.
     fn unreadable(&self) -> bool;
+    /// Only the sound connection of a Bluetooth host, with which it is shown ([`BtHostView::has_sound`]).
+    fn of_host(&self) -> bool;
 }
 
 impl DeviceSlot for BtDeviceInfo {
@@ -153,6 +157,10 @@ impl DeviceSlot for BtDeviceInfo {
 
     fn unreadable(&self) -> bool {
         self.flags & device_flags::MAP_UNREADABLE != 0
+    }
+
+    fn of_host(&self) -> bool {
+        self.flags & device_flags::OF_HOST != 0
     }
 }
 
@@ -186,6 +194,21 @@ impl BtHostView {
     pub fn ready(&self) -> bool {
         let need = host_flags::CONNECTED | host_flags::ENCRYPTED | host_flags::SUBSCRIBED;
         self.info.flags & need == need
+    }
+
+    /// It has the KVM as its sound device, over whichever of its connections.
+    pub fn has_sound(&self) -> bool {
+        self.info.flags & host_flags::SOUND != 0
+    }
+
+    /// Its sound plays here now.
+    pub fn plays(&self) -> bool {
+        self.info.flags & host_flags::PLAYS != 0
+    }
+
+    /// It records from the KVM's microphone now.
+    pub fn records(&self) -> bool {
+        self.info.flags & host_flags::RECORDS != 0
     }
 
     pub fn target(&self) -> Target {
@@ -334,19 +357,39 @@ impl Snapshot {
         self.bt.iter().filter(|h| h.bonded())
     }
 
+    /// The KVM can have Bluetooth hosts' sound (the ESP32-S31 port).
+    pub fn has_host_sound(&self) -> bool {
+        self.status.bt_chip == kvm_proto::link::bt::Chip::Esp32S31
+    }
+
+    /// A phone that only plays here, and is no host: a host's sound connection is the host's.
+    pub fn lone_phone(&self) -> bool {
+        self.sound.wireless & wireless_sound::PHONE != 0 && !self.devices.iter().any(|d| d.of_host() && d.connected())
+    }
+
+    /// Whose sound the volume for Bluetooth is about: the host that plays, or every one that could. Empty: nobody's.
+    pub fn sound_hosts(&self) -> Vec<&BtHostView> {
+        let hosts = |f: fn(&BtHostView) -> bool| self.bt_bonded().filter(|h| f(h)).collect::<Vec<_>>();
+        let playing = hosts(BtHostView::plays);
+        if playing.is_empty() { hosts(BtHostView::has_sound) } else { playing }
+    }
+
     /// Bluetooth device slot `n`, if the KVM has the module.
     pub fn device(&self, n: u8) -> Option<&BtDeviceInfo> {
         self.devices.iter().find(|d| d.slot == n)
     }
 
     /// The devices the UIs list for modes and routings: the board's front ports, and each Bluetooth device slot that
-    /// holds a bond (a free slot is nothing to set).
+    /// holds one with input (a free slot, a headset or a phone is nothing to set).
     pub fn routed_devices(&self) -> Vec<Device> {
         Device::ALL
             .iter()
             .copied()
             .filter(|d| d.port().is_none_or(|p| self.has_port(p)))
-            .filter(|d| d.wireless().is_none_or(|n| self.device(n).is_some_and(|i| i.bonded())))
+            .filter(|d| {
+                d.wireless()
+                    .is_none_or(|n| self.device(n).is_some_and(|i| i.bonded() && !appearance::is_sound(i.appearance)))
+            })
             .collect()
     }
 
@@ -851,6 +894,20 @@ impl Client {
         self.ok(Request::Identify(seconds)).await
     }
 
+    /// The sound output: the sound card on a front port, and how playing to it goes.
+    pub async fn sound(&mut self) -> Result<kvm_proto::ctrl::SoundInfo> {
+        self.expect(Request::GetSound, |r| match r {
+            Response::Sound(s) => Some(s),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Plays the test tone on the sound card for `seconds` (0: stops it).
+    pub async fn sound_test(&mut self, seconds: u8) -> Result<()> {
+        self.ok(Request::SoundTest(seconds)).await
+    }
+
     pub async fn reboot(&mut self, t: RebootTarget) -> Result<()> {
         self.ok(Request::Reboot(t)).await
     }
@@ -915,7 +972,8 @@ impl Client {
         };
         let pcs = self.pcs(&info).await?;
         let boxes = self.boxes().await?;
-        Ok(Snapshot { info, status, ports, products, config, bt, devices, found, pcs, boxes })
+        let sound = self.sound().await?;
+        Ok(Snapshot { info, status, ports, products, config, bt, devices, found, pcs, boxes, sound })
     }
 
     /// Every Bluetooth device slot.

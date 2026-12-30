@@ -9,10 +9,11 @@
 use core::ops::RangeInclusive;
 
 use kvm_proto::ctrl::{
-    Accel, BT_HOSTS, BoxSetting, BtPointer, BtPolicy, ConfigValue, DEVICES, Device, ErrorCode, GamepadOut, HOP_CORNER_MAX,
-    HOP_RESISTANCE_MAX, HOP_SPEED, HOSTS, Host, Hotkey, HotkeyAction, HotkeyBinding, KEYMAPS, KeyAction,
-    MAX_ARRANGEMENTS, MAX_BOXES, MAX_HOTKEYS, MAX_PROFILES, MAX_SCREENS, Mapping, PCS, PORTS, PROFILE_NAME_MAX, Pc, Polling, Port,
-    PortMode, ProfileName, Rgb, Routing, Screen, Units, VialMode, key,
+    Accel, BT_HOSTS, BoxSetting, BtPointer, BtPolicy, ConfigValue, DEVICES, Device, ErrorCode, GamepadOut,
+    HOP_CORNER_MAX, HOP_RESISTANCE_MAX, HOP_SPEED, HOSTS, Host, Hotkey, HotkeyAction, HotkeyBinding, KEYMAPS,
+    KeyAction, MAX_ARRANGEMENTS, MAX_BOXES, MAX_HOTKEYS, MAX_PROFILES, MAX_SCREENS, Mapping, MicRoute, PCS, PORTS,
+    PROFILE_NAME_MAX, Pc, Polling, Port, PortMode, ProfileName, Rgb, Routing, Screen, SoundVolume, Units, VialMode,
+    key,
 };
 use kvm_proto::wire::{Reader, Writer};
 
@@ -91,6 +92,12 @@ pub struct Config {
     pub bt_control: [bool; BT_HOSTS],
     /// The KVM's mouse interface also has an absolute pointer (screen hop needs it).
     pub abs_pointer: bool,
+    pub sound_card: bool,
+    pub sound_master: SoundVolume,
+    pub sound_volumes: [SoundVolume; PCS],
+    pub mic_route: MicRoute,
+    pub mic_volume: SoundVolume,
+    pub phone_volume: SoundVolume,
     pub hop: HopConfig,
     /// The screen-hop arrangements; each profile uses one of them or none.
     pub arrangements: [Arrangement; MAX_ARRANGEMENTS],
@@ -230,6 +237,12 @@ impl Config {
         bt_control: [false; BT_HOSTS],
         // Opt-in: it changes the KVM's mouse interface, so both PCs reconnect it once.
         abs_pointer: false,
+        sound_card: false,
+        sound_master: SoundVolume::HALF,
+        sound_volumes: [SoundVolume::FULL; PCS],
+        mic_route: MicRoute::Off,
+        mic_volume: SoundVolume::FULL,
+        phone_volume: SoundVolume::FULL,
         hop: HopConfig {
             accel: Accel::Precision,
             speed: 0,
@@ -374,6 +387,14 @@ impl Config {
                 ConfigValue::BtControl(i as u8, self.bt_control[i as usize])
             }
             key::ABS_POINTER => ConfigValue::AbsPointer(self.abs_pointer),
+            key::SOUND_CARD => ConfigValue::SoundCard(self.sound_card),
+            key::SOUND_MASTER => ConfigValue::SoundMaster(self.sound_master),
+            key::MIC_ROUTE => ConfigValue::MicRoute(self.mic_route),
+            key::MIC_VOLUME => ConfigValue::MicVolume(self.mic_volume),
+            key::PHONE_VOLUME => ConfigValue::PhoneVolume(self.phone_volume),
+            k if let Some(i) = key::in_range(k, key::SOUND_VOLUME_BASE, PCS) => {
+                ConfigValue::SoundVolume(i, self.sound_volumes[i as usize])
+            }
             key::HOP_ACCEL => ConfigValue::HopAccel(self.hop.accel),
             key::HOP_SPEED => ConfigValue::HopSpeed(self.hop.speed),
             key::HOP_RESISTANCE => ConfigValue::HopResistance(self.hop.resistance),
@@ -429,6 +450,15 @@ impl Config {
             ConfigValue::Hotkey(i, b) if i as usize >= MAX_HOTKEYS || !valid_hotkey(&b.hotkey) => {
                 return Err(ErrorCode::InvalidValue);
             }
+            ConfigValue::SoundVolume(i, _) if i as usize >= PCS => return Err(ErrorCode::InvalidValue),
+            ConfigValue::SoundMaster(v)
+            | ConfigValue::MicVolume(v)
+            | ConfigValue::SoundVolume(_, v)
+            | ConfigValue::PhoneVolume(v)
+                if v.percent > 100 =>
+            {
+                return Err(ErrorCode::InvalidValue);
+            }
             ConfigValue::DoubleTapMs(ms) if !(100..=1000).contains(&ms) => return Err(ErrorCode::InvalidValue),
             ConfigValue::LongPressMs(ms) if !LONG_PRESS_RANGE_MS.contains(&ms) => return Err(ErrorCode::InvalidValue),
             ConfigValue::Profile(i) if i >= self.profile_count => return Err(ErrorCode::InvalidValue),
@@ -477,7 +507,9 @@ impl Config {
                 return Err(ErrorCode::InvalidValue);
             }
             // On only at the device: the key confirming a request (`Engine::request_lock`).
-            ConfigValue::SwSwitchAllowed(true) | ConfigValue::SwConfigAllowed(true) | ConfigValue::BtControl(_, true)
+            ConfigValue::SwSwitchAllowed(true)
+            | ConfigValue::SwConfigAllowed(true)
+            | ConfigValue::BtControl(_, true)
                 if origin == Origin::Software =>
             {
                 return Err(ErrorCode::Locked);
@@ -541,6 +573,12 @@ impl Config {
             ConfigValue::BtPolicy(i, p) => self.bt_policies[i as usize] = p,
             ConfigValue::BtControl(i, on) => self.bt_control[i as usize] = on,
             ConfigValue::AbsPointer(b) => self.abs_pointer = b,
+            ConfigValue::SoundCard(b) => self.sound_card = b,
+            ConfigValue::SoundMaster(v) => self.sound_master = v,
+            ConfigValue::MicRoute(r) => self.mic_route = r,
+            ConfigValue::MicVolume(v) => self.mic_volume = v,
+            ConfigValue::PhoneVolume(v) => self.phone_volume = v,
+            ConfigValue::SoundVolume(i, v) => self.sound_volumes[i as usize] = v,
             ConfigValue::HopAccel(a) => self.hop.accel = a,
             ConfigValue::HopSpeed(v) => self.hop.speed = v,
             ConfigValue::HopResistance(v) => self.hop.resistance = v,
@@ -715,6 +753,11 @@ mod tests {
         }
         // Screen hop, with every host's settings changed and every screen slot of every arrangement used.
         c.set(ConfigValue::AbsPointer(true), Origin::Software).unwrap();
+        c.set(ConfigValue::SoundCard(true), Origin::Software).unwrap();
+        c.set(ConfigValue::MicRoute(MicRoute::Active), Origin::Software).unwrap();
+        c.set(ConfigValue::MicVolume(SoundVolume::HALF), Origin::Software).unwrap();
+        c.set(ConfigValue::PhoneVolume(SoundVolume::HALF), Origin::Software).unwrap();
+        c.set(ConfigValue::SoundVolume(1, SoundVolume { percent: 40, muted: true }), Origin::Software).unwrap();
         c.set(ConfigValue::HopAccel(Accel::Adaptive), Origin::Software).unwrap();
         c.set(ConfigValue::HopSpeed(-3), Origin::Software).unwrap();
         c.set(ConfigValue::HopResistance(400), Origin::Software).unwrap();

@@ -10,4 +10,6 @@ heapless.workspace = true
 defmt = { workspace = true, optional = true }
 
 [features]
+# `place::check`, for the tests of crates that use `placed!`.
+place-check = []
 defmt = ["dep:defmt", "heapless/defmt"]

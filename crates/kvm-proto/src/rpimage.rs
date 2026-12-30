@@ -5,7 +5,7 @@
 /// The boot ROM looks for the first block in this many bytes of an image.
 pub const SEARCH_LEN: usize = 4096;
 
-/// The RP2354B's flash layout in 4 KB sectors (`firmware/rp2354/src/flash.rs`; `cargo xtask dist` writes the
+/// The RP2354B's flash layout in 4 KB sectors (`firmware/rp2354/src/chip/flash.rs`; `cargo xtask dist` writes the
 /// partition table from these): the partition table, A and B, the data partition, then the last sector left free
 /// (RP2350-E10).
 pub mod layout {

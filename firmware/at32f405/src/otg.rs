@@ -28,7 +28,8 @@ use embassy_time::{Duration, Timer, with_timeout};
 use embassy_usb_driver::host::{UsbHostController, pipe};
 use embassy_usb_driver::{Bus as _, Direction, EndpointAddress, EndpointAllocError, EndpointType, Event, Unsupported};
 use embassy_usb_synopsys_otg::host::{self as otg_host, HostState, HostStateStorage, OtgHost, OtgHostInstance};
-use embassy_usb_synopsys_otg::otg_v1::{Otg, vals::Dspd};
+use embassy_usb_synopsys_otg::otg_v1::Otg;
+use embassy_usb_synopsys_otg::otg_v1::vals::{Dspd, Eptyp};
 use embassy_usb_synopsys_otg::{self as otg, OtgInstance, PhyType, StateStorage};
 
 /// Endpoints per direction, EP0 included: both controllers have EP0 + 7.
@@ -37,7 +38,12 @@ pub const ENDPOINTS: usize = 8;
 const HOST_CHANNELS: usize = 16;
 const GCCFG_PWRDOWN: u32 = 1 << 16; // 1 = transceiver on (RM v2.02 §21.6.3.12)
 const GCCFG_VBUSIG: u32 = 1 << 21; // VBUS isn't sensed: the KVM measures it with the ADC, the boxes don't need it
+/// The receive FIFO beyond what the driver counts. All OUT endpoints share it, and the manual asks for 14 words for SETUP
+/// packets, 2 per endpoint, and two of the largest packets with a status word each: 130 with the sound card's 196 bytes
+/// (RM v2.02 §21.5.2.1). The driver counts a packet of every endpoint at once, 161 words, and adds this: 191 on OTGHS1.
+/// OTGFS1 has no RAM to spare, so there it is as much as fits next to the transmit FIFOs: 182.
 const EXTRA_RX_FIFO_WORDS: u16 = 30;
+const EXTRA_RX_FIFO_WORDS_FS: u16 = 21;
 const IRQ_PRIORITY: u8 = 1 << 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
@@ -118,6 +124,51 @@ impl Port {
 
     pub fn is_high_speed(self) -> bool {
         self.regs().dsts().read().enumspd() == Dspd::HIGH_SPEED
+    }
+
+    /// The (micro)frames, odd or even, in which isochronous OUT endpoint `ep` takes a packet.
+    pub fn iso_out_odd(self, ep: usize) -> bool {
+        self.regs().doepctl(ep).read().eonum_dpid()
+    }
+
+    pub fn set_iso_out_odd(self, ep: usize, odd: bool) {
+        // The interrupt handler and the driver write the same register.
+        critical_section::with(|_| {
+            self.regs().doepctl(ep).modify(|w| if odd { w.set_soddfrm(true) } else { w.set_sd0pid_sevnfrm(true) });
+        });
+    }
+
+    /// Makes `ep` isochronous or an interrupt endpoint, before it is switched on. The driver knows only the latter (it
+    /// would set the kind of frame itself, and wrongly at high speed; see `sound` in main.rs).
+    pub fn set_isochronous(self, ep: EndpointAddress, on: bool) {
+        let ty = if on { Eptyp::ISOCHRONOUS } else { Eptyp::INTERRUPT };
+        critical_section::with(|_| match ep.direction() {
+            Direction::In => self.regs().diepctl(ep.index()).modify(|w| w.set_eptyp(ty)),
+            Direction::Out => self.regs().doepctl(ep.index()).modify(|w| w.set_eptyp(ty)),
+        });
+    }
+
+    pub fn is_isochronous(self, ep: EndpointAddress) -> bool {
+        let ty = match ep.direction() {
+            Direction::In => self.regs().diepctl(ep.index()).read().eptyp(),
+            Direction::Out => self.regs().doepctl(ep.index()).read().eptyp(),
+        };
+        ty == Eptyp::ISOCHRONOUS
+    }
+
+    /// The (micro)frames, odd or even, in which isochronous IN endpoint `ep` sends its packet.
+    pub fn set_iso_in_odd(self, ep: usize, odd: bool) {
+        critical_section::with(|_| {
+            let reg = self.regs().diepctl(ep);
+            reg.modify(|w| if odd { w.set_soddfrm_sd1pid(true) } else { w.set_sd0pid_sevnfrm(true) });
+        });
+    }
+
+    /// The driver's handler moves an unsent isochronous packet to the other kind of (micro)frame whenever the flag "end
+    /// of periodic frame" is up, and it never clears it: every interrupt for anything else would move the microphone's
+    /// packet out of the microframe the PC asks in. The `microphone` task does that itself, when it is needed.
+    fn no_end_of_frame(self) {
+        self.regs().gintsts().write(|w| w.set_eopf(true));
     }
 
     pub fn frame_number(self) -> u16 {
@@ -236,6 +287,7 @@ fn host_state() -> HostState<'static> {
 
 #[interrupt]
 fn OTGHS() {
+    Port::Hs.no_end_of_frame();
     // SAFETY: the driver's own interrupt handler, with its state.
     unsafe { otg::on_interrupt(Port::Hs.regs(), &HS_STATE.as_state()) }
 }
@@ -244,7 +296,10 @@ fn OTGHS() {
 fn OTGFS() {
     match fs_role() {
         // SAFETY: the drivers' own interrupt handlers, with their state.
-        FsRole::Device => unsafe { otg::on_interrupt(Port::Fs.regs(), &FS_STATE.as_state()) },
+        FsRole::Device => unsafe {
+            Port::Fs.no_end_of_frame();
+            otg::on_interrupt(Port::Fs.regs(), &FS_STATE.as_state())
+        },
         FsRole::Host => unsafe { otg_host::on_host_interrupt(Port::Fs.regs(), &host_state()) },
         FsRole::Off => cortex_m::peripheral::NVIC::mask(pac::Interrupt::OTGFS),
     }
@@ -289,7 +344,7 @@ impl Driver {
             state: port.state(),
             fifo_depth_words: port.fifo_words(),
             phy_type: port.phy(),
-            extra_rx_fifo_words: EXTRA_RX_FIFO_WORDS,
+            extra_rx_fifo_words: if port == Port::Hs { EXTRA_RX_FIFO_WORDS } else { EXTRA_RX_FIFO_WORDS_FS },
             calculate_trdt_fn: if port == Port::Hs { trdt_hs } else { trdt_fs },
         };
         Self { inner: otg::Driver::new(ep_out_buffer, instance, otg::Config::default()), port }

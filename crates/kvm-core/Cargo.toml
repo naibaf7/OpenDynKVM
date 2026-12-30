@@ -9,12 +9,14 @@ license.workspace = true
 kvm-proto.workspace = true
 kvm-hid.workspace = true
 kvm-map.workspace = true
+kvm-audio.workspace = true
 heapless.workspace = true
 defmt = { workspace = true, optional = true }
 
 [features]
-defmt = ["dep:defmt", "heapless/defmt", "kvm-proto/defmt", "kvm-hid/defmt", "kvm-map/defmt"]
+defmt = ["dep:defmt", "heapless/defmt", "kvm-proto/defmt", "kvm-hid/defmt", "kvm-map/defmt", "kvm-audio/defmt"]
 
 [dev-dependencies]
+kvm-proto = { workspace = true, features = ["place-check"] }
 # The ESP32 module's Classic pad form, which the engine reads as the pad's own USB form.
 kvm-classic.workspace = true

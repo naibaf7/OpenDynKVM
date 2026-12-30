@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 kvm-hid.workspace = true
+kvm-proto.workspace = true
 heapless.workspace = true
 defmt = { workspace = true, optional = true }
 
@@ -14,7 +15,8 @@ defmt = { workspace = true, optional = true }
 xz2 = "0.1"
 
 [dev-dependencies]
+kvm-proto = { workspace = true, features = ["place-check"] }
 xz2 = "0.1"
 
 [features]
-defmt = ["dep:defmt", "heapless/defmt", "kvm-hid/defmt"]
+defmt = ["dep:defmt", "heapless/defmt", "kvm-hid/defmt", "kvm-proto/defmt"]

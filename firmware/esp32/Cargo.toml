@@ -13,6 +13,9 @@ classic = ["esp-radio/btdm"]
 
 # The ESP32-C3 firmware's modules are this one's too (`src/main.rs`, `#[path]`): only the chip's own parts are here
 # (`main.rs`, `radio.rs`, `classic.rs`).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("bt-audio", "le-audio", "external-ram"))'] }
+
 [dependencies]
 kvm-proto = { path = "../../crates/kvm-proto" }
 kvm-classic = { path = "../../crates/kvm-classic" }

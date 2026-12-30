@@ -7,6 +7,7 @@
 //!   and SDP's.
 //! - [`sdp`]: SDP's server side, which a pad that reconnects asks before anything else.
 //! - [`hid`]: HID's transaction headers on those channels.
+//! - [`avdtp`]: the stream of a Bluetooth headset or phone (A2DP), for the ESP32-S31 port.
 //! - [`pad`]: the 5 series of the symmetric-stick pads (vendor 0x054C) over Bluetooth: its full input report put in
 //!   the USB form of its report 1, which [`pad::DESCRIPTOR`] declares and `kvm_core::pads` knows, and its output
 //!   report (the player light).
@@ -16,8 +17,11 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod avdtp;
 pub mod hci;
+pub mod hfp;
 pub mod hid;
 pub mod l2cap;
 pub mod pad;
+pub mod rfcomm;
 pub mod sdp;

@@ -76,9 +76,9 @@ pub struct Options {
     pub macos: bool,
 }
 
-/// The firmware files every package carries (`cargo xtask dist` makes them; `odkvmctl::firmware` finds them): the
-/// image for updates over a PC port, the Bluetooth module's that follow it (one per chip), and the two UF2s for the boot ROM's
-/// drive.
+/// The firmware files every package carries (`cargo xtask dist` makes them; `odkvmctl::firmware` finds them): the image
+/// for updates over a PC port, the Bluetooth module's that follow it (one per chip), and the two UF2s for the boot
+/// ROM's drive. Not the ESP32-S31 port's (`kvm-esp32s31.bin`): it is experimental, to be built from source.
 pub(crate) const FIRMWARE: [&str; 5] = [
     odkvmctl::firmware::UPDATE_BIN,
     odkvmctl::firmware::MODULE_BINS[0],

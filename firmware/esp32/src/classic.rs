@@ -1,8 +1,9 @@
-//! The ESP32's Bluetooth Classic host (software.md §4.13): gamepads that pair only over Classic (the 5 series of the
-//! symmetric-stick pads), in the same device slots as the LE devices (`devices::classic`), their reports to the
-//! RP2354B as an LE device's are.
+//! The Bluetooth Classic host of the ESP32 module and of the ESP32-S31 (software.md §4.13, §4.15): gamepads that pair
+//! only over Classic (the 5 series of the symmetric-stick pads), in the same device slots as the LE devices
+//! (`devices::classic`), their reports to the RP2354B as an LE device's are. With the feature `bt-audio` (the ESP32-S31
+//! port only) also headsets and phones, for their sound ([`sound`]).
 //!
-//! - **Its share of the controller:** [`crate::radio::Split`] hands it Classic's events and ACL data ([`take`]); it
+//! - **Its share of the controller:** [`crate::split::Split`] hands it Classic's events and ACL data ([`take`]); it
 //!   sends its commands and data through the same controller. It starts once the LE stack has set the controller up,
 //!   sets the event mask again with Classic's events added, and turns on Secure Simple Pairing, inquiry with extended
 //!   results, role switches, its class (a computer), its name, and page scan: a bonded pad reconnects by paging it.
@@ -30,14 +31,14 @@ use bt_hci::cmd::controller_baseband::SetEventMask;
 use bt_hci::cmd::le::LeReadBufferSize;
 use bt_hci::cmd::link_control::{
     AcceptConnectionRequest, AuthenticationRequested, Disconnect, Inquiry, InquiryCancel, IoCapabilityRequestReply,
-    LinkKeyRequestNegativeReply, LinkKeyRequestReply, RejectConnectionRequest, SetConnectionEncryption,
-    UserConfirmationRequestNegativeReply, UserConfirmationRequestReply,
+    LinkKeyRequestNegativeReply, LinkKeyRequestReply, RejectConnectionRequest, RemoteNameRequest,
+    SetConnectionEncryption, UserConfirmationRequestNegativeReply, UserConfirmationRequestReply,
 };
 use bt_hci::controller::Controller as _;
 use bt_hci::data::{AclBroadcastFlag, AclPacket, AclPacketBoundary};
 use bt_hci::param::{
-    AuthenticationRequirements, BdAddr as HciAddr, ConnHandle, DisconnectReason, EventMask, IoCapability,
-    OobDataPresent, RejectReason, Role,
+    AuthenticationRequirements, BdAddr as HciAddr, ClockOffset, ConnHandle, DisconnectReason, EventMask, IoCapability,
+    OobDataPresent, PageScanRepetitionMode, RejectReason, Role,
 };
 use embassy_futures::select::{Either4, select4};
 use embassy_sync::blocking_mutex::Mutex;
@@ -50,11 +51,15 @@ use kvm_classic::hci::{self, BdAddr, Event, Route};
 use kvm_classic::l2cap::{self, Commands, Happened, PSM_HID_CONTROL, PSM_HID_INTERRUPT, PSM_SDP, SIGNALING, Signaling};
 use kvm_classic::{hid, pad, sdp};
 use kvm_proto::ctrl::DevicePairing;
-use kvm_proto::link::bt::{ADDR_CLASSIC, NAME_MAX, device_flags};
+use kvm_proto::link::bt::{ADDR_CLASSIC, NAME_MAX, appearance, device_flags};
 
 use crate::devices::classic as slots;
 use crate::log;
-use crate::radio::Hci;
+use crate::split::Hci;
+
+#[cfg(feature = "bt-audio")]
+#[path = "sound.rs"]
+pub mod sound;
 
 /// Classic links at once: one per device slot, whatever the others hold (the controller's `bt_max_acl_conn`).
 const LINKS: usize = kvm_proto::link::bt::MAX_DEVICES;
@@ -78,9 +83,11 @@ const IN_FLIGHT: u8 = 4;
 const NONE: u16 = 0xFFFF;
 /// What the module's SDP server says of it (`kvm_classic::sdp`): the KVM's USB vendor and product (pid.codes,
 /// `kvm_core::presentation::KVM_VID`) and version.
-const SDP: sdp::Server = sdp::Server { vendor: 0x1209, product: 0x0001, version: 0x0100 };
-/// The biggest L2CAP frame the module sends: an SDP answer with its header.
-const FRAME: usize = 4 + sdp::MAX_RESPONSE;
+const SDP: sdp::Server =
+    sdp::Server { vendor: 0x1209, product: 0x0001, version: 0x0100, audio: cfg!(feature = "bt-audio") };
+const SDP_RESPONSE: usize = if cfg!(feature = "bt-audio") { sdp::MAX_RESPONSE_AUDIO } else { sdp::MAX_RESPONSE };
+/// The biggest L2CAP frame the module sends, but for sound: an SDP answer with its header.
+const FRAME: usize = 4 + SDP_RESPONSE;
 
 bt_hci::cmd! {
     /// Write Scan Enable: 2, page scan only (a bonded pad pages the module; nothing needs to find it).
@@ -189,13 +196,15 @@ static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static DROPPED: AtomicU32 = AtomicU32::new(0);
 static DROP_LOGGED: Mutex<CriticalSectionRawMutex, Cell<Option<Instant>>> = Mutex::new(Cell::new(None));
 /// Classic's connection handles, for [`take`] (which runs in the LE stack's reading).
-static HANDLES: Mutex<CriticalSectionRawMutex, Cell<[u16; LINKS]>> = Mutex::new(Cell::new([NONE; LINKS]));
+static HANDLES: Mutex<CriticalSectionRawMutex, Cell<[u16; HANDLE_ROOM]>> = Mutex::new(Cell::new([NONE; HANDLE_ROOM]));
+/// The links', and a voice link's.
+const HANDLE_ROOM: usize = LINKS + cfg!(feature = "bt-audio") as usize;
 
 pub fn ask(a: Ask) {
     let _ = ASK.try_send(a);
 }
 
-/// The LE stack has set the controller up (`radio::Split`).
+/// The LE stack has set the controller up (`split::Split`).
 pub fn le_ready() {
     LE_READY.signal(());
 }
@@ -293,6 +302,10 @@ pub fn take(p: &ControllerToHostPacket) -> bool {
             if let Some(Event::ConnectionComplete { status: 0, handle, link_type: 1, .. }) = hci::parse(code, e.data) {
                 set_handle(NONE, handle);
             }
+            #[cfg(feature = "bt-audio")]
+            if let Some(Event::VoiceComplete { status: 0, handle, .. }) = hci::parse(code, e.data) {
+                set_handle(NONE, handle);
+            }
             if let Some(Event::Disconnected { handle, .. }) = hci::parse(code, e.data)
                 && route == Route::Classic
             {
@@ -302,17 +315,35 @@ pub fn take(p: &ControllerToHostPacket) -> bool {
             route == Route::Classic
         }
         ControllerToHostPacket::Acl(a) => {
-            let h = a.handle().raw();
-            if !classic_handle(h) {
-                return false;
-            }
-            let start = !matches!(a.boundary_flag(), AclPacketBoundary::Continuing);
-            if !(start && keep_input(h, a.data())) {
-                queue(None, h, start, a.data());
-            }
-            true
+            take_acl(a.handle().raw(), !matches!(a.boundary_flag(), AclPacketBoundary::Continuing), a.data())
         }
         _ => false,
+    }
+}
+
+/// The same for ACL data of `handle`, however long.
+pub fn take_acl(handle: u16, start: bool, data: &[u8]) -> bool {
+    if !classic_handle(handle) {
+        return false;
+    }
+    #[cfg(feature = "bt-audio")]
+    if sound::take(handle, start, data) {
+        return true;
+    }
+    if !(start && keep_input(handle, data)) {
+        for (i, piece) in data.chunks(255).enumerate() {
+            queue(None, handle, start && i == 0, piece);
+        }
+    }
+    true
+}
+
+/// What a device of `class` is to the KVM (an appearance); 0: nothing it can use.
+fn appearance_of(class: u32) -> u16 {
+    match hci::appearance(class) {
+        #[cfg(feature = "bt-audio")]
+        0 => hci::sound_appearance(class),
+        a => a,
     }
 }
 
@@ -336,7 +367,7 @@ struct Link {
     /// Being paired (the module connected to it), or reconnected (it paged the module).
     pairing: bool,
     sig: Signaling,
-    rx: Vec<u8, 512>,
+    rx: Vec<u8, { if cfg!(feature = "bt-audio") { 4 + l2cap::MTU as usize } else { 512 } }>,
     encrypted: bool,
     ready: bool,
     /// When it connected, or encryption came on.
@@ -349,6 +380,18 @@ struct Link {
     opened: bool,
     out_seq: u8,
     in_flight: u8,
+    #[cfg(feature = "bt-audio")]
+    sound: Option<sound::Sound>,
+}
+
+impl Link {
+    /// A headset or a phone: it has no HID channels.
+    fn has_sound(&self) -> bool {
+        #[cfg(feature = "bt-audio")]
+        return self.sound.is_some();
+        #[cfg(not(feature = "bt-audio"))]
+        false
+    }
 }
 
 /// A device that answered an inquiry: what connecting to it needs, and what it said.
@@ -358,6 +401,11 @@ struct Seen {
     clock_offset: u16,
     class: u32,
     name: heapless::String<NAME_MAX>,
+}
+
+/// A pad answered an inquiry from `addr`.
+fn pad_seen(seen: &[Seen], addr: BdAddr) -> bool {
+    seen.iter().any(|s| s.addr == addr && hci::appearance(s.class) != 0)
 }
 
 struct Host {
@@ -374,6 +422,9 @@ struct Host {
     seen: Vec<Seen, 8>,
     /// ACL packets waiting for room in the controller: the handle and the packet.
     out: Deque<(u16, Vec<u8, FRAME>), 8>,
+    /// The longest ACL packet the controller takes.
+    #[cfg(feature = "bt-audio")]
+    acl_len: usize,
 }
 
 fn ok<T, E>(what: &str, r: Result<T, E>) -> bool {
@@ -416,7 +467,8 @@ impl Host {
             .enable_io_capability_response(true)
             .enable_user_confirmation_request(true)
             .enable_user_passkey_request(true)
-            .enable_simple_pairing_complete(true);
+            .enable_simple_pairing_complete(true)
+            .enable_synchronous_conn_complete(cfg!(feature = "bt-audio"));
         self.sync("event mask", SetEventMask::new(mask)).await;
         self.sync("simple pairing", WriteSimplePairingMode::new(1)).await;
         self.sync("inquiry mode", WriteInquiryMode::new(2)).await;
@@ -424,8 +476,13 @@ impl Host {
         // Major class computer (1), minor desktop (1).
         self.sync("class", WriteClassOfDevice::new([0x04, 0x01, 0x00])).await;
         let mut name = [0u8; 248];
+        #[cfg(not(feature = "bt-audio"))]
         name[..10].copy_from_slice(b"OpenDynKVM");
+        #[cfg(feature = "bt-audio")]
+        name[..sound::NAME.len()].copy_from_slice(sound::NAME);
         self.sync("name", WriteLocalName::new(name)).await;
+        #[cfg(feature = "bt-audio")]
+        self.sound_setup().await;
         if self.sync("page scan", WriteScanEnable::new(2)).await {
             log::line(format_args!("classic: up, page scan on"));
         }
@@ -438,6 +495,10 @@ impl Host {
             log::line(format_args!(
                 "classic: controller buffers: BR/EDR {n} of {len} bytes, LE {le_n} of {le_len} bytes"
             ));
+            #[cfg(feature = "bt-audio")]
+            {
+                self.acl_len = len as usize;
+            }
         }
     }
 
@@ -505,6 +566,27 @@ impl Host {
         }
     }
 
+    /// A device that answered an inquiry, or a phone that called: remembered, or brought up to date.
+    fn see(&mut self, addr: BdAddr, scan_mode: u8, clock_offset: u16, class: u32, name: Option<&str>) -> &Seen {
+        let i = match self.seen.iter().position(|s| s.addr == addr) {
+            Some(i) => i,
+            None => {
+                if self.seen.is_full() {
+                    self.seen.remove(0);
+                }
+                let s = Seen { addr, scan_mode, clock_offset, class, name: heapless::String::new() };
+                let _ = self.seen.push(s);
+                self.seen.len() - 1
+            }
+        };
+        let s = &mut self.seen[i];
+        (s.scan_mode, s.clock_offset, s.class) = (scan_mode, clock_offset, class);
+        if let Some(n) = name {
+            s.name = kvm_proto::ctrl::bt_device_name(n);
+        }
+        s
+    }
+
     fn fail(&mut self, why: &str) {
         let Some((addr, slot, _)) = self.pairing.take() else { return };
         log::line(format_args!("classic: pairing {:02x?} failed: {why}", wire(addr)));
@@ -517,6 +599,8 @@ impl Host {
             Ask::Scan(on) => {
                 self.looking = on;
                 self.next_inquiry = None;
+                #[cfg(feature = "bt-audio")]
+                self.discoverable(on).await;
                 if on {
                     self.seen.clear();
                     self.inquire().await;
@@ -540,6 +624,8 @@ impl Host {
                 }
                 self.looking = false;
                 self.next_inquiry = None;
+                #[cfg(feature = "bt-audio")]
+                self.discoverable(false).await;
                 let addr = bd(w);
                 self.pairing = Some((addr, slot, Instant::now() + PAIR_TIMEOUT));
                 slots::stage(DevicePairing::Connecting, Some(slot));
@@ -602,32 +688,27 @@ impl Host {
                 }
             }
             Event::Found { addr, class, rssi, name, scan_mode, clock_offset } => {
-                let appearance = hci::appearance(class);
-                if appearance == 0 {
+                let appearance = appearance_of(class);
+                // A computer plays to the KVM, and connects by itself (`phone_pairs`): nothing to find.
+                if appearance == 0 || appearance == appearance::COMPUTER {
                     return;
                 }
-                let i = match self.seen.iter().position(|s| s.addr == addr) {
-                    Some(i) => i,
-                    None => {
-                        if self.seen.is_full() {
-                            self.seen.remove(0);
-                        }
-                        let s = Seen { addr, scan_mode, clock_offset, class, name: heapless::String::new() };
-                        let _ = self.seen.push(s);
-                        self.seen.len() - 1
-                    }
-                };
-                let s = &mut self.seen[i];
-                (s.scan_mode, s.clock_offset, s.class) = (scan_mode, clock_offset, class);
-                if let Some(n) = name {
-                    s.name = kvm_proto::ctrl::bt_device_name(n);
-                }
+                let s = self.see(addr, scan_mode, clock_offset, class, name);
                 slots::found(wire(addr), rssi, appearance, &s.name);
             }
-            Event::ConnectionRequest { addr, link_type, .. } => {
+            Event::ConnectionRequest { addr, link_type, class } => {
                 let free = self.links.iter().any(Option::is_none);
                 let bonded = slots::bonded(wire(addr)).map(|(slot, _)| slot);
                 let target = self.pairing.filter(|p| p.0 == addr).map(|p| p.1);
+                #[cfg(feature = "bt-audio")]
+                let target = match target {
+                    None if bonded.is_none() && link_type == 1 && free && self.accepting.is_none() => {
+                        self.phone_pairs(addr, class).await
+                    }
+                    t => t,
+                };
+                #[cfg(not(feature = "bt-audio"))]
+                let _ = class;
                 match bonded.or(target) {
                     Some(slot) if link_type == 1 && free && self.accepting.is_none() => {
                         log::line(format_args!("device {}: pages the module, accepted", slot + 1));
@@ -665,13 +746,24 @@ impl Host {
                     }
                     return;
                 }
+                #[cfg(feature = "bt-audio")]
+                let sound = sound::Sound::new(match self.seen.iter().find(|s| s.addr == addr) {
+                    Some(s) if pairing.is_some() => appearance_of(s.class),
+                    _ => slots::appearance(slot),
+                });
+                #[cfg(feature = "bt-audio")]
+                let sig = if sound.is_some() { Signaling::with_audio() } else { Signaling::new() };
+                #[cfg(not(feature = "bt-audio"))]
+                let sig = Signaling::new();
+                // A phone that pairs by itself authenticates by itself: both at once would collide.
+                let by_itself = accepted.is_some() && cfg!(feature = "bt-audio") && !pad_seen(&self.seen, addr);
                 let Some(place) = self.links.iter_mut().find(|l| l.is_none()) else { return };
                 *place = Some(Link {
                     handle,
                     addr,
                     slot,
                     pairing: pairing.is_some(),
-                    sig: Signaling::new(),
+                    sig,
                     rx: Vec::new(),
                     encrypted: false,
                     ready: false,
@@ -682,15 +774,32 @@ impl Host {
                     in_flight: 0,
                     full_since: None,
                     full_logged: false,
+                    #[cfg(feature = "bt-audio")]
+                    sound,
                 });
                 slots::hold(slot);
                 slots::flags(slot, device_flags::CONNECTED, 0);
                 log::line(format_args!("device {}: connected over Classic", slot + 1));
                 if pairing.is_some() {
                     slots::stage(DevicePairing::Pairing, Some(slot));
+                    if by_itself {
+                        // Its name, for the bond.
+                        let c = RemoteNameRequest::new(
+                            HciAddr::new(addr),
+                            PageScanRepetitionMode::R1,
+                            0,
+                            ClockOffset::default(),
+                        );
+                        self.sync("name request", c).await;
+                        return;
+                    }
                     self.sync("authenticate", AuthenticationRequested::new(ConnHandle::new(handle))).await;
                 }
             }
+            #[cfg(feature = "bt-audio")]
+            Event::VoiceComplete { status, handle, addr, packet } => self.voice_up(addr, status, handle, packet),
+            #[cfg(feature = "bt-audio")]
+            Event::Disconnected { handle, .. } if self.voice_down(handle) => {}
             Event::Disconnected { handle, reason } => {
                 let Some(place) = self.links.iter_mut().find(|l| l.as_ref().is_some_and(|l| l.handle == handle)) else {
                     return;
@@ -703,6 +812,13 @@ impl Host {
                     slots::release(l.slot);
                 }
                 self.out.retain(|(h, _)| *h != handle);
+                #[cfg(feature = "bt-audio")]
+                self.sound_gone(handle, l.sound);
+            }
+            Event::RemoteName { status: 0, addr, name } => {
+                if let Some(s) = self.seen.iter_mut().find(|s| s.addr == addr) {
+                    s.name = kvm_proto::ctrl::bt_device_name(name);
+                }
             }
             Event::LinkKeyRequest { addr } => {
                 // A pairing goes without its old key: the device has none for this pairing either.
@@ -746,8 +862,14 @@ impl Host {
                     .seen
                     .iter()
                     .find(|s| s.addr == addr)
-                    .map_or((heapless::String::new(), 0x03C4), |s| (s.name.clone(), hci::appearance(s.class)));
-                let name = if name.is_empty() { "Gamepad" } else { name.as_str() };
+                    .map_or((heapless::String::new(), 0x03C4), |s| (s.name.clone(), appearance_of(s.class)));
+                let name = match appearance {
+                    _ if !name.is_empty() => name.as_str(),
+                    appearance::PHONE => "Phone",
+                    appearance::COMPUTER => "Computer",
+                    a if appearance::plays(a) => "Headset",
+                    _ => "Gamepad",
+                };
                 slots::bond(slot, wire(addr), key, kind == 5 || kind == 8, name, appearance);
                 log::line(format_args!("device {}: paired over Classic", slot + 1));
             }
@@ -778,7 +900,14 @@ impl Host {
                 l.encrypted = true;
                 l.since = Instant::now();
                 let (slot, pairing) = (l.slot, l.pairing);
+                #[cfg_attr(not(feature = "bt-audio"), allow(unused_variables))]
+                let has_sound = l.has_sound();
                 slots::flags(slot, device_flags::ENCRYPTED, 0);
+                #[cfg(feature = "bt-audio")]
+                if has_sound {
+                    self.sound_encrypted(handle);
+                    return;
+                }
                 if pairing {
                     slots::stage(DevicePairing::Reading, Some(slot));
                     self.open_channels(handle);
@@ -836,8 +965,8 @@ impl Host {
         }
         let slot = l.slot;
         // SDP, which a pad that reconnects asks first: answered on its channel.
-        if let Some(sdp) = l.sig.channel(PSM_SDP).filter(|c| c.local == cid).copied() {
-            let mut answer = [0u8; sdp::MAX_RESPONSE];
+        if let Some(sdp) = l.sig.by_local(cid).filter(|c| c.psm == PSM_SDP && c.incoming).copied() {
+            let mut answer = [0u8; SDP_RESPONSE];
             if let Some(n) = SDP.respond(payload, &mut answer) {
                 log::line(format_args!(
                     "device {}: SDP request {:#04x}, answer {:#04x} ({n} bytes)",
@@ -849,6 +978,15 @@ impl Host {
             }
             return;
         }
+        #[cfg(feature = "bt-audio")]
+        if self.sound_pdu(handle, cid, payload) {
+            return;
+        }
+        let Some(l) = self.link(handle) else { return };
+        // A phone gives no input, whatever it sends.
+        if l.has_sound() {
+            return;
+        }
         let interrupt = l.sig.channel(PSM_HID_INTERRUPT).filter(|c| c.open()).map(|c| c.local);
         if Some(cid) == interrupt
             && let Some(usb) = hid::input(payload).and_then(pad::input)
@@ -858,7 +996,14 @@ impl Host {
     }
 
     fn channels(&mut self, handle: u16, h: Happened) {
+        #[cfg(feature = "bt-audio")]
+        if self.sound_channel(handle, h) {
+            return;
+        }
         let Some(l) = self.link(handle) else { return };
+        if l.has_sound() {
+            return;
+        }
         let slot = l.slot;
         match h {
             // SDP's channel: nothing to do with the pad's readiness.
@@ -968,12 +1113,20 @@ impl Host {
             self.sync("authenticate", AuthenticationRequested::new(ConnHandle::new(h))).await;
         }
         if let Some(h) = open {
-            self.open_channels(h);
+            #[cfg(feature = "bt-audio")]
+            self.open_sound(h);
+            if self.link(h).is_some_and(|l| !l.has_sound()) {
+                self.open_channels(h);
+            }
         }
     }
 
     /// Something waits for time: a pairing, a link that isn't ready, the next inquiry.
     fn waiting(&self) -> bool {
+        #[cfg(feature = "bt-audio")]
+        if self.sound_waits() {
+            return true;
+        }
         self.pairing.is_some() || self.next_inquiry.is_some() || self.links.iter().flatten().any(|l| !l.ready)
     }
 }
@@ -991,11 +1144,16 @@ pub async fn run(hci: &'static Hci) {
         next_inquiry: None,
         seen: Vec::new(),
         out: Deque::new(),
+        #[cfg(feature = "bt-audio")]
+        acl_len: 0,
     };
     host.setup().await;
     loop {
         let waiting = host.waiting();
-        let tick = async { if waiting { Timer::after_millis(250).await } else { core::future::pending().await } };
+        let every = Duration::from_millis(250);
+        #[cfg(feature = "bt-audio")]
+        let every = if host.playing() { sound::PACE } else { every };
+        let tick = async { if waiting { Timer::after(every).await } else { core::future::pending().await } };
         match select4(RX.receive(), WAKE.wait(), ASK.receive(), tick).await {
             Either4::First(p) => match p.event {
                 Some(code) => host.event(code, &p.data).await,
@@ -1005,6 +1163,8 @@ pub async fn run(hci: &'static Hci) {
             Either4::Third(a) => host.ask(a).await,
             Either4::Fourth(()) => host.tick().await,
         }
+        #[cfg(feature = "bt-audio")]
+        host.play().await;
         host.flush().await;
     }
 }

@@ -3,6 +3,8 @@
 //! stack must not see Classic's connections (a Disconnection Complete of a handle it doesn't know is a warning to it,
 //! an ACL packet of one an error).
 
+use kvm_proto::link::bt::appearance;
+
 /// A BR/EDR address as HCI carries it: least significant byte first.
 pub type BdAddr = [u8; 6];
 
@@ -22,6 +24,7 @@ pub mod code {
     pub const LINK_KEY_REQUEST: u8 = 0x17;
     pub const LINK_KEY_NOTIFICATION: u8 = 0x18;
     pub const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
+    pub const SYNCHRONOUS_CONNECTION_COMPLETE: u8 = 0x2C;
     pub const EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
     pub const ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
     pub const IO_CAPABILITY_REQUEST: u8 = 0x31;
@@ -125,6 +128,13 @@ pub enum Event<'a> {
         handle: u16,
         addr: BdAddr,
         link_type: u8,
+    },
+    /// A voice link (SCO or eSCO) next to a link; `packet`: the bytes in each of its packets.
+    VoiceComplete {
+        status: u8,
+        handle: u16,
+        addr: BdAddr,
+        packet: u16,
     },
     Disconnected {
         handle: u16,
@@ -256,6 +266,12 @@ pub fn parse(c: u8, d: &[u8]) -> Option<Event<'_>> {
             addr: addr(d, 3)?,
             link_type: *d.get(9)?,
         },
+        code::SYNCHRONOUS_CONNECTION_COMPLETE => Event::VoiceComplete {
+            status: *d.first()?,
+            handle: u16_at(d, 1)? & 0x0FFF,
+            addr: addr(d, 3)?,
+            packet: u16_at(d, 14)?,
+        },
         code::DISCONNECTION_COMPLETE => Event::Disconnected { handle: u16_at(d, 1)? & 0x0FFF, reason: *d.get(3)? },
         code::AUTHENTICATION_COMPLETE => {
             Event::AuthenticationComplete { status: *d.first()?, handle: u16_at(d, 1)? & 0x0FFF }
@@ -303,6 +319,20 @@ pub fn appearance(class: u32) -> u16 {
     }
 }
 
+/// The same for what has sound for the KVM or takes it: headsets, speakers, phones and computers (most tablets say they
+/// are one); 0 for anything else.
+pub fn sound_appearance(class: u32) -> u16 {
+    match ((class >> 8) & 0x1F, (class >> 2) & 0x3F) {
+        (1, _) => appearance::COMPUTER,
+        (2, _) => appearance::PHONE,
+        (4, 1 | 2) => appearance::HEADSET,
+        (4, 6) => appearance::HEADPHONES,
+        // Loudspeaker, portable audio, car audio, HiFi.
+        (4, 5 | 7 | 8 | 10) => appearance::SPEAKER,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +373,9 @@ mod tests {
         d.extend_from_slice(&[1, 0, 0x40, 0x05, 0x00, 0, 0, 0xB0]);
         let Some(Event::Found { class, rssi, name, .. }) = parse(code::INQUIRY_RESULT_WITH_RSSI, &d) else { panic!() };
         assert_eq!((class, rssi, name, appearance(class)), (0x000540, -80, None, 0x03C1));
+        // Headphones, a phone, a computer; a pad has no sound for the KVM.
+        let sound = [0x240418, 0x5A020C, 0x10010C, 0x002508].map(sound_appearance);
+        assert_eq!(sound, [appearance::HEADPHONES, appearance::PHONE, appearance::COMPUTER, 0]);
     }
 
     #[test]
@@ -366,6 +399,14 @@ mod tests {
         assert_eq!(
             parse(code::CONNECTION_COMPLETE, &d),
             Some(Event::ConnectionComplete { status: 0, handle: 0x80, addr: PAD, link_type: 1 })
+        );
+        // eSCO, 12 slots apart, 60 bytes each way, transparent.
+        let mut d = std::vec![0, 0x81, 0x01];
+        d.extend_from_slice(&PAD);
+        d.extend_from_slice(&[2, 12, 2, 60, 0, 60, 0, 3]);
+        assert_eq!(
+            parse(code::SYNCHRONOUS_CONNECTION_COMPLETE, &d),
+            Some(Event::VoiceComplete { status: 0, handle: 0x181, addr: PAD, packet: 60 })
         );
         let mut d = std::vec![0];
         d.extend_from_slice(&PAD);

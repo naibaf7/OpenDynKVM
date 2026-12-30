@@ -13,12 +13,16 @@ use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer, with_timeout};
 use heapless::Vec;
+use kvm_proto::descset::MIC_EP;
 use kvm_proto::link::LinkMsg;
 use kvm_proto::link::msg::{CTRL_REQUEST_CHUNK, Dev, SET_REPORT_MAX, UsbState, fragments};
-use kvm_usbdev::Cmd;
+use kvm_usbdev::{Cmd, Volume};
 
 use crate::link;
 use crate::otg::Port;
+
+/// The PC on this controller started to record: EP5 IN is the microphone's from here on.
+pub static MIC_ON: [Signal<CriticalSectionRawMutex, ()>; 2] = [const { Signal::new() }; 2];
 
 const FORWARD_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -74,6 +78,26 @@ pub fn port(d: Dev) -> Port {
         Dev::Hs => Port::Hs,
         Dev::Fs => Port::Fs,
     }
+}
+
+/// The volume each PC set for its sound card ([`pack`]); bit [`RECORDING`]: it records.
+static VOLUME: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+const RECORDING: u32 = 1 << 17;
+
+fn pack(v: Volume) -> u32 {
+    v.volume as u16 as u32 | (v.muted as u32) << 16
+}
+
+/// Tells the RP2354B (again: it may have restarted).
+pub fn send_volume(d: Dev) {
+    let v = VOLUME[d as usize].load(Ordering::Relaxed);
+    let _ = link::try_send(&LinkMsg::Volume {
+        dev: d,
+        muted: v & 1 << 16 != 0,
+        volume: v as u16 as i16,
+        recording: v & RECORDING != 0,
+    });
 }
 
 pub static STATUS_DIRTY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -167,6 +191,27 @@ impl kvm_usbdev::Host for Host {
     fn state_changed(&mut self, state: UsbState) {
         USB_STATE[self.dev as usize].store(state as u8, Ordering::Relaxed);
         STATUS_DIRTY.signal(());
+    }
+
+    fn isochronous(&mut self, ep: u8, on: bool) {
+        port(self.dev).set_isochronous(ep.into(), on);
+        if on && ep == 0x80 | MIC_EP {
+            MIC_ON[self.dev as usize].signal(());
+        }
+    }
+
+    fn volume_changed(&mut self, v: Volume) {
+        // Only this device's core writes it.
+        let a = &VOLUME[self.dev as usize];
+        a.store(pack(v) | a.load(Ordering::Relaxed) & RECORDING, Ordering::Relaxed);
+        send_volume(self.dev);
+    }
+
+    fn recording_changed(&mut self, recording: bool) {
+        let a = &VOLUME[self.dev as usize];
+        let v = a.load(Ordering::Relaxed) & !RECORDING;
+        a.store(if recording { v | RECORDING } else { v }, Ordering::Relaxed);
+        send_volume(self.dev);
     }
 
     fn wake_enabled_changed(&mut self, enabled: bool) {

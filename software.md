@@ -8,6 +8,7 @@ C/C++ is the fallback for two specific parts, each with a decision gate (§11).
 | Component | Runs on | Language / main crates | Notes |
 |---|---|---|---|
 | [`firmware/rp2354`](firmware/rp2354) | RP2354B | Rust, `embassy-rp` 0.10, `embassy-usb-host` 0.1 | Own driver for the RP2350's **native** USB host controller (§4.2). |
+| [`firmware/esp32s31`](firmware/esp32s31) | ESP32-S31, an experimental port | Rust, `esp-hal` 1.3, `esp-rtos` 0.5, `esp-radio` 1.0 (release candidate), `embassy-usb-synopsys-otg` 0.5, `trouble-host` 0.8 | The RP2354B's and the Bluetooth module's work on one chip, with `firmware/common` (§4.15). |
 | [`firmware/at32f405`](firmware/at32f405) | 2 × AT32F405 | Rust, `at32f4xx-pac` 0.4, `embassy-executor`, `embassy-usb-synopsys-otg` 0.4 | The OTGHS core is a dwc2; the AT32-specific parts are clocks, PHY power-up and the SPI slave. |
 | [`firmware/esp32c3`](firmware/esp32c3) | an ESP32-C3 board on a front port (a dongle, §4.13) | Rust, `esp-hal` 1.2, `esp-rtos` 0.4, `esp-radio` 1.0 (beta), `trouble-host` 0.8 | Bluetooth LE keyboard and mouse towards up to four hosts (§4.13). |
 | [`firmware/esp32`](firmware/esp32) | the ESP32-MINI-1 module on 0.21.0 (when fitted), or an ESP32 board on a front port | Rust (Xtensa toolchain), the ESP32-C3 firmware's modules, `kvm-classic`, a patched `esp-radio` | The same, dual mode: Bluetooth Classic gamepads too (§4.13, "The ESP32 module"). |
@@ -49,12 +50,18 @@ crates/
                            the flash store (§4.8)
   kvm-map/                Vial protocol, keymap and keymap engine (§4.11); parts adapted from RMK
   kvm-usbdev/              USB device core that serves a descriptor set (generic over embassy-usb-driver)
+  kvm-audio/               DAC Share, the sound output: USB sound card setup, clocks, resampling, mixing
+  kvm-leaudio/             LE Audio's profiles as a state machine, for the ESP32-S31 port (§4.15)
+  lc3/                     LE Audio's codec: a copy of lc3-rs 0.2.0 that needs no operating system (Apache-2.0 only)
   kvm-usbhost/             USB host enumeration of a LINK device (generic over embassy-usb-driver's host traits)
 firmware/
-  rp2354/                  RP2354B image (own Cargo workspace, target thumbv8m.main-none-eabihf)
+  common/                  what the RP2354B's firmware and the ESP32-S31 port share (§4.15)
+  rp2354/                  the RP2354B's image (own Cargo workspace, target thumbv8m.main-none-eabihf)
+  esp32s31/                the ESP32-S31 port (own Cargo workspace, target riscv32imafc-unknown-none-elf)
   at32f405/                AT32F405 image (own Cargo workspace, target thumbv7em-none-eabihf)
   at32-box/                the Type A / B switch boxes' AT32F405 image (shares clocks, OTG and time with at32f405)
   esp32c3/                 Bluetooth module image (own Cargo workspace, target riscv32imc-unknown-none-elf)
+  esp32/                   the same for the ESP32-MINI-1 (Xtensa toolchain), from the ESP32-C3's modules
 software/
   odkvmctl/                  CLI + GUI, device simulator, DDC/CI, udev rule, installers
 xtask/                     `cargo xtask dist`: both firmwares, flash images, UF2 files, partition table (§10)
@@ -87,7 +94,9 @@ fixed-size frame. Variable-length frames (§6.1) would win back about 15 µs if 
 
 ### 4.1 Tasks
 
-| Core | Task (`firmware/rp2354/src/`) | Job |
+Most of these are in `firmware/common/src/`, which the ESP32-S31 port runs too (§4.15).
+
+| Core | Task (`firmware/rp2354/src/`, `firmware/common/src/`) | Job |
 |---|---|---|
 | 0 | `host::hub_task` | Root port (Hub-0 only), hub events, hands each front port's device to its port task |
 | 0 | `host::port_task` ×3 | Read the descriptors, let the engine pick the mode (§4.3), run the interrupt pipes, execute the engine's device requests |
@@ -97,12 +106,14 @@ fixed-size frame. Variable-length frames (§6.1) would win back about 15 µs if 
 | 0 | `storage::run`, `system::ticker`, `system::reboots` | Changed config and keymap items to flash (§4.8); engine timers and link error counts; reboots |
 | 0 | `update::run` | The A/B update writer and the `explicit_buy` of a new image (§4.9) |
 | 0 | `selftest::run` | The boot-time self-test (§4.10) |
+| 0 | `audio::run` | The sound output of DAC Share: one isochronous packet to the USB sound card every frame. On an interrupt executor (`SWI_IRQ_0`, lowest interrupt priority), above every other task here; it never calls the engine |
 | 0 | `uartlog::run` | Plain-text event log on `DBG_TX` (§4.10) |
 | 1 | `link1`, `link2` | SPI0/SPI1 master with DMA, one per AT32F405; frame exchange and ARQ (§6). Each owns its AT32F405's NRST/BOOT0 and its PC hub's reset, and reprograms the chip when needed (§4.9) |
 
 - **The engine** (`kvm_core::Engine`, §4.4–4.5) is a plain struct behind a thread-mode mutex. It is about 180 KB (measured on the PC, 2026-11-19), so
-  its static is initialised at compile time (`Engine::empty()` is `const`) and `start()` fills it in at boot: built on
-  the stack and moved, it took two copies, a 259 KB frame of the 286 KB of stack. Core-0 tasks call it
+  it is built where it stays, field by field (`Engine::place`, `kvm_proto::place`), on first use, and `start()` fills it
+  in: built on the stack and moved, it took two copies, a 259 KB frame. As a static's initial value it was 267 KB of the
+  image, 96 % zeros. Core-0 tasks call it
   and route the outputs it returns (`kvm.rs`); it never awaits, so each call is a few microseconds.
 - **Cross-core queues** between the engine side and the links are `embassy_sync` channels on the RP2350's hardware
   spinlock. Core 1 runs nothing but the links, so a slow descriptor fetch on core 0 never delays a frame.
@@ -128,15 +139,21 @@ in host mode (RP2350 datasheet §12.7).
   until `main` drives both high. A failed enumeration pulses `HUB0_RST` low for 10 ms, then retries (`host::hub_task`).
 - **Control (and the rare bulk) transfers** use EPX, the controller's single software-scheduled endpoint, one packet per
   transaction: SETUP, each data packet, then the status packet (the TinyUSB `hcd_rp2040` approach, simpler than
-  double-buffered multi-packet transactions). EPX is shared by every control pipe, so the driver serializes transfers
-  with an async mutex. Hardware NAK retries are bounded with the pipe's timeout; an abandoned transaction is stopped
-  with `SIE_CTRL.STOP_TRANS`.
+  double-buffered multi-packet transactions). EPX is shared by every control pipe: one async
+  mutex is held for a control transfer, another for each of its transactions, so that a sound packet fits in between.
+  Hardware NAK retries are bounded with the pipe's timeout; an abandoned transaction is stopped with
+  `SIE_CTRL.STOP_TRANS`.
 - **The Bluetooth module as a board on a front port** (§4.13): its bulk endpoints are polled by interrupt slots, every
   millisecond (a device answers IN and OUT tokens the same whatever the host's schedule), so that EPX carries control
   transfers only. A slot read that gives up leaves the slot armed for the next; an OUT packet not taken in time is
   taken back (`RpPipe::out_within`). Bulk over EPX, one transaction at a time with `NAK_POLL.STOP_EPX_ON_NAK`, was
   tried first: on the first dongle (2026-11-14) control transfers failed after it (the DTR/RTS that restart the chip),
   and writes broke off in the middle of programming.
+- **Isochronous packets** (`iso_out`, `iso_in`; the sound card) go over EPX too, with a buffer of
+  256 bytes at 0x600. Playback uses `SIE_CTRL.SOF_SYNC`: the controller sends the packet right after the next SOF. The
+  card's clock feedback is read straight after, in the same frame. Then EPX is free for about 0.6 ms. A device that NAKs
+  a control transfer holds EPX meanwhile, which can cost sound packets (counted, `odkvmctl sound`). **Unverified on
+  hardware**, also whether the interrupt slots are polled while a packet waits for its SOF.
 - **Known limitation:** `SIE_STATUS` error flags are global, so an error on a hardware-polled interrupt slot (e.g. a
   device just unplugged) can fail a concurrent EPX transfer. Enumeration retries absorb it; RP2350's per-endpoint
   `EP_RX_ERROR`/`EP_TX_ERROR` registers could separate them if M1 shows it matters.
@@ -185,7 +202,7 @@ the host software (`Snapshot::has_pc`, `Snapshot::panel_pcs`) leave PC3 and PC4 
 lists, targets, LED colours, hop mappings and monitor inputs. `SetActive` to a PC the board doesn't have answers
 `NoDevice`. The diagnostics' `Board` item says which board the firmware took this one for (§8.4).
 
-**The middle ports** (`kvm_core::middle`, `firmware/rp2354/src/middle.rs`; §5.5 for the AT32F405's side). The
+**The middle ports** (`kvm_core::middle`, `firmware/common/src/middle.rs`; §5.5 for the AT32F405's side). The
 TUSB320's attach state and the AT32F405's findings drive a small state machine per port: a PC (a bus reset), a
 charger, a LINK switch box, or a foreign device, which the port leaves alone (it keeps its 5 V while the KVM sources
 it, since the TUSB320 switches VBUS). A box is mastered by the AT32F405 and its reports reach the engine as
@@ -445,7 +462,9 @@ items in a **log-structured key-value store**
 
 ### 4.9 Firmware update and AT32F405 programming
 
-**Flash layout** (`firmware/rp2354/src/flash.rs`; `cargo xtask dist` writes the partition table):
+This is the RP2354B's; the ESP32-S31 port differs in its flash and its rollback (§4.15).
+
+**Flash layout** (`kvm_proto::rpimage::layout`; `cargo xtask dist` writes the partition table):
 
 | Offset | Size | Use |
 |---|---|---|
@@ -464,14 +483,14 @@ items in a **log-structured key-value store**
   `kvm-first.uf2`, and an update over a PC port never crosses 0.1.51 (`image::check_layout`). The old data partition's
   17 sectors are the last 17 of the new one, so its store is meant to mount there (not tried on a board yet). What
   lives *inside* the data partition is the firmware's own and may change with any update (items carry versions).
-- The image is 597 KB of the 896 KB (2026-11-21, 0.1.51: with the AT32F405's 42 KB, without the module's; until 0.1.50
-  it carried the module's too, compressed, and took 946 KB of 984 KB).
+- The image is 572 KB of the 896 KB (2026-12-26, with the AT32F405's 71 KB, without the module's). `xtask` refuses one
+  over 720 KB: a large static with a single non-zero byte is in the image whole, which once took 267 KB unnoticed.
 
 **RP2354B update** (`update.rs`; RP2350 datasheet §5.1.16–5.1.17):
 1. `odkvmctl update kvm-rp2354.bin` (or the `.uf2`, or the app's Firmware page) checks that the file is an RP2350 Arm
-   image built for this KVM's board, and sends it with `FwBegin` / `FwData` / `FwCommit`. The image says which board
+   image built for this KVM's chip, and sends it with `FwBegin` / `FwData` / `FwCommit`. The image says which board
    in its `FwId` (`kvm-proto::rpimage`: firmware version and hardware major version, DEVELOPMENT.md "Versions"); an image
-   for another hardware major version, or without an `FwId`, is refused before anything is sent.
+   for another chip's boards, or without an `FwId`, is refused before anything is sent.
 2. The firmware writes it into the partition that did not boot, all sectors but the first as they arrive, each read
    back. While a sector is written the engine answers `FwData` with Busy and `odkvmctl` retries.
 3. After `FwCommit` the CRC-32 is checked, and the image's IMAGE_DEF gets the *try before you buy* (TBYB) flag. The
@@ -522,7 +541,7 @@ interface (2e8a:000f; RP2350 datasheet §5.5–5.6).
 
 **AT32F405 programming** (`link.rs`, `at32isp.rs`):
 - The RP2354B image embeds the AT32F405 image (`build.rs`, from the AT32F405's release ELF), whose version sits behind
-  a marker in the image (`FW_ID`). When an AT32F405's `Hello` reports another version, or it says nothing within 3 s
+  a marker in the image (`FW_ID`). When an AT32F405's `Hello` reports another version or link protocol, or it says nothing within 3 s
   of boot (blank or incompatible), its link loop reprograms it, as often as the limits below allow:
   1. hold the PC hub in reset (`HUBn_RST`, shared open drain with the AT32F405's PB1), so the PC never sees the ROM's
      own DFU device (analysis.md finding 11);
@@ -785,7 +804,7 @@ saved: after a power loss the KVM finds the running PC again from the PCs' state
 - **Not done yet:** the AT32F405s keep running at 144 MHz in standby (about 35 mA each) and the RP2354B at full
   speed. Lowering their clocks touches the SPI link, the OTGHS low-power entry (Artery's errata) and the time base,
   and is left until it can be measured on a board.
-- `Output::Power(PowerPlan)` carries the plan to the firmware (`firmware/rp2354/src/power.rs`); the LEDs read it through
+- `Output::Power(PowerPlan)` carries the plan to the firmware (`firmware/common/src/power.rs`); the LEDs read it through
   `led_inputs`. Tested in `standby.rs` and the engine tests (auto-select, standby and the key, wakeup).
 
 ### 4.13 Bluetooth hosts and devices (`bt.rs`, `espisp.rs`, `kvm-core::bt`, `firmware/esp32`, `firmware/esp32c3`)
@@ -835,7 +854,7 @@ The RP2354B side runs on core 0 (`bt::run`); core 1 keeps to the AT32F405 links.
 | 0x6C | RP → BT | `DeviceOutput`: a device's output report (a keyboard's LEDs), report ID, data |
 | 0x6D | RP → BT | `EraseAll`: forget every host and device, write empty records into both flash sectors of each, drop the stack's keys, and restart |
 | 0x70 | BT → RP | `Output`: a host's keyboard LEDs |
-| 0x71 | BT → RP | `Host`: a slot's flags (bonded, connected, encrypted, subscribed), interval, latency, address, RSSI |
+| 0x71 | BT → RP | `Host`: a slot's flags (bonded, connected, encrypted, subscribed, control session; the ESP32-S31 port also: sound, plays, records), interval, latency, address, RSSI |
 | 0x72 | BT → RP | `Event`: pairing open / closed, passkey wanted, paired, pairing failed, bond lost, settings held in RAM; looking for devices open / closed, how far a device's pairing got, the passkey to type on it, a device's bond lost |
 | 0x73 | BT → RP | `DeviceInput`: a device's input report as it came, its report ID (0: its map has none), data |
 | 0x74 | BT → RP | `Device`: a device slot's flags (bonded, connected, encrypted, ready), RSSI, battery, appearance, address, its map's length and CRC-32, its name |
@@ -1203,8 +1222,9 @@ port).
 Classic host as well: for gamepads that pair only over Classic (the 5 series of the symmetric-stick pads). The module
 can be either chip, and the RP2354B's side is the same for both: the link, its messages, the device slots.
 - **Firmware:** `firmware/esp32` builds the ESP32-C3 firmware's modules (`#[path]`: the hosts, the LE devices, the
-  bonds, the link, the log, the stall watchdog), their few chip-specific parts chosen by `target_arch`, plus its own
-  `main.rs`, `radio.rs` and `classic.rs`. It needs the Xtensa toolchain (espup) and a copy of esp-radio
+  bonds, the link, the log, the stall watchdog), their few chip-specific parts chosen by `target_arch` and those for
+  Classic by the feature `classic`, plus its own `main.rs`, `radio.rs`, `split.rs` and `classic.rs` (the last two are
+  the ESP32-S31 port's as well, §4.15). It needs the Xtensa toolchain (espup) and a copy of esp-radio
   (`firmware/esp32/esp-radio`, its changes marked "OpenDynKVM:"): upstream starts the ESP32's controller for LE only,
   the copy in dual mode (four Classic ACL links, no audio ones, whose memory esp-hal's linker script already keeps out
   of the firmware's), and it gives four ROM routines the controller library calls and esp-rom-sys's ROM script lacks
@@ -1215,10 +1235,10 @@ can be either chip, and the RP2354B's side is the same for both: the link, its m
   heap while it lasts. Built without frame pointers: with them the Xtensa backend moved the stack pointer 4 bytes to
   pass a call's arguments, and 16-aligned values (the LE stack's keys) were copied to the wrong place.
 - **The link, either place:** the ESP32 has no USB of its own, so on a front port it is a board whose USB-to-UART
-  bridge (a CP210x: 10C4:EA60) is on its UART0, and on a board (to come) its UART0 is wired to the RP2354B. It listens
-  at 3 Mbaud (the board's) and at 1 Mbaud (`BRIDGE_BAUD`: the CP2104 goes to 2 Mbaud) in turn, a quarter second each,
-  and keeps the speed the first valid frame came at. Its `Hello` says its chip, and that it is a Classic host
-  (`hello_flags`); a module whose `Hello` says no chip runs the ESP32-C3's firmware from before.
+  bridge (a CP210x: 10C4:EA60) is on its UART0, and on the KVM's board (from 0.19.0 on) its UART0 is wired to the
+  RP2354B. It listens at 3 Mbaud (the board's) and at 1 Mbaud (`BRIDGE_BAUD`: the CP2104 goes to 2 Mbaud) in turn, a
+  quarter second each, and keeps the speed the first valid frame came at. Its `Hello` says its chip, and that it is a
+  Classic host (`hello_flags`); a module whose `Hello` says no chip runs the ESP32-C3's firmware from before.
 - **A bridge dongle** (`dongle.rs`, `DongleKind::Cp210x`): vendor requests set the bridge's UART on, 8N1, its speed
   (the link's, the ROM's 115 200, the transfer's 921 600) and DTR/RTS, which drive the board's EN and GPIO0 through
   the usual two transistors: esptool's classic reset into the ROM, RTS alone out of it. The bridge stays on USB while
@@ -1234,7 +1254,7 @@ can be either chip, and the RP2354B's side is the same for both: the link, its m
   (`Done::ResetIt`: RTS, or EN). **On a board** its GPIO0 must be on the RP2354B's TX line as the ESP32-C3's IO9 is,
   and its EN on GPIO9.
 - **Classic** (`classic.rs`, with `kvm-classic`'s tested pieces): it shares the controller with trouble-host through
-  `radio::Split`, which takes Classic's events, its links' ACL data and its share of Number of Completed Packets out of
+  `split::Split`, which takes Classic's events, its links' ACL data and its share of Number of Completed Packets out of
   what the LE stack reads (`kvm_classic::hci::route_event`; a link's handle is Classic's from its Connection Complete to
   its Disconnection Complete), and sends its commands through the same controller. Once the LE stack has set the
   controller up it adds Classic's events to the event mask, turns on Secure Simple Pairing, extended inquiry results,
@@ -1251,8 +1271,9 @@ can be either chip, and the RP2354B's side is the same for both: the link, its m
   pad's profile to a Bluetooth device as to one on a port (`kvm_core::pads`): the buttons in the standard order, the
   right stick and the triggers moved, the touch pad.
 
-**On hardware:** not yet (2026-11-24): the ESP32 firmware, the RP2354B's bridge dongle and both chips' ROM handling
-are built and their logic tested on the PC (`kvm-classic`: HCI events, L2CAP signaling, the pad's reports and
+**On hardware:** the PS5 controller works over Classic with the ESP32 module's firmware
+([qualified_hardware.md](qualified_hardware.md)). Not yet: the module on the KVM's own board, as no 0.21.0 has run. The
+logic is also tested on the PC (`kvm-classic`: HCI events, L2CAP signaling, the pad's reports and
 descriptor through the KVM's HID parser; `kvm-core`: a bridge found as a dongle, the pad's reports through the engine).
 
 ### 4.14 Screen hop (`kvm-core::hop`)
@@ -1423,6 +1444,99 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   at most 160 bytes (`config::ARRANGEMENT_ITEM_MAX`), the config item at most 344 of `config::ITEM_MAX` 576. The
   arithmetic is single-precision float (the RP2354B's FPU); no `libm`.
 
+### 4.15 One code base for several boards; the ESP32-S31 port (`firmware/common`, `firmware/esp32s31`)
+
+| Hardware | Main chip | Image | How the firmware knows it |
+|---|---|---|---|
+| 0.12.0 | RP2354B | `kvm-rp2354.bin` | no straps for the middle ports |
+| 0.21.0 | RP2354B | `kvm-rp2354.bin` | GPIO0 pulled down, the I2C bus pulled up |
+| 1.0.0 (to come) | RP2354B | `kvm-rp2354.bin` | the same, and a 10 kΩ pull-up on `DBG_TX` (GPIO36), which the board must get |
+| 2.x (experimental) | ESP32-S31 | `kvm-esp32s31.bin` | its own image |
+
+The ESP32-S31 port is an experiment: one chip that does the work of the RP2354B and of the Bluetooth module, with the
+same AT32F405s. **It builds, but has never run on a chip.** Releases don't include it; `cargo xtask dist` builds it
+from source.
+
+**What is where:**
+- **`firmware/common/src/`**: everything that isn't about the chip: the port manager, the links and the AT32F405s'
+  programming, the update writer, storage, power, user interface, self-test, sound output, start-up. Each image
+  includes these files as its own modules (`#[path]`), so they use the chip's drivers without a layer of traits in
+  between.
+- **`src/chip/`** in each image: what they use of the chip: GPIO, SPI and I2C, ADC, LEDs, flash, the update slots,
+  resets.
+- **`src/main.rs`** in each image: the pins. `usbh.rs`: the USB host driver. `module.rs`: the way to the Bluetooth
+  firmware (RP2354B: a UART, and the module's programming; ESP32-S31: two queues).
+- **Bluetooth**: `ble.rs`, `bonds.rs` and `devices.rs` of `firmware/esp32c3` are used by all three Bluetooth
+  firmwares: the ESP32-C3's, the ESP32's and the ESP32-S31's (`firmware/esp32s31/bt`). The Classic host (`classic.rs`,
+  `split.rs` of `firmware/esp32`) is the ESP32's and the ESP32-S31's.
+
+**The ESP32-S31's two main cores** (its third, low-power core isn't used):
+
+| Core | Priority | Work | Otherwise on |
+|---|---|---|---|
+| 0 | thread | the engine, USB host, update, storage, power, user interface | RP2354B core 0 |
+| 0 | interrupt 2 | the sound output | RP2354B core 0, interrupt executor |
+| 1 | interrupt 3 | both AT32F405 links | RP2354B core 1 |
+| 1 | thread | Bluetooth | the module |
+
+**What is different on the ESP32-S31:**
+- **Hub-0 runs at full speed** (`HCFG.FSLSS`), as on the RP2354B: the driver has no split transactions, which full- and
+  low-speed devices need behind a high-speed hub.
+- **USB channels:** the controller has 16, each good for any transfer (the RP2354B: 15 polled slots, and one more that
+  control transfers and sound share). They go to whoever needs one (`kvm_core::channels`): one is always left for
+  control transfers, a second one runs only on a spare channel, and a sound card takes one to three (sound, its clock,
+  its microphone) while it is the sound output. So 15 interrupt endpoints work at once, as on the RP2354B, Hub-0's own
+  among them, and 12 to 14 with a sound card. One more is refused and logged. A sound card that finds too few goes
+  without its microphone, or waits (`SoundState::NoRoom`: the app says so) and starts once another device is unplugged.
+- **Bluetooth Classic** (feature `classic` of `firmware/esp32s31/bt`): the ESP32 module's Classic host, for the same
+  gamepads (§4.13), on esp-radio's own dual mode (its feature `bredr`; the ESP32's firmware has a patched esp-radio for
+  it). Four Classic links, one per device slot. It added about 360 KB to the image.
+- **Bluetooth sound** (feature `bt-audio`, only here): `firmware/esp32/src/sound.rs` is a part
+  of the Classic host. A headset gets the mix and a phone or computer plays into it (A2DP with SBC); `calls.rs`
+  adds the headset's microphone (Hands-Free Profile, mSBC over a voice link).
+  - **Shared parts:** the protocols are `kvm-classic`'s (`avdtp`, `sdp`, `rfcomm`, `hfp`), the codecs `kvm-audio`'s
+    (feature `bluetooth`: `sbc`, `voice`), all tested on a PC. `kvm_audio::wireless::Wireless` is all that Bluetooth and
+    the mix (`firmware/common/src/audio.rs`) share: three rings, and who is there and wants what.
+  - **Data:** a phone's packets are up to 1,021 bytes, more than bt-hci's buffer, so `split.rs` takes Classic's data out
+    below it (`Tap`). Voice packets end there too: each one that comes is answered with one.
+  - **The microphone** is asked for only while the PC that hears it records (`LinkMsg::Volume`, §6), as it stops the
+    music: suspend the stream, agree on the codec, open the voice link; back 2 s after the recording ends.
+  - **Driver:** `firmware/esp32s31/esp-radio` is esp-radio 1.0.0-rc.0 with one voice link (its changes marked
+    "OpenDynKVM:"); upstream has none on this chip.
+- **LE Audio** (feature `le-audio`, a prototype, only here): the mix to a headset or a pair of
+  earbuds, and their microphone.
+  - **Shared parts:** `kvm-leaudio` has the profiles as a state machine without radio or time, tested on a PC against
+    simulated devices; `kvm_audio::le` the codec (`crates/lc3`). `firmware/esp32c3/src/leaudio.rs` does what the state
+    machine asks for, and `devices.rs` finds and pairs the devices like any other.
+  - **Extended advertising, scanning and connecting** replace the legacy commands everywhere with this feature: such
+    devices only advertise that way, and a controller refuses a mix of the two. The Bluetooth module's firmwares keep
+    the legacy ones.
+  - **Data:** the streams' packets and events are taken out below the LE stack (`split.rs`), as Classic's are.
+  - **A host's sound**: `hostsound.rs` adds the services of an LE Audio device to `ble.rs`'s GATT server
+    and hands what a host writes there to `kvm_leaudio::server`, one state machine a host slot. The bond keeps whether
+    the host uses them (bit 6 of its notification settings). `kvm_audio::wireless` decides who has the mix's one
+    wireless input, LE Audio or Classic: the newest.
+  - **Driver:** the same copy of esp-radio, its feature `iso`: up to two streams to a headset and two of a host, with ESP-IDF's own flow control (it
+    asks for free buffers; the controller reports no completed packets).
+  - The image is 2269 KB with everything, of a slot's 4,096.
+- **Memory:** the engine (§4.1), the USB host's probe buffers, the sound's rings, the LE stack's tables and Bluetooth's
+  codecs are in the 8 MB PSRAM; stacks, the other buffers and a 128 KB heap for Bluetooth (LC3 takes 16 KB of it) are in
+  the chip's own RAM. An interrupt runs on the stack of what it interrupts, so core 1's
+  stacks (Bluetooth's 40 KB, the controller's task's 12 KB) hold the links' too. By the compiler's frame sizes
+  (`-Zemit-stack-sizes`, direct calls only) the deepest path takes 33 KB of core 0's 55 KB, a device plugged in, and
+  32 KB on core 1, making the GATT server. The log says what the heap holds 10 s after the start.
+- **Flash** (16 MB, `kvm_proto::s31image::layout`, `partitions.csv`): bootloader at 0x2000, partition table at 0x8000,
+  OTA data at 0x9000, two slots of 4 MB, the settings (the same store, §4.8), the Bluetooth bonds in the last 16 KB. A
+  write or an erase stops both cores: about 45 ms for a sector, in which the links and Bluetooth wait.
+- **Update:** the same steps as in §4.9 with the key press, then ESP-IDF's OTA data in place of the boot ROM's *try
+  before you buy*. The new image marks itself as on trial and starts a 17 s watchdog. If it isn't kept by then, its
+  next start marks it as failed and the old one comes back. An image that dies before it gets there isn't caught.
+- **No module image:** Bluetooth is part of the KVM's image. A Bluetooth stall or *erase all bonds* restarts the whole
+  KVM, not only a module.
+- **Recovery** is over the chip's USB Serial/JTAG port with `espflash`, not a drive to copy a file onto.
+
+**Not there:** an ESP32-C3 or ESP32 board on a front port isn't taken as a Bluetooth module; the KVM has its own.
+
 ## 5. AT32F405 firmware
 
 ### 5.1 Clocks and pins
@@ -1463,11 +1577,14 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
 
 - There are two cores, one per controller, serving the same descriptor set: OTGHS1 behind the PC hub, and OTGFS1 on
   the middle rear port while that is a device (§5.5). Each core's messages on the link carry its device (`Dev`).
-- At boot each core allocates **EP1–EP7 IN and EP1–EP7 OUT** as interrupt endpoints with a 64-byte max packet size,
-  once. Both controllers have exactly 7 + 7 plus EP0, and every endpoint a PC can see on this device is an interrupt endpoint
-  (HID and XInput). A new descriptor set therefore never re-creates the driver: the core soft-disconnects
+- At boot each core allocates **EP1–EP7 IN and EP1–EP7 OUT** once, as interrupt endpoints with a 64-byte max packet
+  size. **EP3 OUT** (196 bytes) and **EP5 IN** (98 bytes) have room for sound, and turn isochronous when the PC selects the
+  sound card's or the microphone's stream (`Host::isochronous`); with those off, mirrors use them. Both controllers have
+  exactly 7 + 7 plus EP0, and every other endpoint a PC can see on this device is an interrupt endpoint (HID and XInput). A new descriptor set therefore never re-creates the driver: the core soft-disconnects
   (`DCTL.SDIS` for 50 ms, through the firmware's `Host::soft_connect`; the driver's own `Bus::enable/disable` are no-ops),
-  swaps the set and reconnects. FIFO use is about 300 of the 1024 words on OTGHS1, 286 of the 320 on OTGFS1.
+  swaps the set and reconnects. FIFO use is 328 words of 1024 on OTGHS1, and
+  319 of 320 on OTGFS1, whose receive FIFO is 9 words smaller for it: 182, where the manual asks for 130
+  (RM v2.02 §21.5.2.1).
 - Until the first descriptor set arrives, the core never polls the bus, so the controller stays uninitialised and off
   the PC's hub.
 - **Serves the descriptor set verbatim:** device, configuration, string, BOS, HID report and Microsoft OS descriptors. It
@@ -1480,6 +1597,15 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   is NAKed until the reply arrives (timeout 500 ms → STALL). The RP2354B forwards it to the real device if this PC is
   active, or answers from its cache if not (design.md §4).
 - Standard requests, remote wakeup and endpoint halt are handled locally.
+- **The sound card** (interface flag `AUDIO`): alternate setting 1 of its stream switches EP3 OUT on; mute and volume
+  (−60 to 0 dB) are answered here and reported to the RP2354B. The `sound` task hands each packet on at once. An
+  isochronous endpoint takes packets only in odd or only in even (micro)frames. At full speed the task sets it for the next
+  frame after each packet; at high speed the packets come 8 microframes apart, so it keeps the setting that works, and
+  tries the other while no packet comes. **Unverified on hardware.**
+- **The microphone**: alternate setting 1 of its stream switches EP5 IN on. The link's interrupt handler puts the samples
+  into a buffer, and the `microphone` task sends 47, 48 or 49 of them every millisecond, or silence. Odd and even as
+  above. The driver would move an unsent packet to the other kind of microframe at every interrupt, so the handlers clear
+  the flag it goes by (`no_end_of_frame`). **Unverified on hardware.**
 
 ### 5.3 SPI slave link
 
@@ -1565,8 +1691,12 @@ The first byte is the type.
 
 | Type | Direction | Message | Body |
 |---|---|---|---|
-Protocol version 2 (`kvm_proto::link::PROTOCOL_VERSION`): every message about a USB device names it, `Dev` 0 =
+Protocol version 4 (`kvm_proto::link::PROTOCOL_VERSION`): every message about a USB device names it, `Dev` 0 =
 OTGHS1, 1 = OTGFS1 (§5.2). Reports keep the device in the type byte, so that a 64-byte report still fits.
+
+**Sound** (DAC Share) is not numbered, acknowledged or sent again: a lost piece is a click, a late one would hold up the
+reports behind it. It takes the frames nothing else needs, and at least every third, so a report waits for one piece at
+most. One PC's sound is 3 frames per ms, about 12 % of a link *(calculated)*.
 
 | Type | Direction | Message | Body |
 |---|---|---|---|
@@ -1578,6 +1708,8 @@ OTGHS1, 1 = OTGFS1 (§5.2). Reports keep the device in the type byte, so that a 
 | 0x31 | RP → AT | `CtrlReply` | dev, tag, status (ok / stall), IN data stage (fragmented) |
 | 0x32 | AT → RP | `SetReport` | dev, interface, report type, report ID, data (on `LOCAL_HID` interfaces) |
 | 0x33 | AT → RP | `ProtocolChanged` | dev, interface, 0 = boot / 1 = report |
+| 0x34 / 0x35 | both | `Audio` of OTGHS1 / OTGFS1 | AT → RP the PC's sound: up to 16 frames of 48 kHz, 16-bit stereo; RP → AT the microphone: 32 samples, mono; in a frame with flag `AUDIO` (bit 5) and without `DATA` |
+| 0x36 | AT → RP | `Volume` | dev, muted, the PC's volume in 1/256 dB (i16), whether the PC records from the microphone |
 | 0x40 | RP → AT | `Command` | dev, then attach, detach, remote wakeup, hub-reset pulse, request status (the last two ignore dev) |
 | 0x41 | RP → AT | `PortMode` | the middle port's mode (§5.5), sink gate held |
 | 0x50 | AT → RP | `Status` | §5.4 |
@@ -1597,7 +1729,9 @@ OTGHS1, 1 = OTGFS1 (§5.2). Reports keep the device in the type byte, so that a 
 | 3 | KVM control (vendor page 0xFF4B, 64-byte in/out) | EP4 IN + EP4 OUT | always |
 | 4 | Vial (raw HID, page 0xFF60, 32-byte reports; requests as SET_REPORT) | EP7 IN | `vial` on, or auto while an IN endpoint is spare (§4.11) |
 | 4/5… | The virtual gamepad as an XInput controller (class 0xFF/0x5D/0x01, compatible ID `XUSB10`, §4.11) | EP6 IN + EP6 OUT | `gamepad xinput` |
-| 4/5… | Mirrored interfaces of the front-port devices | EP5–EP7 IN (less Vial's EP7 and XInput's EP6), then EP1–EP3 IN while 0–2 are left out; EP5–EP7 (less XInput's EP6), then EP1–EP3 OUT | Mirrored / identity |
+| 4/5… | Mirrored interfaces of the front-port devices | EP5–EP7 IN (less Vial's EP7, XInput's EP6 and the microphone's EP5), then EP1–EP3 IN while 0–2 are left out; EP5–EP7 (less XInput's EP6), then EP1–EP3 OUT (less the sound card's EP3) | Mirrored / identity |
+| next two | Sound card: USB Audio Class 1, 48 kHz, 16-bit stereo output with volume and mute | EP3 OUT, 196 bytes every ms | `sound-card` on |
+| last two | Microphone: USB Audio Class 1, 48 kHz, 16-bit mono, asynchronous | EP5 IN, up to 98 bytes every ms | `mic-route` not `off` |
 
 - Keys go out through **either** interface 0 or interface 2, never both: interface 0 when the PC has selected the boot
   protocol (BIOS), interface 2 otherwise. The OS merges both into one keyboard, so nothing doubles.
@@ -1676,7 +1810,7 @@ yet); events use request id 0.
 
 | Request | Response |
 |---|---|
-| 0x01 `GetInfo` | protocol version (16), firmware versions (RP2354B, AT32F405 ×2), hardware version (u32, packed like the firmware's: 0.21.0 on a board with four rear PCs, 0.19.0 on one with the Aux 1 port, else 0.12.0, §4.3), serial, capability bits (`BLUETOOTH` when the module answers, `AUX1` on a board with the Aux 1 port); then the Bluetooth module's firmware version |
+| 0x01 `GetInfo` | protocol version (22), firmware versions (RP2354B, AT32F405 ×2), hardware version (u32, packed like the firmware's: 0.21.0 on a board with four rear PCs, 0.19.0 on one with the Aux 1 port, else 0.12.0, §4.3), serial, capability bits (`BLUETOOTH` when the module answers, `AUX1` on a board with the Aux 1 port); then the Bluetooth module's firmware version |
 | 0x02 `GetStatus` | active PC, **which PC is asking**, link state of each PC, power source, advertised current, budget, lock bits, uptime, link errors, self-test bits 0–15 (§4.10); then the Bluetooth host that gets input, the hosts ready and bonded (bit masks), seconds of pairing left, the host waiting for a passkey, the module's state, and self-test bits 16–31; then screen hop's state (off, on, or what it needs) and the pointer's place in the arrangement (two i16); then the supply judged from its measured 5 V (unknown, good, sags, low), its voltage now and lowest in the last minute, and what the front devices declare (§4.7); then the Bluetooth devices bonded and ready (bit masks), seconds of looking for devices left, how many found, how far pairing a device got, and the passkey to type on it |
 | 0x03 `GetPort` | state, mode setting and effective mode, where its input goes now (a host, or none), Auto reason, VID:PID, speed, interface classes, report rate, faults |
 | 0x04 `GetPortString` | manufacturer or product string of a port's device (UTF-8, ≤ 58 bytes) |
@@ -1686,11 +1820,11 @@ yet); events use request id 0.
 | 0x0E `LearnHotkey` | start (1) or stop (0) learning a hotkey (§4.5); start answers `NotActive` from the inactive PC, `Busy` while another PC's session runs |
 | 0x0F `GetDiag` | page n of the diagnostics (§8.4): page, page count, up to 9 items of id, grade, value |
 | 0x10–0x13 `FwBegin` / `FwData` / `FwCommit` / `FwStatus` | §4.9 |
-| 0x14 `GetBtHost` | a Bluetooth host slot (1–4): flags, interval, latency, RSSI, address (§4.13) |
+| 0x14 `GetBtHost` | a Bluetooth host slot (1–4): flags (on the ESP32-S31 port also whether it can play its sound here, plays, and hears the microphone, over LE Audio or a Classic connection of its own), interval, latency, RSSI, address (§4.13) |
 | 0x15 `BtPair` / 0x16 `BtForget` / 0x17 `BtPasskey` | open or close pairing; forget a slot (0xFF = all); the passkey a pairing host shows |
 | 0x18 `PointerAt` | where the asking PC's cursor is, in its own pixels (two i16), for screen hop's cursor sync (§4.14); `NotActive` from the service port |
 | 0x19 `PlaceCursor` | the asking PC's host software places its cursor (0 off, 1 the screens its mapping reaches only relatively, 2 all) for `PLACE_LEASE_MS` from now, screen hop's "Placed by the PC" (§4.14); `NotActive` from the service port |
-| 0x1A `GetBtDevice` | a Bluetooth device slot (1–4): flags, RSSI, battery, appearance, address, name (§4.13) |
+| 0x1A `GetBtDevice` | a Bluetooth device slot (1–4): flags (bit 5: it is only a host's sound connection, which the programs show with the host), RSSI, battery, appearance, address, name (§4.13) |
 | 0x1B `BtScan` / 0x1C `GetBtFound` | look for devices to pair for 60 s, or stop (host pairing closes); entry n of the devices found (address, RSSI, appearance, name), none past the last |
 | 0x1D `BtPairDevice` / 0x1E `BtForgetDevice` | pair the device found at an address into a free slot (`Busy` while one pairs); forget a slot (0xFF = all) |
 | 0x1F `GetDeviceMap` | a device, the index of its HID interface, an offset: up to 48 bytes of that interface's report descriptor (a Bluetooth device's report map, index 0), the interface's number, how many HID interfaces it has, and the length (0: none) |
@@ -1711,6 +1845,8 @@ yet); events use request id 0.
 | 0x37 `GetBox` | entry n of the LINK devices on the KVM's chains (a middle port, a front port): where (port, hop), UID, kind, firmware, hardware revision, whether it speaks this protocol, and a video switch's input, inputs with HPD, monitor and EDID; none past the last |
 | 0x38 `BoxSelect` / 0x39 `BoxIdentify` | a box by its entry: put its video switch on input n now, or on none, retraining as its settings say, until the next switch (`Locked` where switching from software isn't allowed); blink its LED for n seconds |
 | 0x3A `GetBaseLayer` / 0x3B `SetBaseLayer` | a device and its base layer (0: none, 1–7); kept with the device's identity (§4.11), `NoDevice` while nothing is there, `Set` is a configuration change |
+| 0x3C `GetSound` | the sound output: state (no card, starting, playing, failed, Class 2 only, no 48 kHz / 16-bit stereo), port, has a microphone, the card's clock against the KVM's (ppm), packets sent, missed, failed, the PCs playing (bits), pauses and breaks of their sound, pieces of it lost, the host that hears the microphone (0xFF: none); then Bluetooth's part (bits: a phone connected, playing; a headset connected, playing, its microphone in use) |
+| 0x3D `SoundTest` | play a 1 kHz tone at −20 dB on the sound card for n seconds (0 stops); `NoDevice` without a card |
 | 0x28 `GetCalibration` / 0x29 `SetCalibration` | a device and its gamepad axis 0–9: minimum, centre, maximum (i16) and deadzone (256ths); kept with the device's identity, `Set` is a configuration change |
 
 | Event | Body |
@@ -1778,6 +1914,12 @@ yet); events use request id 0.
 | 0x0110–0x0117 | the keymap profile 0–7 uses: 0 none (default, the short path), n + 1 keymap n (§4.11) |
 | 0x0118–0x011F | profile 0–7's fallback keymap, for a host that can't take the gamepad: 0 none (default, the profile's own), n + 1 keymap n |
 | 0x0120–0x0127 | switch box settings slot 0–7, for a box on the KVM's chains: its UID (12 bytes; all zero = free), the host of video input A, B, C (0 none, as the screen slots' hosts), retrain the link on a switch; a box without a slot gets A = PC1, B = PC2, C = PC3, retrain on (link-protocol.md §12) |
+| 0x0130 | sound-card: the PCs get a sound card that plays on the KVM's sound output (default off; a change reconnects the KVM to the PCs) |
+| 0x0131 | sound-master: the volume of everything (u8: 0–100 %, bit 7 muted; default 50) |
+| 0x0132 | mic-route: who hears the DAC's microphone: 0 off (default, the PCs have none), 1 the active PC, 2–5 PC1–PC4 (a change from or to off reconnects the KVM to the PCs) |
+| 0x0133 | mic-volume: its volume, as sound-master (default 100) |
+| 0x0134–0x0137 | sound-volume-pc1 … pc4: each PC's volume in the mix, the same way (default 100) |
+| 0x0138 | sound-volume-phone: a Bluetooth phone's, the same way (the ESP32-S31 port only, §4.15) |
 
 0x0030–0x003E are the active profile's modes and routings: the config item (§4.8) doesn't keep them, the profiles'
 are there.
@@ -1889,6 +2031,9 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     on asks the KVM and waits for its key (`Client::allow_software`);
   - `odkvmctl backup [--folder <folder>]`, `odkvmctl restore [<file>]`: backups of the KVM's settings (below);
   - `odkvmctl diag`: the diagnostics, graded (§8.4);
+  - `odkvmctl sound`, `odkvmctl sound test [<seconds>]`: DAC Share, that is the USB sound card on
+    a front port and the PCs playing on it, and a test tone; the mix is `odkvmctl config set sound-card on`,
+    `sound-master 50`, `sound-volume-pc1 "80 muted"`, `sound-volume-phone`, `mic-route off|active|pc1|pc2|pc3|pc4`, `mic-volume 80`;
   - `odkvmctl identify [<seconds>]`, `odkvmctl update [<file or folder>] [--module]` (default: the firmware shipped
     with the program; over a PC port to the KVM that answers there, the RP2354B's and then, once the KVM is back and
     its module asks for it, the module's; otherwise onto a board in its bootloader on the recovery port, §4.9 "Recovery
@@ -2265,17 +2410,17 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
 ## 10. Build and test
 
 **Toolchain:** rustup's stable Rust (1.99 at the time of writing) with the targets `thumbv8m.main-none-eabihf`,
-`thumbv7em-none-eabihf`, `riscv32imc-unknown-none-elf` (the Bluetooth module) and, for Windows builds from Linux,
-`x86_64-pc-windows-gnu` (MinGW-w64 linker). The module's flash image needs `espflash` (`cargo install espflash`).
-The macOS app builds on a Mac (`aarch64-apple-darwin`, `x86_64-apple-darwin`; hidapi's C needs Apple's SDK); from Linux
-the host software is checked for macOS with `cargo clippy -p odkvmctl --target aarch64-apple-darwin --bins`, with
-`CC_aarch64_apple_darwin` set to a script that only writes the empty object its `-o` (or `-Fo`) names: nothing links.
-The same for `x86_64-apple-darwin` (`CC_x86_64_apple_darwin`) checks the Intel Macs' DDC/CI path, which the Apple
-silicon build leaves out. On GitHub, the workflows *macOS*, *Windows* and *Linux*
-(`.github/workflows/`, each started by hand: Actions → Run workflow) run `cargo test` and a release build of the host
-software on that system, the binaries kept as the run's artifact (on the Mac universal binaries of both Apple targets).
-*macOS* with *release* ticked also builds the `.dmg` and adds it to the draft release of that commit (`cargo xtask
-release --upload`, §9).
+`thumbv7em-none-eabihf`, `riscv32imc-unknown-none-elf` (the Bluetooth module), `riscv32imafc-unknown-none-elf` (the
+ESP32-S31) and, for Windows builds from Linux, `x86_64-pc-windows-gnu` (MinGW-w64 linker). The module's and the
+ESP32-S31's flash images need `espflash` (`cargo install espflash`, 4.7 or later). The macOS app builds on a Mac
+(`aarch64-apple-darwin`, `x86_64-apple-darwin`; hidapi's C needs Apple's SDK); from Linux the host software is checked
+for macOS with `cargo clippy -p odkvmctl --target aarch64-apple-darwin --bins`, with `CC_aarch64_apple_darwin` set to a
+script that only writes the empty object its `-o` (or `-Fo`) names: nothing links. The same for `x86_64-apple-darwin`
+(`CC_x86_64_apple_darwin`) checks the Intel Macs' DDC/CI path, which the Apple silicon build leaves out. On GitHub, the
+workflows *macOS*, *Windows* and *Linux* (`.github/workflows/`, each started by hand: Actions → Run workflow) run `cargo
+test` and a release build of the host software on that system, the binaries kept as the run's artifact (on the Mac
+universal binaries of both Apple targets). *macOS* with *release* ticked also builds the `.dmg` and adds it to the draft
+release of that commit (`cargo xtask release --upload`, §9).
 - Each firmware directory pins its target in `.cargo/config.toml` and lists it in `rust-toolchain.toml`.
 - A distribution `rustc` without these targets (Fedora's, for example) won't build the firmware: put `~/.cargo/bin`
   first in `PATH`, or call `~/.cargo/bin/cargo`.
@@ -2283,24 +2428,27 @@ release --upload`, §9).
 
 ```sh
 cargo test                                             # shared crates + odkvmctl + xtask
-cargo xtask dist                                       # all three firmwares → dist/ (below; needs espflash)
+cargo xtask dist                                       # all firmwares → dist/ (below; needs espflash)
 cargo xtask package                                    # installers for odkvmctl / opendyn-kvm → dist/ (§9)
 cargo run -p odkvmctl --bin odkvmctl -- --sim status   # CLI against the simulator
 cargo run -p odkvmctl --bin opendyn-kvm -- --sim       # GUI against the simulator
 cargo build -p odkvmctl --release --target x86_64-pc-windows-gnu
 cargo xtask package --macos                            # on a Mac: OpenDynKVM-<version>.dmg → dist/ (§9)
 (cd firmware/rp2354 && cargo build --release)          # flash: probe-rs (`cargo run`), or picotool over PC4 (0.12.0: PWR/SERVICE)
+(cd firmware/esp32s31 && cargo build --release)        # the ESP32-S31 port, experimental (§4.15)
 (cd firmware/at32f405 && cargo build --release)        # flash: probe-rs over SWD, or DFU (§4.9)
 ```
 
 `cargo xtask dist` builds the AT32F405 firmware and the Bluetooth module's, then the RP2354B firmware with the
-AT32F405's embedded and the module image's SHA-256, and writes to `dist/`:
+AT32F405's embedded and the module image's SHA-256, then the ESP32-S31 port with the AT32F405's, and writes to `dist/`:
 
 | File | Use |
 |---|---|
 | `kvm-first.uf2` | blank board, or one with the partition table from before 0.1.51: copy onto the `RP2350` drive (PC4; 0.12.0: PWR/SERVICE); partition table + firmware in partition A, B's start erased |
 | `kvm-rp2354.uf2` | board with the partition table: the ROM writes it into the partition that is not running |
 | `kvm-rp2354.bin` | `odkvmctl update` |
+| `kvm-esp32s31.bin` | `odkvmctl update` on the ESP32-S31 port (experimental, in no package or release) |
+| `kvm-first-esp32s31.bin` | the same port on a blank chip, its flash from offset 0: `espflash write-bin 0x0` |
 | `kvm-module-esp32c3.bin`, `kvm-module-esp32.bin` | the Bluetooth module's firmware for each chip as the host software streams it (`kvm_proto::modimage`); `odkvmctl update` sends the module's after `kvm-rp2354.bin` |
 | `kvm-at32f405.bin` | AT32F405 flash image for DFU or SWD (normally the RP2354B programs the AT32F405s itself) |
 | `kvm-esp32c3.bin`, `kvm-esp32.bin` | the Bluetooth module's flash from offset 0 (on the bench: `espflash write-bin 0x0`) |

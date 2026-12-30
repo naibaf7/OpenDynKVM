@@ -11,6 +11,7 @@ stays here after it is fixed, because 0.12.0 boards stay in use and the workarou
 | [E2](#e2-the-service-port-needs-svc_sel-held-high-by-hand) | The service port needs SVC_SEL held high by hand: R510 (100k) loses to the RP2350's pad pull-down | 0.12.0 | Firmware updates over a PC port; for the boot ROM, bridge R510 or fit 10k | 0.21.0 |
 | [E3](#e3-the-side-leds-shine-into-the-board) | The five side LEDs shine into the board, not out of the front edge | 0.12.0 | None (the light still shows, dimmer, around the parts) | 0.21.0 |
 | [E4](#e4-vbus-spikes-on-pc1-and-pc2-can-exceed-the-lm66200s-rating) | Hot-plug spikes on PC1 / PC2 VBUS can exceed the LM66200's 6 V absolute maximum | 0.12.0 | Prefer USB-C to USB-C cables to the PCs; no firmware workaround | 0.21.0 |
+| [E5](#e5-the-video-receptacles-shell-legs-are-drilled-round-not-slotted) | Switch boxes: the video receptacles' shell legs get round holes in place of slots, so the receptacles cannot be inserted | Type B box 0.2.0 | JLC trims the legs and places the receptacle as SMD, or it is fitted by hand | 0.2.1 (both boxes; Type A was never ordered as 0.2.0) |
 
 ## E1: D+/D− crossed between the RP2354B and Hub-0
 
@@ -298,3 +299,42 @@ yet seen on a board.
   switches in 100 µs only once the falling input is 0–600 mV below the other, and could swap two near-equal PCs back
   and forth on their own cable drop.  The result is PC1 > PC3 > PC2 > PC4 (design.md §6).
 - **PC3 and PC4 also source** a switch box through a TPS259472A eFuse, whose output is rated 21–28 V.
+
+## E5: The video receptacles' shell legs are drilled round, not slotted
+
+**Affects:** the Type B switch box 0.2.0 (J401-J404, DP receptacle C7527520).  Found on 2026-12-24 when JLC reported
+that the receptacle's legs are larger than the holes and could not insert it.  The Type A box's HDMI receptacle
+(C5151728) had the same fault but was fixed before that board was ordered.  Both boxes are 0.2.1 with the fix.
+
+### What is wrong
+
+`tools/gen_footprints.py` gave each shell leg an oval pad and a drill size with two dimensions, but never set the drill
+*shape*.  Without `PAD_DRILL_SHAPE_OBLONG`, KiCad writes `(drill 0.6 2.2)` in place of `(drill oval 0.6 2.2)` and
+drills a round hole of the smaller size.  The exported drill file of the ordered Type B board has 12 slots (the three
+USB-C receptacles', which come from a copied footprint) and 16 round 0.6 mm holes where the DP legs need 0.6 x 2.2 mm
+and 0.6 x 1.7 mm slots.  On Type A the HDMI legs got 16 round 0.8 mm holes in place of slots - and EasyEDA's slots for that part
+(0.8 x 2.6 mm and 0.8 x 1.6 mm on 1.4 mm lands) are themselves 0.1 mm smaller than the maker's drawing (XFCN
+HDMI-A-19F-S-D, 2025-11-19: 0.90 x 2.70 mm and 0.90 x 1.70 mm on 1.50 x 3.30 / 1.50 x 2.30 mm lands, for a 0.50 mm
+shell).  The DP receptacle's EasyEDA layout is its datasheet's (0.60 x 2.20 / 1.70 mm slots on 1.20 mm lands).  DRC cannot see this: a round hole inside an oval pad breaks no rule.
+
+### Workaround
+
+Have JLC cut the four shell legs flush with the connector's underside and place it as an SMD part (the 1.40 mm
+locating peg still has its own hole), then hand-solder the leg stubs to their oval pads.  Or leave J401-J404 unfitted
+and do the same by hand.  The legs are GND and mechanical only, so nothing is lost electrically; the latch force of a
+plug then goes into the signal pads, so plug gently.
+
+### Fix in 0.2.1
+
+`gen_footprints.py` sets the oblong drill shape when a hole's two sizes differ, and grows the HDMI receptacle's slots
+and lands to its datasheet (`SHELL_GROW`).  `gen_pcb.py --board NAME --drills` copies each through-hole pad's library
+drill and land onto a routed board, refreshes our own footprints' courtyards and refills the zones, without touching
+the routing; it changed exactly the 16 leg pads on each box (and the four HDMI courtyards, 0.05 mm wider a side).  Both boards' drill files now have 28 slots.  `gen_pcb.py --version` then put V0.2.1 on the silkscreen, and nothing else.  Measured after the
+change: the nearest copper of another net is 1.14 mm from a slot edge (Type A; 2.38 mm on Type B) and the nearest
+other hole 0.92 mm (a via), against the 0.25 mm hole-clearance and hole-to-hole rules; DRC
+finds no clearance, hole or annular-ring violation, and `check_copper.py` prints the same as before the change.
+
+### What catches it now
+
+Count the slots in the exported drill file (`G85` lines in `*-PTH.drl`) against the slotted pads on the board.
+

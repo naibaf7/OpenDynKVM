@@ -3,38 +3,67 @@
 //!
 //! Core 0 runs everything that talks to the engine; core 1 runs only the two link loops, which have the tightest
 //! timing.
+//!
+//! One image for 0.12.0, 0.21.0 and 1.0.0. Here: the RP2354B's pins and peripherals. What the boards share is in
+//! `firmware/common`, with [`chip`] between the two; the ESP32-S31 port runs the same (`firmware/esp32s31`).
 #![no_std]
 #![no_main]
 
-mod at32isp;
-mod board;
-mod bt;
-mod diag;
+mod chip;
 mod dongle;
 mod espisp;
-mod flash;
-mod host;
-mod kvm;
-mod link;
-mod middle;
 mod modstream;
-mod power;
-mod selftest;
-mod storage;
-mod system;
-mod uartlog;
-mod ui;
-mod update;
+mod module;
+mod straps;
 mod usbh;
 
+// The firmware all boards share (`firmware/common`).
+#[path = "../../common/src/at32isp.rs"]
+mod at32isp;
+#[path = "../../common/src/audio.rs"]
+mod audio;
+#[path = "../../common/src/board.rs"]
+mod board;
+#[path = "../../common/src/bt.rs"]
+mod bt;
+#[path = "../../common/src/diag.rs"]
+mod diag;
+#[path = "../../common/src/flash.rs"]
+mod flash;
+#[path = "../../common/src/host.rs"]
+mod host;
+#[path = "../../common/src/kvm.rs"]
+mod kvm;
+#[path = "../../common/src/link.rs"]
+mod link;
+#[path = "../../common/src/middle.rs"]
+mod middle;
+#[path = "../../common/src/power.rs"]
+mod power;
+#[path = "../../common/src/selftest.rs"]
+mod selftest;
+#[path = "../../common/src/start.rs"]
+mod start;
+#[path = "../../common/src/storage.rs"]
+mod storage;
+#[path = "../../common/src/system.rs"]
+mod system;
+#[path = "../../common/src/uartlog.rs"]
+mod uartlog;
+#[path = "../../common/src/ui.rs"]
+mod ui;
+#[path = "../../common/src/update.rs"]
+mod update;
+
 use defmt::{info, unwrap};
-use embassy_executor::{Executor, Spawner};
+use embassy_executor::{Executor, InterruptExecutor, Spawner};
 use embassy_rp::adc::{self, Adc};
 use embassy_rp::block::{self, Architecture, Block, Security};
 use embassy_rp::flash::Flash;
 use embassy_rp::gpio::{Flex, Input, Level, Output, Pull};
 use embassy_rp::i2c::{self, I2c};
 use embassy_rp::interrupt;
+use embassy_rp::interrupt::{InterruptExt, Priority};
 use embassy_rp::multicore::{Stack, spawn_core1};
 use embassy_rp::peripherals::{I2C0, PIO0, SPI0, SPI1, UART0};
 use embassy_rp::pio::{self, Pio};
@@ -42,7 +71,7 @@ use embassy_rp::pio_programs::ws2812::{PioWs2812, PioWs2812Program};
 use embassy_rp::spi::{self, Spi};
 use embassy_rp::uart::{self, BufferedUart, UartTx};
 use embassy_rp::{bind_interrupts, dma, pac};
-use kvm_proto::ctrl::{Info, Port, caps, selftest as st};
+use kvm_proto::ctrl::selftest as st;
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
 
@@ -84,6 +113,16 @@ bind_interrupts!(struct Irqs {
 #[interrupt]
 fn USBCTRL_IRQ() {
     usbh::on_interrupt();
+}
+
+/// The sound output's: it has a packet to send every millisecond, whatever the other tasks are at. Below every other
+/// interrupt.
+static EXECUTOR_AUDIO: InterruptExecutor = InterruptExecutor::new();
+
+#[interrupt]
+unsafe fn SWI_IRQ_0() {
+    // SAFETY: only this handler calls it.
+    unsafe { EXECUTOR_AUDIO.on_interrupt() }
 }
 
 /// DVDD comes from the external TLV73311, so the on-chip regulator goes high-impedance (design.md §6). Its
@@ -148,11 +187,8 @@ async fn main(spawner: Spawner) {
     let mut esp_boot = Flex::new(p.PIN_28.reborrow());
     esp_boot.set_high();
     esp_boot.set_as_output();
-    diag::note_reset_cause();
+    chip::diag::note_reset_cause();
     info!("OpenDynKVM RP2354B firmware {=u32:#x}", FW_VERSION);
-    let mut uart_cfg = uart::Config::default();
-    uart_cfg.baudrate = uartlog::BAUD;
-    spawner.spawn(unwrap!(uartlog::run(UartTx::new(p.UART1, p.PIN_36, p.DMA_CH5, Irqs, uart_cfg))));
     // Which board (scratch/4USB_firmware_plan.md §2). Nothing whose meaning differs between the boards is driven
     // before this: until GPIO0 and GPIO1 are set below, a 0.21.0 board's USB switches sit on their pull-downs, the
     // recovery path PC4 <-> RP2354B, as with a blank chip or the boot ROM.
@@ -161,8 +197,13 @@ async fn main(spawner: Spawner) {
         let mut gpio0 = Flex::new(p.PIN_0.reborrow());
         let mut gpio4 = Flex::new(p.PIN_4.reborrow());
         let mut gpio5 = Flex::new(p.PIN_5.reborrow());
-        board::straps(&mut gpio0, &mut gpio4, &mut gpio5, &mut aux1_fault).await
+        let mut gpio36 = Flex::new(p.PIN_36.reborrow());
+        straps::read(&mut gpio0, &mut gpio4, &mut gpio5, &mut aux1_fault, &mut gpio36).await
     };
+    // DBG_TX, a strap until here.
+    let mut uart_cfg = uart::Config::default();
+    uart_cfg.baudrate = uartlog::BAUD;
+    spawner.spawn(unwrap!(uartlog::run(UartTx::new(p.UART1, p.PIN_36, p.DMA_CH5, Irqs, uart_cfg))));
     // S2: the TUSB320s, only behind a 0.21.0 strap (on 0.12.0 GPIO4/5 are unconnected and stay inputs).
     let mut tusb = None;
     let mut found = [false; 2];
@@ -172,7 +213,7 @@ async fn main(spawner: Spawner) {
         // 4.7 kOhm on the board.
         cfg.sda_pullup = false;
         cfg.scl_pullup = false;
-        let mut bus = I2c::new_async(p.I2C0, p.PIN_5, p.PIN_4, Irqs, cfg);
+        let mut bus = chip::I2cBus(I2c::new_async(p.I2C0, p.PIN_5, p.PIN_4, Irqs, cfg));
         found = middle::probe(&mut bus).await;
         tusb = Some(bus);
     }
@@ -180,60 +221,29 @@ async fn main(spawner: Spawner) {
     // GPIO0 to Hub-0 now: low on 0.12.0, high on 0.21.0. GPIO1: PWR_ST (an input) on 0.12.0; PC4_SEL high (PC4 to
     // AT32F405 #2) on a 0.21.0 board whose middle ports answered, never driven on a degraded one.
     let svc_sel = Output::new(p.PIN_0, Board::hub0_level(kind));
-    let hw = kind.hardware();
-    let v = VERSION;
-    uartlog::uart_log!(
-        "OpenDynKVM RP2354B firmware {}.{}.{}, hardware {}.{}.{} ({:?}, straps {:?})",
-        v.0,
-        v.1,
-        v.2,
-        hw.0,
-        hw.1,
-        hw.2,
-        kind,
-        straps
-    );
-    if kind.degraded() {
-        uartlog::uart_log!("0.21.0 strap but no TUSB320 answers: PC3 and PC4 are off");
-    }
-    let mut board_bits = 0;
-    if !straps.consistent() {
-        board_bits |= st::BOARD;
-    }
-    if kind.rear4() {
-        if kind.degraded() {
-            board_bits |= st::BOARD;
-        }
-        if !found[0] {
-            board_bits |= st::MIDDLE3;
-        }
-        if !found[1] {
-            board_bits |= st::MIDDLE4;
-        }
-    }
-    board::SELFTEST.store(board_bits, core::sync::atomic::Ordering::Relaxed);
+    start::banner(kind);
+    uartlog::uart_log!("straps {:?}", straps);
+    let unidentified = if straps.consistent() { 0 } else { st::BOARD };
+    board::SELFTEST.store(kind.selftest() | unidentified, core::sync::atomic::Ordering::Relaxed);
 
     // The pins that differ, per board: the power readings, the mux preferences, PC4_SEL.
-    let (sense, pmux, pc4_sel) = match kind {
+    let (cc, sense, pmux, pc4_sel) = match kind {
         Kind::Legacy { .. } => (
-            power::Sense::Legacy {
-                cc1: adc::Channel::new_pin(p.PIN_41, Pull::None),
-                cc2: adc::Channel::new_pin(p.PIN_42, Pull::None),
-                pwr_st: Input::new(p.PIN_1, Pull::None),
-            },
+            Some([adc::Channel::new_pin(p.PIN_41, Pull::None), adc::Channel::new_pin(p.PIN_42, Pull::None)]),
+            power::Sense::Legacy { pwr_st: Input::new(p.PIN_1, Pull::None) },
             None,
             None,
         ),
-        Kind::Rear4 { .. } if kind.degraded() => {
-            (power::Sense::Rear4 { st_m: Input::new(p.PIN_42, Pull::None) }, None, None)
+        Kind::Rear4 { .. } => {
+            let sense = power::Sense::Rear4 { st_m: Input::new(p.PIN_42, Pull::None) };
+            if kind.degraded() {
+                (None, sense, None, None)
+            } else {
+                let pmux = [Flex::new(p.PIN_30), Flex::new(p.PIN_31), Flex::new(p.PIN_41)];
+                (None, sense, Some(pmux), Some(Output::new(p.PIN_1, Level::High)))
+            }
         }
-        Kind::Rear4 { .. } => (
-            power::Sense::Rear4 { st_m: Input::new(p.PIN_42, Pull::None) },
-            Some([Flex::new(p.PIN_30), Flex::new(p.PIN_31), Flex::new(p.PIN_41)]),
-            Some(Output::new(p.PIN_1, Level::High)),
-        ),
     };
-    let aux1 = kind.aux1();
 
     // Hub-0 out of reset and told that its upstream is powered.
     let hub0_rst = Output::new(p.PIN_2, Level::High);
@@ -259,43 +269,11 @@ async fn main(spawner: Spawner) {
             en: Output::new(p.PIN_32, Level::Low),
         },
     ];
-    let board = Board::new(kind, ports, hub0_rst, hub0_vbus, svc_sel, pmux);
+    let board = Board::new(kind, ports, hub0_rst, hub0_vbus, Some(svc_sel), pmux);
 
-    flash::init(Flash::new_blocking(p.FLASH));
-    // The partition table first: it says whether the data and module partitions are this firmware's.
-    let updates = update::init().is_some();
-    let (store, config) = storage::open();
-    let info = Info {
-        proto: kvm_proto::ctrl::PROTOCOL_VERSION,
-        rp_fw: FW_VERSION,
-        at_fw: [0; 2],
-        hw: kvm_proto::version_u32(hw.0, hw.1, hw.2),
-        serial: serial(),
-        caps: caps::MIRRORED
-            | caps::IDENTITY
-            | caps::PASSTHROUGH
-            | caps::VIAL
-            | if aux1 { caps::AUX1 } else { 0 }
-            | if kind.rear4() { caps::PCS4 } else { 0 }
-            | if updates { caps::FW_UPDATE } else { 0 }
-            | if modstream::available() { caps::BT_UPDATE } else { 0 },
-        bt_fw: 0,
-    };
-    let serial_str = core::str::from_utf8(&info.serial).unwrap_or("");
-    kvm::init(config, info, serial_str, board);
-    storage::restore(&store);
-
-    // The KVM's key held at power-up: the AT32F405s get up to 5 more programming attempts (software.md §4.9), and
-    // switching and configuration from software are allowed again (§4.6). Read before the links start, which decide
-    // about programming.
+    chip::flash::init(Flash::new_blocking(p.FLASH));
     let key = Input::new(p.PIN_11, Pull::Up);
-    let held = ui::held_at_power_up(&key).await;
-    if held {
-        kvm::with(|e| e.allow_software(true, true));
-        info!("key held at power-up: programming attempts start again, software control allowed");
-        uartlog::uart_log!("key held at power-up: programming attempts start again, software control allowed");
-    }
-    storage::load_at32_record(&store, link::image_crc(), held);
+    let store = start::engine(board, serial(), modstream::available(), &key).await;
 
     // Core 1: the two SPI links, each with its AT32F405's reset and boot lines and its PC hub's reset.
     let at1 = At32Lines::new(Flex::new(p.PIN_13), Output::new(p.PIN_14, Level::Low), Flex::new(p.PIN_6), None);
@@ -353,52 +331,34 @@ async fn main(spawner: Spawner) {
         bt_cfg,
     );
     // `esp_en` (above): open drain, released, pulled low only to restart the module.
-    spawner.spawn(unwrap!(bt::run(bt_uart, bt_fitted, (seed >> 16) as u8, esp_en)));
+    spawner.spawn(unwrap!(module::run(bt_uart, bt_fitted, (seed >> 16) as u8, esp_en)));
     // Without it on the board: an ESP32-C3 board on a front port can be the module (software.md §4.13).
-    spawner.spawn(unwrap!(bt::dongle_task((seed >> 24) as u8)));
+    spawner.spawn(unwrap!(module::dongle_task((seed >> 24) as u8)));
 
-    let (root, handle) = host::start(usbh::RpHost::new(p.USB));
-    spawner.spawn(unwrap!(host::hub_task(root, handle.clone())));
-    for &port in Port::ALL.iter().filter(|p| aux1 || **p != Port::Aux1) {
-        spawner.spawn(unwrap!(host::port_task(port, handle.clone())));
-    }
-    for k in 0..2 {
-        spawner.spawn(unwrap!(link::dispatch(k)));
-        spawner.spawn(unwrap!(link::uploader(k)));
-    }
+    interrupt::SWI_IRQ_0.set_priority(Priority::P3);
+    EXECUTOR_AUDIO.start(interrupt::SWI_IRQ_0).spawn(unwrap!(audio::run()));
 
     let mut pio = Pio::new(p.PIO0, Irqs);
     let program = PioWs2812Program::new(&mut pio.common);
     let leds = PioWs2812::new(&mut pio.common, pio.sm0, p.DMA_CH4, Irqs, p.PIN_15, &program);
-    spawner.spawn(unwrap!(ui::run(key, leds)));
-
-    let adc = Adc::new(p.ADC, Irqs, adc::Config::default());
-    let inputs = power::Inputs {
-        adc,
+    let adc = chip::Readings {
+        adc: Adc::new(p.ADC, Irqs, adc::Config::default()),
         vsns: adc::Channel::new_pin(p.PIN_40, Pull::None),
         temp: adc::Channel::new_temp_sensor(p.ADC_TEMP_SENSOR),
-        sense,
+        cc,
     };
-    spawner.spawn(unwrap!(power::monitor(inputs)));
-    // The middle ports (0.21.0): their CC controllers' interrupt, open drain, wired-OR.
-    if let Some(bus) = tusb.filter(|_| found.iter().any(|f| *f)) {
-        spawner.spawn(unwrap!(middle::run(bus, Input::new(p.PIN_7, Pull::Up), found)));
-    }
-    // Each port's FAULT line (inputs, with their 10 kΩ pull-ups on the board): Aux 1's only where the board has it.
-    let faults =
-        [(Port::Keyboard, Flex::new(p.PIN_23)), (Port::Mouse, Flex::new(p.PIN_27)), (Port::Aux2, Flex::new(p.PIN_33))];
-    for (port, mut pin) in faults {
-        pin.set_as_input();
-        spawner.spawn(unwrap!(power::port_power(port, pin)));
-    }
-    if aux1 {
-        spawner.spawn(unwrap!(power::port_power(Port::Aux1, aux1_fault)));
-    }
-    spawner.spawn(unwrap!(storage::run(store)));
-    spawner.spawn(unwrap!(update::run()));
-    spawner.spawn(unwrap!(selftest::run()));
-    spawner.spawn(unwrap!(system::ticker()));
-    spawner.spawn(unwrap!(system::reboots()));
-    spawner.spawn(unwrap!(diag::run()));
-    spawner.spawn(unwrap!(kvm::lag_watch()));
+    start::tasks(
+        spawner,
+        start::Parts {
+            kind,
+            store,
+            usb: usbh::Host::new(p.USB),
+            key,
+            leds,
+            power: power::Inputs { adc, sense },
+            // The CC controllers' interrupt is open drain, wired-OR.
+            middle: tusb.map(|bus| (bus, Input::new(p.PIN_7, Pull::Up), found)),
+            faults: [Flex::new(p.PIN_23), Flex::new(p.PIN_27), aux1_fault, Flex::new(p.PIN_33)],
+        },
+    );
 }

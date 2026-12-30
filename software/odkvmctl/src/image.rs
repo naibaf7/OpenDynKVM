@@ -1,8 +1,10 @@
 //! Firmware files: the raw RP2354B image (`kvm-rp2354.bin` from `cargo xtask dist`), its UF2 (`kvm-rp2354.uf2`, for
 //! the boot ROM's drive) and the first-install UF2 (`kvm-first.uf2`: partition table and partition A). `odkvmctl
 //! update` and the window send the image over a PC port, or copy a UF2 onto the boot ROM's drive (`bootsel`).
+//! The ESP32-S31 port's (`kvm-esp32s31.bin`) is an ESP32-S31 application image: over a PC port only.
 
 use kvm_proto::rpimage::{self, ImageError, layout};
+use kvm_proto::s31image;
 
 use crate::{fl, names};
 
@@ -153,11 +155,20 @@ pub fn update_image(file: &[u8]) -> Result<Vec<u8>, String> {
     if is_uf2(file) { from_uf2(file) } else { Ok(file.to_vec()) }
 }
 
-/// Checks that `image` is RP2354B firmware; returns its version and the hardware major version it is for.
+/// Checks that `image` is a KVM's firmware (RP2354B or ESP32-S31); returns its version and the hardware major version
+/// it is for.
 pub fn check_image(image: &[u8]) -> Result<(u32, u8), String> {
-    if image.len() > MAX_IMAGE {
-        let (kb, max) = (image.len() / 1024, MAX_IMAGE / 1024);
+    let s31 = s31image::check(image);
+    let partition = if s31 { s31image::layout::SLOT_LEN as usize } else { MAX_IMAGE };
+    if image.len() > partition {
+        let (kb, max) = (image.len() / 1024, partition / 1024);
         return Err(fl!("img-too-big", kb = kb, max = max));
+    }
+    if s31 {
+        // An image that names another board's hardware is not one of ours.
+        return rpimage::fw_id(image)
+            .filter(|(_, major)| *major == kvm_proto::HARDWARE_VERSION_2.0)
+            .ok_or_else(|| fl!("img-no-fw-id"));
     }
     match rpimage::check_rp2350_arm(image) {
         Ok(_) => {}
@@ -167,8 +178,7 @@ pub fn check_image(image: &[u8]) -> Result<(u32, u8), String> {
     rpimage::fw_id(image).ok_or_else(|| fl!("img-no-fw-id"))
 }
 
-/// The image to upload and its firmware version, checked to be RP2354B firmware for the board `hw` (the KVM's
-/// `Info::hw`): each hardware major version is a different board with its own image (DEVELOPMENT.md "Versions").
+/// The image to upload and its firmware version, checked to be firmware for the board `hw` (the KVM's `Info::hw`).
 pub fn load_update(file: &[u8], hw: u32) -> Result<(Vec<u8>, u32), String> {
     let image = update_image(file)?;
     let (version, major) = check_image(&image)?;
@@ -176,13 +186,32 @@ pub fn load_update(file: &[u8], hw: u32) -> Result<(Vec<u8>, u32), String> {
     Ok((image, version))
 }
 
+/// The hardware major version that the firmware for a KVM of hardware `hw` states. One RP2354B image runs on all boards
+/// with that chip, hardware 0.x and 1.x, and states 0 (DEVELOPMENT.md "Versions").
+pub fn image_major(hw: u32) -> u8 {
+    match (hw >> 16) as u8 {
+        1 => 0,
+        major => major,
+    }
+}
+
+/// The hardware that firmware stating `major` is for, as the texts show it before their ".x".
+pub fn hardware(major: u8) -> String {
+    if major == 0 { "0.x/1".into() } else { major.to_string() }
+}
+
+/// The chip that runs a KVM's firmware, by [`image_major`].
+pub fn chip(major: u8) -> &'static str {
+    if major == kvm_proto::HARDWARE_VERSION_2.0 { "ESP32-S31" } else { "RP2354B" }
+}
+
 /// Refuses firmware built for another board than `hw`.
 pub fn check_hardware(version: u32, major: u8, hw: u32) -> Result<(), String> {
-    if u32::from(major) != hw >> 16 {
+    if major != image_major(hw) {
         return Err(fl!(
             "img-other-hardware",
             version = names::version(version),
-            major = major,
+            major = hardware(major),
             hw = names::version(hw)
         ));
     }
@@ -200,6 +229,16 @@ pub(crate) mod tests {
         b.resize(600, 0x11);
         b.extend_from_slice(&rpimage::FW_ID_MAGIC);
         b.extend([0x0000_0100u32, 0].iter().flat_map(|w| w.to_le_bytes()));
+        b
+    }
+
+    /// A minimal ESP32-S31 image: firmware 0.1.0 for hardware 2.x.
+    pub(crate) fn s31_firmware() -> Vec<u8> {
+        let mut b = vec![0x11; 600];
+        b[0] = 0xE9;
+        b[12..14].copy_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(&rpimage::FW_ID_MAGIC);
+        b.extend([0x0000_0100u32, 2].iter().flat_map(|w| w.to_le_bytes()));
         b
     }
 
@@ -267,9 +306,26 @@ pub(crate) mod tests {
 
     #[test]
     fn refuses_firmware_for_another_board() {
-        let e = load_update(&firmware(), 0x01_00_00).unwrap_err();
-        assert_eq!(e, "firmware 0.1.0 is for hardware 0.x, this KVM is hardware 1.0.0");
-        // Revisions of one board take the same image.
-        assert!(load_update(&firmware(), 0x00_0D_02).is_ok());
+        let e = load_update(&firmware(), 0x02_00_00).unwrap_err();
+        assert_eq!(e, "firmware 0.1.0 is for hardware 0.x/1.x, this KVM is hardware 2.0.0");
+        // All boards with the RP2354B take the same image: 0.12.0, 0.21.0 and 1.0.0.
+        for hw in [0x00_0C_00, 0x00_15_00, 0x01_00_00] {
+            assert!(load_update(&firmware(), hw).is_ok(), "{hw:#x}");
+            let e = load_update(&s31_firmware(), hw).unwrap_err();
+            assert!(e.starts_with("firmware 0.1.0 is for hardware 2.x"), "{e}");
+        }
+        assert_eq!(load_update(&s31_firmware(), 0x02_00_00).unwrap().1, 0x100);
+        assert!(load_update(&s31_firmware(), 0x03_00_00).is_err());
+    }
+
+    #[test]
+    fn an_s31_image_has_its_own_partition_size_and_id() {
+        let mut fw = s31_firmware();
+        fw.resize(MAX_IMAGE + 4, 0xFF);
+        assert!(check_image(&fw).is_ok());
+        fw.resize(s31image::layout::SLOT_LEN as usize + 4, 0xFF);
+        assert!(check_image(&fw).unwrap_err().contains("4096 KB"));
+        // Another program for the chip.
+        assert!(check_image(&s31_firmware()[..600]).unwrap_err().contains("no firmware ID"));
     }
 }

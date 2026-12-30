@@ -24,6 +24,8 @@
 //!   whether that host may ask; the answer, or an event, comes back to be notified. Its attributes need the bond's
 //!   authenticated link, its notifications are never kept with the bond (each session subscribes anew), and while
 //!   requests come the host is asked for the selected host's short interval.
+//! - **Sound** (feature `le-audio`): the services over which a host plays to the KVM and records from it are
+//!   `hostsound`'s; here they are part of the same GATT server, and go through the same connection's task.
 
 use core::cell::RefCell;
 
@@ -39,6 +41,8 @@ use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
 use crate::bonds::{Bonds, DeviceBonds, Slot, notify};
+#[cfg(feature = "le-audio")]
+use crate::hostsound;
 use crate::{devices, link, log};
 
 /// Hosts at once: the four slots, and one more while a new host pairs into a free slot.
@@ -71,6 +75,7 @@ const HID_INFO: [u8; 4] = [0x11, 0x01, 0x00, 0x02];
 const PNP_ID: [u8; 7] = [0x02, 0x09, 0x12, 0x01, 0x00, 0x00, 0x01];
 const MAKER: [u8; 10] = *b"OpenDynKVM";
 
+#[cfg(not(feature = "le-audio"))]
 #[gatt_server(connections_max = HOST_CONNS, attribute_table_size = 84)]
 #[allow(dead_code)] // the Device Information and Battery services are only read by the hosts
 struct Server {
@@ -78,6 +83,28 @@ struct Server {
     dis: DeviceInformation,
     bas: BatteryService,
     ctl: ControlService,
+}
+
+/// The same, and the sound services behind them (the macro takes no `cfg` on a service). Its table is as large as it
+/// has to be, which is what the macro does without a size.
+#[cfg(feature = "le-audio")]
+#[gatt_server(connections_max = HOST_CONNS)]
+#[allow(dead_code)]
+struct Server {
+    hid: HidService,
+    dis: DeviceInformation,
+    bas: BatteryService,
+    ctl: ControlService,
+    capabilities: hostsound::Capabilities,
+    endpoints: hostsound::Endpoints,
+    common: hostsound::Common,
+    roles: hostsound::Roles,
+    volume: hostsound::VolumeControl,
+}
+
+#[cfg(feature = "le-audio")]
+fn sound<'a>(server: &'a Server<'_>) -> hostsound::Services<'a> {
+    hostsound::Services { capabilities: &server.capabilities, endpoints: &server.endpoints, volume: &server.volume }
 }
 
 #[gatt_service(uuid = service::HUMAN_INTERFACE_DEVICE)]
@@ -269,7 +296,9 @@ fn flow_sent(host: u8, slot: usize, queued: usize) {
         flow_gap(&mut f.last_sent, &mut f.sent_gap);
         f.queued = f.queued.max(queued);
         let over = f.since.is_some_and(|t| t.elapsed() >= FLOW_WINDOW);
-        over.then(|| core::mem::replace(f, Flow { since: None, inputs: 0, input_gap: 0, sent: 0, sent_gap: 0, queued: 0, ..*f }))
+        over.then(|| {
+            core::mem::replace(f, Flow { since: None, inputs: 0, input_gap: 0, sent: 0, sent_gap: 0, queued: 0, ..*f })
+        })
     });
     if let Some(f) = done {
         log::line(format_args!(
@@ -325,6 +354,19 @@ fn set_flags(slot: usize, f: impl FnOnce(&mut HostState)) {
     if changed {
         report_host(slot);
     }
+}
+
+/// What a host does with the KVM's sound (`hostsound`): some of `SOUND`, `PLAYS` and `RECORDS`.
+#[cfg(feature = "le-audio")]
+pub fn sound_flags(slot: usize, flags: u8) {
+    const ALL: u8 = host_flags::SOUND | host_flags::PLAYS | host_flags::RECORDS;
+    set_flags(slot, |h| h.flags = h.flags & !ALL | flags);
+}
+
+/// What the advertisement says has changed.
+#[cfg(feature = "le-audio")]
+pub fn advertise_again() {
+    ADVERTISE.signal(());
 }
 
 /// A host in use: the selected one, or one devices are pinned to.
@@ -397,15 +439,30 @@ pub fn tidy_keys(stack: &St) {
 
 /// The stack's resources (23 KB), never built on the stack. On the ESP32 in the DRAM after the ROM's data, next to the
 /// heap (`.dram2_uninit`): with Bluetooth on, its main DRAM is 128 KB, and its stack was 13 KB until they moved
-/// (`firmware/esp32/src/main.rs`).
+/// (`firmware/esp32/src/main.rs`). On the ESP32-S31 in its external RAM (feature `external-ram`).
+#[cfg(not(feature = "external-ram"))]
 #[cfg_attr(target_arch = "xtensa", unsafe(link_section = ".dram2_uninit"))]
-static mut RESOURCES: core::mem::MaybeUninit<HostResources<DefaultPacketPool, CONNS, L2CAP, 1, KEYS>> =
-    core::mem::MaybeUninit::uninit();
+static mut RESOURCES: core::mem::MaybeUninit<Resources> = core::mem::MaybeUninit::uninit();
+pub type Resources = HostResources<DefaultPacketPool, CONNS, L2CAP, 1, KEYS>;
 static STACK: StaticCell<St> = StaticCell::new();
 static SERVER: StaticCell<Server<'static>> = StaticCell::new();
 static BONDS: StaticCell<Bonds> = StaticCell::new();
 
 static DEVICE_BONDS: StaticCell<DeviceBonds> = StaticCell::new();
+
+/// The GATT server, on the stack while it is made. In a function of its own, so that [`run`]'s frame, which everything
+/// it calls comes on top of, has no room for it: with the sound services that was 42.5 KB of the ESP32-S31's 40
+/// (measured in the binary, 2026-12-26).
+#[inline(never)]
+fn make_server() -> &'static Server<'static> {
+    SERVER.init_with(|| {
+        Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+            name: NAME,
+            appearance: &appearance::human_interface_device::KEYBOARD,
+        }))
+        .expect("GATT server")
+    })
+}
 
 pub async fn run(
     spawner: Spawner,
@@ -414,9 +471,14 @@ pub async fn run(
     device_bonds: DeviceBonds,
 ) -> ! {
     let controller: Controller = crate::radio::controller(spawner, bt, ACTIVITIES);
-    // SAFETY: taken once, here (`run` never returns). Every field of `HostResources` is a `MaybeUninit`
+    #[cfg(not(feature = "external-ram"))]
+    // SAFETY: taken once, here (`run` never returns).
+    let resources = unsafe { &mut *core::ptr::addr_of_mut!(RESOURCES) };
+    #[cfg(feature = "external-ram")]
+    let resources = crate::resources();
+    // SAFETY: every field of `HostResources` is a `MaybeUninit`
     // (`HostResources::new` leaves them all uninitialized), so its uninitialized memory is a valid value of it.
-    let resources = unsafe { (*core::ptr::addr_of_mut!(RESOURCES)).assume_init_mut() };
+    let resources = unsafe { resources.assume_init_mut() };
     // A static random address from the chip's MAC, so the hosts' bonds stay valid across restarts and updates.
     let m = esp_hal::efuse::base_mac_address();
     let mac = m.as_bytes();
@@ -457,16 +519,12 @@ pub async fn run(
             settings_held: 0,
         })
     });
-    let server = SERVER.init(
-        Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-            name: NAME,
-            appearance: &appearance::human_interface_device::KEYBOARD,
-        }))
-        .expect("GATT server"),
-    );
+    let server = make_server();
     log::line(format_args!("Bluetooth up, {bonded} bonded hosts"));
     // Device Information and Battery: only the hosts read them.
     let _ = (&server.dis, &server.bas);
+    #[cfg(feature = "le-audio")]
+    let _ = (&server.common, &server.roles);
     for slot in 0..MAX_HOSTS {
         report_host(slot);
     }
@@ -526,15 +584,26 @@ async fn advertise(
         }
         let flags = if pairing { LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED } else { BR_EDR_NOT_SUPPORTED };
         let mut adv = [0u8; 31];
-        let n = AdStructure::encode_slice(
-            &[
-                AdStructure::Flags(flags),
-                AdStructure::CompleteServiceUuids16(&[service::HUMAN_INTERFACE_DEVICE.to_le_bytes()]),
-                AdStructure::Unknown { ty: 0x19, data: &0x03C1u16.to_le_bytes() }, // appearance: keyboard
-            ],
-            &mut adv,
-        )
-        .unwrap_or(0);
+        let hid = [service::HUMAN_INTERFACE_DEVICE.to_le_bytes()];
+        let keyboard = 0x03C1u16.to_le_bytes();
+        #[cfg(feature = "le-audio")]
+        let offer = hostsound::offer();
+        #[cfg(feature = "le-audio")]
+        let (streams, common) = offer.announcements(!pairing);
+        let mut parts = heapless::Vec::<AdStructure, 5>::new();
+        let _ = parts.extend_from_slice(&[
+            AdStructure::Flags(flags),
+            AdStructure::CompleteServiceUuids16(&hid),
+            AdStructure::Unknown { ty: 0x19, data: &keyboard }, // appearance
+        ]);
+        // 26 of the 31 bytes with these.
+        #[cfg(feature = "le-audio")]
+        if offer.sound || offer.microphone {
+            for d in [&streams[..], &common[..]] {
+                let _ = parts.push(AdStructure::ServiceData16 { uuid: [d[0], d[1]], data: &d[2..] });
+            }
+        }
+        let n = AdStructure::encode_slice(&parts, &mut adv).unwrap_or(0);
         let mut scan = [0u8; 31];
         // The control service too (30 of the 31 bytes), so that a host's software can find the KVM by it.
         let m = AdStructure::encode_slice(
@@ -551,7 +620,14 @@ async fn advertise(
             ..Default::default()
         };
         let adv = Advertisement::ConnectableScannableUndirected { adv_data: &adv[..n], scan_data: &scan[..m] };
-        let acceptor = match peripheral.advertise(&params, adv).await {
+        #[cfg(not(feature = "le-audio"))]
+        let acceptor = peripheral.advertise(&params, adv).await;
+        // The same advertisement by the newer commands, as `devices` scans: a controller takes no mix of the two.
+        #[cfg(feature = "le-audio")]
+        let sets = [AdvertisementSet { params, data: adv, address: None }];
+        #[cfg(feature = "le-audio")]
+        let acceptor = peripheral.advertise_ext(&sets, &mut AdvertisementSet::handles(&sets)).await;
+        let acceptor = match acceptor {
             Ok(a) => a,
             Err(_) => {
                 Timer::after_millis(200).await;
@@ -608,9 +684,17 @@ async fn advertise(
     }
 }
 
-/// The selected host's parameters, or the others'.
-fn params(selected: bool) -> RequestedConnParams {
-    if selected {
+/// The selected host's parameters, or the others'. `streams`: it has sound, a packet every 10 ms, and the connection's
+/// events fall in with those.
+fn params(selected: bool, streams: bool) -> RequestedConnParams {
+    if streams {
+        let interval = Duration::from_millis(if selected { 10 } else { 30 });
+        RequestedConnParams {
+            min_connection_interval: interval,
+            max_connection_interval: interval,
+            ..params(selected, false)
+        }
+    } else if selected {
         RequestedConnParams {
             min_connection_interval: Duration::from_micros(7_500),
             max_connection_interval: Duration::from_millis(15),
@@ -629,7 +713,15 @@ fn params(selected: bool) -> RequestedConnParams {
     }
 }
 
-type Conn = GattConnection<'static, 'static, DefaultPacketPool>;
+/// Whether the slot's host has sound on its connection.
+#[cfg(feature = "le-audio")]
+use hostsound::streams;
+#[cfg(not(feature = "le-audio"))]
+fn streams(_slot: usize) -> bool {
+    false
+}
+
+pub type Conn = GattConnection<'static, 'static, DefaultPacketPool>;
 
 /// How a connection asks its host for other parameters: over the link layer, and over L2CAP once the host's link layer
 /// turned that down. A 4.2 controller (the ESP32's) sends the link layer's request, the command is taken, and only its
@@ -641,18 +733,19 @@ type Conn = GattConnection<'static, 'static, DefaultPacketPool>;
 /// ("BLE assert llc_con_upd.c 299, param 00000004 00000003", 2026-12-16), right after the pairing, and the module
 /// restarted. Over L2CAP the host's side runs the update, and the C3's controller only follows it.
 struct Asking {
+    slot: usize,
     l2cap: bool,
     /// What was asked last, to ask again over L2CAP.
     last: RequestedConnParams,
 }
 
 impl Asking {
-    fn new() -> Self {
-        Self { l2cap: cfg!(target_arch = "riscv32"), last: params(false) }
+    fn new(slot: usize) -> Self {
+        Self { slot, l2cap: cfg!(target_arch = "riscv32"), last: params(false, false) }
     }
 
     async fn ask(&mut self, stack: &St, conn: &Conn, selected: bool) {
-        self.last = params(selected);
+        self.last = params(selected, streams(self.slot));
         let _ = if self.l2cap {
             conn.raw().request_connection_params_l2cap(stack, &self.last).await
         } else {
@@ -689,10 +782,12 @@ fn cccds(server: &Server<'_>) -> [Option<u16>; 6] {
 /// The notifications `conn`'s host has switched on ([`notify`] bits, with `KNOWN`).
 fn notifications(server: &Server<'_>, conn: &Conn) -> u8 {
     let Some(t) = server.get_client_att_table(conn.raw()) else { return 0 };
-    cccds(server).iter().enumerate().fold(notify::KNOWN, |m, (bit, h)| {
-        let on = h.and_then(|h| t.get(h)).is_some_and(|v| v.first().is_some_and(|b| b & 1 != 0));
-        if on { m | 1 << bit } else { m }
-    })
+    let on = |h: Option<u16>| h.and_then(|h| t.get(h)).is_some_and(|v| v.first().is_some_and(|b| b & 1 != 0));
+    let bits =
+        cccds(server).iter().enumerate().fold(notify::KNOWN, |m, (bit, h)| if on(*h) { m | 1 << bit } else { m });
+    #[cfg(feature = "le-audio")]
+    let bits = if on(sound(server).session()) { bits | notify::SOUND } else { bits };
+    bits
 }
 
 /// Gives a bonded host that reconnects the notifications it switched on before. A GATT server keeps them for a bonded
@@ -705,6 +800,10 @@ fn restore_notifications(server: &Server<'_>, conn: &Conn, bits: u8) {
         if let Some(h) = h {
             let _ = t.write(*h, 0, if bits & (1 << bit) != 0 { &[1, 0] } else { &[0, 0] });
         }
+    }
+    #[cfg(feature = "le-audio")]
+    for h in sound(server).cccds().into_iter().flatten() {
+        let _ = t.write(h, 0, &[(bits & notify::SOUND != 0) as u8, 0]);
     }
     server.set_client_att_table(conn.raw(), &t.view());
 }
@@ -770,6 +869,8 @@ fn set_subscribed(slot: usize, bits: u8) {
             h.flags &= !host_flags::SUBSCRIBED;
         }
     });
+    #[cfg(feature = "le-audio")]
+    hostsound::subscribed(slot, bits & notify::SOUND != 0);
 }
 
 #[embassy_executor::task(pool_size = HOST_CONNS)]
@@ -795,7 +896,7 @@ async fn connection(
     // "0.00 ms" for a host that never took one).
     let p = conn.raw().params();
     note_interval(host, slot, p.conn_interval, p.peripheral_latency, " (the host's)");
-    let mut asking = Asking::new();
+    let mut asking = Asking::new(slot);
     while REPORTS[slot].try_receive().is_ok() {}
     while CONTROL_OUT[slot].try_receive().is_ok() {}
     MOTION[slot].lock(|m| *m.borrow_mut() = Motion::new());
@@ -808,6 +909,8 @@ async fn connection(
     // that pairing took the passkey and gave no bond (first dongle, 2026-11-14: "it accepts the code, then nothing").
     let _ = conn.raw().set_bondable(true);
     let _ = conn.raw().request_security();
+    #[cfg(feature = "le-audio")]
+    hostsound::up(slot, conn.raw().handle().raw());
     if !new {
         let bits = with(|s| s.bonds.slots[slot].map(|b| b.notifications())).unwrap_or(notify::REPORTS);
         restore_notifications(server, &conn, bits);
@@ -834,8 +937,12 @@ async fn connection(
                 None => core::future::pending().await,
             }
         };
+        #[cfg(feature = "le-audio")]
+        let sound_news = hostsound::news(slot);
+        #[cfg(not(feature = "le-audio"))]
+        let sound_news = core::future::pending::<()>();
         let input = select3(REPORTS[slot].receive(), MOTION_READY[slot].wait(), CONTROL_OUT[slot].receive());
-        let woke = select4(conn.next(), input, CTL[slot].wait(), select3(passkey, save, slow_down)).await;
+        let woke = select4(conn.next(), input, CTL[slot].wait(), select4(passkey, save, slow_down, sound_news)).await;
         // Superseded by a newer connection of this slot: nothing of this one counts any more.
         if !current() {
             log::line(format_args!("host {host}: an older connection, superseded"));
@@ -947,11 +1054,17 @@ async fn connection(
                     }
                 }
                 GattConnectionEvent::Gatt { event: e } => {
+                    #[cfg(feature = "le-audio")]
+                    let Some(e) = hostsound::serve(stack, slot, sound(server), &conn, e).await else { continue };
                     let mut cccd = false;
                     let mut session = false;
                     let mut requested = false;
                     if let GattEvent::Write(w) = &e {
-                        if cccds(server).contains(&Some(w.handle())) {
+                        #[cfg(feature = "le-audio")]
+                        let of_sound = sound(server).cccds().contains(&Some(w.handle()));
+                        #[cfg(not(feature = "le-audio"))]
+                        let of_sound = false;
+                        if of_sound || cccds(server).contains(&Some(w.handle())) {
                             cccd = true;
                         } else if Some(w.handle()) == server.ctl.reply.cccd_handle {
                             session = true;
@@ -1089,19 +1202,27 @@ async fn connection(
                 let selected = with(|s| fast(s, slot));
                 asking.ask(stack, &conn, selected || fast_until.is_some()).await;
             }
-            Either4::Fourth(Either3::Second(())) => {
+            Either4::Fourth(Either4::Second(())) => {
                 if let Some((bits, _)) = unsaved.take() {
                     store_notifications(slot, bits);
                 }
             }
-            Either4::Fourth(Either3::Third(())) => {
+            Either4::Fourth(Either4::Third(())) => {
                 // The host's software went quiet: back to the interval its place says.
                 fast_until = None;
                 if !with(|s| fast(s, slot)) {
                     asking.ask(stack, &conn, false).await;
                 }
             }
-            Either4::Fourth(Either3::First(value)) => {
+            Either4::Fourth(Either4::Fourth(())) =>
+            {
+                #[cfg(feature = "le-audio")]
+                if hostsound::tell(stack, slot, sound(server), &conn).await {
+                    let selected = with(|s| fast(s, slot));
+                    asking.ask(stack, &conn, selected || fast_until.is_some()).await;
+                }
+            }
+            Either4::Fourth(Either4::First(value)) => {
                 waiting_passkey = false;
                 let _ = match value {
                     Some(v) => conn.raw().pass_key_input(v),
@@ -1116,6 +1237,8 @@ async fn connection(
     {
         store_notifications(slot, bits);
     }
+    #[cfg(feature = "le-audio")]
+    hostsound::down(slot, conn.raw().handle().raw());
     // Only the slot's current connection takes its state with it, and lets the slot go.
     if current() {
         with(|s| {

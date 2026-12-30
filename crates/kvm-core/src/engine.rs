@@ -14,13 +14,14 @@ use kvm_proto::ctrl::{
     self, Advertised, AutoReason, BtPointer, ChainPort, ConfigValue, DEVICES, Device, DevicePairing, ErrorCode, Event,
     FaultKind, FwState, FwTarget, GamepadOut, HOSTS, HopState, Host, Hotkey, HotkeyAction, Info, KeyAction, LearnEnd,
     LinkState, MAX_ARRANGEMENTS, MiddleState, PCS, PORTS, Pc, PcInfo, Port, PortInfo, PortMode, PortState, PowerSource,
-    RebootTarget, Request, Response, Routing, Speed, StringKind, SwitchSource, Target, VialMode, status_flags,
+    MicRoute, RebootTarget, Request, Response, Routing, SoundVolume, Speed, StringKind, SwitchSource, Target, VialMode, status_flags,
 };
 use kvm_proto::link::bt::{
     DeviceState, EventKind as BtEventKind, HostState as BtHostState, control as btcontrol, host_flags as bthost,
     report as btreport, reports as btreports,
 };
 use kvm_proto::link::msg::{PortRole, PortStatus, Status as AtStatus, UsbSpeed, UsbState};
+use kvm_proto::place::each;
 
 use crate::boxes::{BoxNews, Boxes};
 use crate::bt::{self, BtOut, BtState, Devices, PasskeyStep};
@@ -31,7 +32,7 @@ use crate::hotkey::{HotkeyEngine, Learner};
 use crate::leds::LedInputs;
 use crate::merge::Merger;
 use crate::output::{PcOutput, Report};
-use crate::policy::{self, Budget, Candidate, DeviceSummary};
+use crate::policy::{self, Budget, Candidate, DeviceSummary, Extras};
 use crate::presentation::{self, IdentitySource, MirrorSource, Params, Presentation, Role};
 use crate::standby::{PowerMode, PowerPlan, Presence, Tracker};
 use crate::usbdesc::{DeviceDesc, parse_config};
@@ -91,6 +92,29 @@ impl Probed {
         product: String::new(),
         serial: String::new(),
     };
+
+    /// `from`, copied field by field: as a whole it would go over the stack. Destructured, so that a new field can't be
+    /// forgotten here.
+    fn copy_from(&mut self, from: &Probed) {
+        let Probed { device, speed, high_speed, config, report_descs, manufacturer, product, serial } = from;
+        (self.device, self.speed, self.high_speed) = (*device, *speed, *high_speed);
+        self.config.clear();
+        let _ = self.config.extend_from_slice(config);
+        self.report_descs.clear();
+        for (iface, rd) in report_descs {
+            if self.report_descs.push((*iface, Vec::new())).is_ok()
+                && let Some((_, to)) = self.report_descs.last_mut()
+            {
+                let _ = to.extend_from_slice(rd);
+            }
+        }
+        for (to, from) in
+            [(&mut self.manufacturer, manufacturer), (&mut self.product, product), (&mut self.serial, serial)]
+        {
+            to.clear();
+            let _ = to.push_str(from);
+        }
+    }
 }
 
 impl Default for Probed {
@@ -164,6 +188,20 @@ pub enum FwOp {
     Confirm,
 }
 
+/// The volumes of the KVM's sound mix, and the microphone's volume and its listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SoundLevels {
+    pub master: SoundVolume,
+    pub pcs: [SoundVolume; PCS],
+    pub phone: SoundVolume,
+    pub mic: SoundVolume,
+    pub listener: Option<Host>,
+    /// The hosts are to have the KVM's sound card, and its microphone: Bluetooth hosts are offered the same.
+    pub card: bool,
+    pub microphone: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Output {
@@ -212,6 +250,10 @@ pub enum Output {
     },
     /// Send the port back to Hub-0 and probe it again.
     Reprobe(Port),
+    /// Play the test tone on the sound card for this many seconds (0: stop).
+    SoundTest(u8),
+    /// The volumes of the sound mix and who hears the microphone ([`Engine::sound_levels`]), whenever they change.
+    SoundLevels(SoundLevels),
     /// Write what changed to flash: [`Engine::take_save_item`] until it returns `None`, then [`Engine::config_saved`].
     Save,
     Reboot(RebootTarget),
@@ -243,6 +285,54 @@ struct Hosted {
 }
 
 impl Hosted {
+    /// `probed`'s record, in its place. It is large, and so are its parts: made as a whole and moved here it took a
+    /// 58 KB stack frame, with the engine's next decisions on top. So piece by piece, each in a call of its own.
+    fn host(dev: &mut Option<Hosted>, probed: &Probed) {
+        Self::clear(dev);
+        let Some(d) = dev else { return };
+        d.probed.copy_from(probed);
+        for (iface, rd) in &probed.report_descs {
+            Self::translate(&mut d.translators, *iface, rd);
+        }
+        d.summarize();
+    }
+
+    #[inline(never)]
+    fn clear(dev: &mut Option<Hosted>) {
+        *dev = Some(Hosted {
+            probed: Probed::EMPTY,
+            translators: Vec::new(),
+            xinput: Vec::new(),
+            profile: crate::pads::Profile::default(),
+            summary: DeviceSummary::default(),
+            last_len: Vec::new(),
+        });
+    }
+
+    #[inline(never)]
+    fn translate(to: &mut Vec<(u8, Translator), MAX_HID_IFACES>, iface: u8, report_desc: &[u8]) {
+        if let Ok(l) = Layout::parse(report_desc) {
+            let _ = to.push((iface, Translator::new(l)));
+        }
+    }
+
+    #[inline(never)]
+    fn summarize(&mut self) {
+        let p = &self.probed;
+        if let Some(cfg) = parse_config(&p.config) {
+            for i in &cfg.interfaces {
+                if let Some(k) = i.xinput() {
+                    let _ = self.xinput.push((i.number, k));
+                }
+            }
+            self.summary = DeviceSummary::new(&p.device, &cfg, p.speed.unwrap_or(Speed::Unknown), |n| {
+                self.translators.iter().find(|(i, _)| *i == n).map(|(_, t)| t.verdict())
+            });
+        }
+        self.summary.dac = kvm_audio::uac1::find(&p.config).is_ok();
+        self.profile = crate::pads::profile(p.device.vid, p.device.pid, !self.xinput.is_empty());
+    }
+
     fn translator(&self, iface: u8) -> Option<&Translator> {
         self.translators.iter().find(|(n, _)| *n == iface).map(|(_, t)| t)
     }
@@ -281,21 +371,22 @@ struct PortSlot {
     faults: u16,
 }
 
-impl PortSlot {
-    const fn new() -> Self {
-        Self {
-            state: PortState::Empty,
-            effective: PortMode::Auto,
-            reason: AutoReason::NotAuto,
-            routed: None,
-            dev: None,
-            probe_until: None,
-            reports: 0,
-            rate_hz: 0,
-            faults: 0,
-        }
+kvm_proto::placed! {
+    impl PortSlot {
+        const fn new, place;
+        state: PortState::Empty,
+        effective: PortMode::Auto,
+        reason: AutoReason::NotAuto,
+        routed: None,
+        dev: None,
+        probe_until: None,
+        reports: 0,
+        rate_hz: 0,
+        faults: 0,
     }
+}
 
+impl PortSlot {
     fn is_mirrored(&self) -> bool {
         self.state == PortState::Hosted && matches!(self.effective, PortMode::Mirrored | PortMode::MirroredIdentity)
     }
@@ -325,10 +416,11 @@ struct Pinned {
     suppressed_buttons: u16,
 }
 
-impl Pinned {
-    const NEW: Pinned = Pinned {
-        norm: Merger::new(),
-        mirr: Merger::new(),
+kvm_proto::placed! {
+    impl Pinned {
+        const fn new, place;
+        norm: Merger::new() => Merger::place,
+        mirr: Merger::new() => Merger::place,
         keys: KeyState::EMPTY,
         consumer: ConsumerState { usages: [0; kvm_hid::normalized::CONSUMER_SLOTS] },
         system: 0,
@@ -337,7 +429,7 @@ impl Pinned {
         bt_consumer: 0,
         suppressed_keys: KeyState::EMPTY,
         suppressed_buttons: 0,
-    };
+    }
 }
 
 struct PcSlot {
@@ -541,6 +633,10 @@ pub struct Engine {
     link_errors: [u16; 2],
     /// The firmware's own measurements for the diagnostics; None until it sends them (and in tests).
     board: Option<BoardDiag>,
+    /// The sound output, as the firmware last said ([`Engine::set_sound`]).
+    sound: ctrl::SoundInfo,
+    /// As last given out ([`Output::SoundLevels`]).
+    levels: Option<SoundLevels>,
     now: u32,
     rate_epoch: u32,
     cache: Vec<CacheEntry, 8>,
@@ -606,96 +702,99 @@ fn report(d: &[u8]) -> Report {
     Report::from_slice(&d[..d.len().min(64)]).unwrap_or_default()
 }
 
+kvm_proto::placed! {
+    impl Engine {
+        /// An engine before [`Engine::start`]. The firmware uses [`Engine::place`]: the engine is over 260 KB, too much
+        /// for a stack, and as a static's initial value it would lie in the image as it is.
+        pub const fn empty, place;
+        config: Config::DEFAULT,
+        dirty_since: None,
+        config_dirty: false,
+        arrangements_dirty: 0,
+        boxes_dirty: false,
+        hosts_dirty: false,
+        hosts_stored: false,
+        bt_pointer_at: None,
+        bt_mouse_buttons: 0,
+        placer: [None; PCS],
+        place_sent: [None; PCS],
+        place_pending: [None; PCS],
+        save_allowance: SAVE_BURST,
+        save_paced: 0,
+        vial: kvm_map::Vial::new() => kvm_map::Vial::place,
+        keymap_changes: 0,
+        hotkeys: HotkeyEngine::EMPTY,
+        norm: Merger::new() => Merger::place,
+        mirr: Merger::new() => Merger::place,
+        pinned: [const { Pinned::new() }; HOSTS] => |p| each(p, Pinned::place),
+        group: [None; DEVICES],
+        active: Pc::Pc1,
+        previous: None,
+        hub_home: Pc::Pc1,
+        suppressed_keys: KeyState::EMPTY,
+        suppressed_buttons: 0,
+        forwarded_keys: KeyState::EMPTY,
+        forwarded_consumer: ConsumerState { usages: [0; kvm_hid::normalized::CONSUMER_SLOTS] },
+        forwarded_system: 0,
+        keymap_buttons: 0,
+        axes: kvm_map::axes::Axes::new(),
+        axis_buttons: kvm_map::PosSet::EMPTY,
+        pad: normalized::Pad { buttons: 0, dpad: 0, axes: [0; 8] },
+        pad_sent: normalized::Pad { buttons: 0, dpad: 0, axes: [0; 8] },
+        watch: None,
+        monitor: None,
+        keymap_now: None,
+        cal: crate::known::KnownDevices::new(),
+        pcs: [const { PcSlot::NEW }; PCS],
+        middle: [Middle::NONE; 2],
+        ports: [const { PortSlot::new() }; PORTS] => |p| each(p, PortSlot::place),
+        presentation: Presentation::EMPTY,
+        desc: Vec::new(),
+        // The CRC-32 of nothing.
+        desc_crc: 0,
+        out: Deque::new(),
+        power: PowerInfo::NONE,
+        info: Info { proto: 0, rp_fw: 0, at_fw: [0; 2], hw: 0, serial: [0; 8], caps: 0, bt_fw: 0 },
+        serial: String::new(),
+        fw: (FwState::Idle, 0),
+        fw_busy: false,
+        fw_target: FwTarget::Rp2354,
+        identify_until: 0,
+        selftest: ctrl::selftest::RUNNING,
+        bt_module: BtModule::Absent,
+        bt_fitted: false,
+        bt_progress: 0,
+        bt_chip: kvm_proto::link::bt::Chip::Unknown,
+        dongle: Dongle::None,
+        adopt: None,
+        selftest_done_at: None,
+        profile_changed_at: None,
+        unlock: None,
+        learning: None,
+        link_errors: [0, 0],
+        board: None,
+        sound: ctrl::SoundInfo::NONE,
+        levels: None,
+        now: 0,
+        rate_epoch: 0,
+        cache: Vec::new(),
+        dropped_outputs: 0,
+        standby: Tracker::new(),
+        supply: crate::supply::Tracker::new(),
+        bt: BtState::EMPTY,
+        wireless: Devices::EMPTY => Devices::place,
+        module_log: crate::bt::ModuleLog::EMPTY,
+        hop: hop::Pointer::NEW,
+        boxes: Boxes::new() => Boxes::place,
+    }
+}
+
 impl Engine {
     /// An engine started with `config`, `info` and `serial` (see [`Engine::start`]).
     pub fn new(config: Config, info: Info, serial: &str) -> Self {
         let mut e = Self::empty();
         e.start(config, info, serial);
         e
-    }
-
-    /// An engine before [`Engine::start`]. `const`, so that the firmware's static holds it from the start: the engine
-    /// is over 100 KB, and built on a stack and moved it would take two copies of that.
-    pub const fn empty() -> Self {
-        Self {
-            config: Config::DEFAULT,
-            dirty_since: None,
-            config_dirty: false,
-            arrangements_dirty: 0,
-            boxes_dirty: false,
-            hosts_dirty: false,
-            hosts_stored: false,
-            bt_pointer_at: None,
-            bt_mouse_buttons: 0,
-            placer: [None; PCS],
-            place_sent: [None; PCS],
-            place_pending: [None; PCS],
-            save_allowance: SAVE_BURST,
-            save_paced: 0,
-            vial: kvm_map::Vial::new(),
-            keymap_changes: 0,
-            hotkeys: HotkeyEngine::EMPTY,
-            norm: Merger::new(),
-            mirr: Merger::new(),
-            pinned: [const { Pinned::NEW }; HOSTS],
-            group: [None; DEVICES],
-            active: Pc::Pc1,
-            previous: None,
-            hub_home: Pc::Pc1,
-            suppressed_keys: KeyState::EMPTY,
-            suppressed_buttons: 0,
-            forwarded_keys: KeyState::EMPTY,
-            forwarded_consumer: ConsumerState { usages: [0; kvm_hid::normalized::CONSUMER_SLOTS] },
-            forwarded_system: 0,
-            keymap_buttons: 0,
-            axes: kvm_map::axes::Axes::new(),
-            axis_buttons: kvm_map::PosSet::EMPTY,
-            pad: normalized::Pad { buttons: 0, dpad: 0, axes: [0; 8] },
-            pad_sent: normalized::Pad { buttons: 0, dpad: 0, axes: [0; 8] },
-            watch: None,
-            monitor: None,
-            keymap_now: None,
-            cal: crate::known::KnownDevices::new(),
-            pcs: [const { PcSlot::NEW }; PCS],
-            middle: [Middle::NONE; 2],
-            ports: [const { PortSlot::new() }; PORTS],
-            presentation: Presentation::EMPTY,
-            desc: Vec::new(),
-            // The CRC-32 of nothing.
-            desc_crc: 0,
-            out: Deque::new(),
-            power: PowerInfo::NONE,
-            info: Info { proto: 0, rp_fw: 0, at_fw: [0; 2], hw: 0, serial: [0; 8], caps: 0, bt_fw: 0 },
-            serial: String::new(),
-            fw: (FwState::Idle, 0),
-            fw_busy: false,
-            fw_target: FwTarget::Rp2354,
-            identify_until: 0,
-            selftest: ctrl::selftest::RUNNING,
-            bt_module: BtModule::Absent,
-            bt_fitted: false,
-            bt_progress: 0,
-            bt_chip: kvm_proto::link::bt::Chip::Unknown,
-            dongle: Dongle::None,
-            adopt: None,
-            selftest_done_at: None,
-            profile_changed_at: None,
-            unlock: None,
-            learning: None,
-            link_errors: [0, 0],
-            board: None,
-            now: 0,
-            rate_epoch: 0,
-            cache: Vec::new(),
-            dropped_outputs: 0,
-            standby: Tracker::new(),
-            supply: crate::supply::Tracker::new(),
-            bt: BtState::EMPTY,
-            wireless: Devices::EMPTY,
-            module_log: crate::bt::ModuleLog::EMPTY,
-            hop: hop::Pointer::NEW,
-            boxes: Boxes::new(),
-        }
     }
 
     /// Takes the saved config, the firmware's identity (`info` carries its version, hardware revision and capability
@@ -713,11 +812,17 @@ impl Engine {
     /// Next output to execute. Drain them after every call into the engine: the queue holds what one call produces
     /// ([`OUTPUT_QUEUE`]), and anything beyond that is dropped and counted in [`Engine::dropped_outputs`].
     pub fn poll_output(&mut self) -> Option<Output> {
-        self.out.pop_front()
+        if let Some(o) = self.out.pop_front() {
+            return Some(o);
+        }
+        // Compared here rather than emitted where the active host changes: that is in many places, and a microphone that
+        // stays with the PC before is a conversation overheard.
+        let levels = self.sound_levels();
+        (self.levels.replace(levels) != Some(levels)).then_some(Output::SoundLevels(levels))
     }
 
     pub fn has_output(&self) -> bool {
-        !self.out.is_empty()
+        !self.out.is_empty() || self.levels != Some(self.sound_levels())
     }
 
     pub fn descriptor_set(&self) -> &[u8] {
@@ -1376,10 +1481,24 @@ impl Engine {
         }
     }
 
+    /// What the settings take from the mirrors' endpoints. (Vial in `Auto` gives way to them.)
+    fn extras(&self) -> Extras {
+        Extras {
+            vial: self.config.vial == VialMode::On,
+            sound: self.config.sound_card,
+            mic: self.config.mic_route != MicRoute::Off,
+        }
+    }
+
     /// Whether the mirrors take EP1–EP3 IN in place of the KVM's own keyboard, mouse and media interfaces.
     fn wide(&self) -> bool {
-        let modes =
-            core::array::from_fn(|i| (self.ports[i].state == PortState::Hosted).then_some(self.ports[i].effective));
+        let modes = core::array::from_fn(|i| {
+            let p = &self.ports[i];
+            // As in `policy::decide_all`: a sound card alone uses none of the KVM's interfaces.
+            let sound_only =
+                p.effective == PortMode::Normalized && p.dev.as_ref().is_some_and(|d| !d.summary.takes_input());
+            (p.state == PortState::Hosted && !sound_only).then_some(p.effective)
+        });
         let mirror_in = self
             .ports
             .iter()
@@ -1387,7 +1506,7 @@ impl Engine {
             .filter_map(|p| p.dev.as_ref())
             .map(|d| d.summary.mirror_cost().0)
             .sum();
-        policy::wide(modes, mirror_in, self.wireless_normalized(), self.config.vial == VialMode::On)
+        policy::wide(modes, mirror_in, self.wireless_normalized(), self.extras())
     }
 
     fn rebuild_presentation(&mut self) {
@@ -1444,7 +1563,7 @@ impl Engine {
             VialMode::Off => false,
             VialMode::On => true,
             // Mirrors come first; Vial takes an IN endpoint only while one is spare.
-            VialMode::Auto => mirrors.len() < Budget::room(wide, false).free_in as usize,
+            VialMode::Auto => mirrors.len() < Budget::room(wide, self.extras()).free_in as usize,
         };
         let with_magic = |out: &mut dyn core::fmt::Write, base: &str| {
             let _ = out.write_str(base);
@@ -1467,6 +1586,8 @@ impl Engine {
             normalized: !wide,
             mouse_abs: self.config.abs_pointer,
             gamepad: self.config.gamepad,
+            sound: self.config.sound_card,
+            mic: self.config.mic_route != MicRoute::Off,
         };
         // If the mirrors don't fit, the PC still gets the KVM's own interfaces.
         presentation::build(&params, buf)
@@ -1870,27 +1991,6 @@ impl Engine {
     }
 
     pub fn port_attached(&mut self, port: Port, probed: &Probed) {
-        let mut translators = Vec::new();
-        for (iface, rd) in &probed.report_descs {
-            if let Ok(l) = Layout::parse(rd) {
-                let _ = translators.push((*iface, Translator::new(l)));
-            }
-        }
-        let mut xinput = Vec::new();
-        let summary = match parse_config(&probed.config) {
-            Some(cfg) => {
-                for i in &cfg.interfaces {
-                    if let Some(k) = i.xinput() {
-                        let _ = xinput.push((i.number, k));
-                    }
-                }
-                DeviceSummary::new(&probed.device, &cfg, probed.speed.unwrap_or(Speed::Unknown), |n| {
-                    translators.iter().find(|(i, _)| *i == n).map(|(_, t)| t.verdict())
-                })
-            }
-            None => DeviceSummary::default(),
-        };
-        let profile = crate::pads::profile(probed.device.vid, probed.device.pid, !xinput.is_empty());
         let dongle = self.takes_dongle(port, probed);
         if !dongle && self.adopt == Some(port) {
             // Not an ESP32 board the module can be: nothing to adopt.
@@ -1898,7 +1998,7 @@ impl Engine {
         }
         let link_box = probed.device.vid == kvm_proto::ext::usb::VID && probed.device.pid == kvm_proto::ext::usb::PID;
         let s = &mut self.ports[port.index()];
-        s.dev = Some(Hosted { probed: probed.clone(), translators, xinput, profile, summary, last_len: Vec::new() });
+        Hosted::host(&mut s.dev, probed);
         s.probe_until = None;
         s.reports = 0;
         s.rate_hz = 0;
@@ -2027,7 +2127,7 @@ impl Engine {
                     Some(Candidate { port, setting: settings[port.index()], dev: &d.summary })
                 })
                 .collect();
-            policy::decide_all(&candidates, wireless, self.config.vial == VialMode::On)
+            policy::decide_all(&candidates, wireless, self.extras())
         };
         let mut changed = [false; PORTS];
         for &port in Port::ALL {
@@ -3551,6 +3651,99 @@ impl Engine {
         self.board = Some(d);
     }
 
+    /// The front port whose device is the sound output: the first Normalized one with a card the KVM can play to.
+    pub fn sound_port(&self) -> Option<Port> {
+        Port::ALL.iter().copied().find(|p| {
+            let s = &self.ports[p.index()];
+            s.state == PortState::Hosted
+                && s.effective == PortMode::Normalized
+                && s.dev.as_ref().is_some_and(|d| d.summary.dac)
+        })
+    }
+
+    /// The volumes of the sound mix as the settings have them, and who hears the microphone now.
+    pub fn sound_levels(&self) -> SoundLevels {
+        SoundLevels {
+            master: self.config.sound_master,
+            pcs: self.config.sound_volumes,
+            phone: self.config.phone_volume,
+            mic: self.config.mic_volume,
+            listener: self.config.mic_route.listener(self.hearing_host()),
+            card: self.config.sound_card,
+            microphone: self.config.mic_route != MicRoute::Off,
+        }
+    }
+
+    /// The active host, unless it is a Bluetooth host that hasn't the KVM as its sound device.
+    fn hearing_host(&self) -> Option<Host> {
+        let hears = |n| self.bt.host(n).is_some_and(|h| h.flags & kvm_proto::link::bt::host_flags::SOUND != 0);
+        Some(self.active_host()).filter(|h| h.bt_slot().is_none_or(hears))
+    }
+
+    /// The Bluetooth device slots that are really a host's sound connection over Classic: the host in slot `host`, or
+    /// any for None. A dual-mode host has one address for both (its public one).
+    fn sound_of(&self, host: Option<u8>) -> impl Iterator<Item = &DeviceState> {
+        use kvm_proto::link::bt::{ADDR_CLASSIC, appearance};
+        // A host's public address, as the host gave it or as the controller resolved it (type 2).
+        let same = |h: &[u8; 7], d: &[u8; 7]| h[0] & 1 == 0 && d[0] == ADDR_CLASSIC && h[1..] == d[1..];
+        let hosts = &self.bt.hosts;
+        self.wireless.slots.iter().map(|w| &w.state).filter(move |d| {
+            d.bonded()
+                && appearance::has_sound(d.appearance)
+                && hosts.iter().any(|h| host.is_none_or(|n| n == h.host) && h.bonded() && same(&h.addr, &d.addr))
+        })
+    }
+
+    /// Host slot `n` as the host software sees it, with what its Classic connection does.
+    fn bt_host_info(&self, n: u8) -> Option<ctrl::BtHostInfo> {
+        use kvm_proto::link::bt::{device_flags, host_flags};
+        let mut h = self.bt.info(n)?;
+        if self.sound_of(Some(n)).any(|d| d.flags & device_flags::CONNECTED != 0) {
+            h.flags |= host_flags::SOUND;
+            if self.sound.wireless & ctrl::wireless_sound::PHONE_PLAYS != 0 {
+                h.flags |= host_flags::PLAYS;
+            }
+        }
+        Some(h)
+    }
+
+    /// Device slot `n`, marked if it is only a host's sound connection.
+    fn bt_device_info(&self, n: u8) -> Option<ctrl::BtDeviceInfo> {
+        let mut d = self.wireless.info(n)?;
+        if self.sound_of(None).any(|s| s.dev == n) {
+            d.flags |= kvm_proto::link::bt::device_flags::OF_HOST;
+        }
+        Some(d)
+    }
+
+    /// What the sound output is doing, from the firmware.
+    pub fn set_sound(&mut self, s: ctrl::SoundInfo) {
+        self.sound = s;
+    }
+
+    /// [`set_sound`](Self::set_sound)'s; without a card in use, why a hosted one can't be.
+    fn sound(&self) -> ctrl::SoundInfo {
+        use kvm_audio::uac1::{Unusable, find};
+        let listener = if self.sound.microphone { self.sound_levels().listener } else { None };
+        let sound = ctrl::SoundInfo { listener, ..self.sound };
+        if sound.port.is_some() {
+            return sound;
+        }
+        Port::ALL
+            .iter()
+            .copied()
+            .filter(|p| self.ports[p.index()].state == PortState::Hosted)
+            .find_map(|p| {
+                let state = match find(&self.ports[p.index()].dev.as_ref()?.probed.config) {
+                    Err(Unusable::Class2) => ctrl::SoundState::Class2,
+                    Err(Unusable::Format) => ctrl::SoundState::Format,
+                    _ => return None,
+                };
+                Some(ctrl::SoundInfo { state, port: Some(p), ..sound })
+            })
+            .unwrap_or(sound)
+    }
+
     /// Every diagnostics item, graded (software.md §8.4). Readings that aren't there yet are left out.
     pub fn diag_items(&self) -> Vec<Item, { cdiag::MAX_ITEMS }> {
         let mut v: Vec<Item, { cdiag::MAX_ITEMS }> = Vec::new();
@@ -3582,19 +3775,19 @@ impl Engine {
             add(id::FW_UPDATES, diag::fw_updates(b.fw_updates), b.fw_updates);
         }
 
-        if let Some(b) = &b {
-            add(id::XOSC, if b.xosc_hz != 0 { Grade::Ok } else { Grade::Bad }, b.xosc_hz as i32);
+        if let Some(c) = b.as_ref().and_then(|b| b.clocks) {
+            add(id::XOSC, if c.xosc_hz != 0 { Grade::Ok } else { Grade::Bad }, c.xosc_hz as i32);
             // 1 % for the system clock; the frequency counter resolves 2 kHz, 42 ppm at 48 MHz.
-            let sys = |hz: u32| diag::freq(hz, b.clk_sys_set_hz, 10_000);
+            let sys = |hz: u32| diag::freq(hz, c.clk_sys_set_hz, 10_000);
             let usb = |hz: u32| diag::freq(hz, diag::USB_HZ, 2_500);
-            add(id::PLL_SYS, sys(b.pll_sys_hz), b.pll_sys_hz as i32);
-            add(id::PLL_USB, usb(b.pll_usb_hz), b.pll_usb_hz as i32);
-            let e12 = diag::sys_vs_usb(b.clk_sys_hz, b.clk_usb_hz);
-            add(id::CLK_SYS, sys(b.clk_sys_hz).worse(e12), b.clk_sys_hz as i32);
-            add(id::CLK_USB, usb(b.clk_usb_hz), b.clk_usb_hz as i32);
-            add(id::CLK_PERI, if b.clk_peri_hz != 0 { Grade::Ok } else { Grade::Bad }, b.clk_peri_hz as i32);
-            add(id::CLK_ADC, diag::freq(b.clk_adc_hz, diag::USB_HZ, 10_000), b.clk_adc_hz as i32);
-            add(id::ROSC, Grade::Info, b.rosc_hz as i32);
+            add(id::PLL_SYS, sys(c.pll_sys_hz), c.pll_sys_hz as i32);
+            add(id::PLL_USB, usb(c.pll_usb_hz), c.pll_usb_hz as i32);
+            let e12 = diag::sys_vs_usb(c.clk_sys_hz, c.clk_usb_hz);
+            add(id::CLK_SYS, sys(c.clk_sys_hz).worse(e12), c.clk_sys_hz as i32);
+            add(id::CLK_USB, usb(c.clk_usb_hz), c.clk_usb_hz as i32);
+            add(id::CLK_PERI, if c.clk_peri_hz != 0 { Grade::Ok } else { Grade::Bad }, c.clk_peri_hz as i32);
+            add(id::CLK_ADC, diag::freq(c.clk_adc_hz, diag::USB_HZ, 10_000), c.clk_adc_hz as i32);
+            add(id::ROSC, Grade::Info, c.rosc_hz as i32);
         }
         for k in 0..2 {
             let c = if self.selftest & [ctrl::selftest::AT32_XTAL1, ctrl::selftest::AT32_XTAL2][k] != 0 {
@@ -4038,9 +4231,10 @@ impl Engine {
         match v {
             ConfigValue::Hotkey(..) | ConfigValue::DoubleTapMs(_) => self.hotkeys.configure(&self.config),
             ConfigValue::BtPolicy(i, policy) => self.emit(Output::Bt(BtOut::Policy { host: i + 1, policy })),
-            // The mouse interface changes: both PCs enumerate it again.
+            // The mouse interface changes: the PCs enumerate the KVM again.
             ConfigValue::PcPolling(_) | ConfigValue::AbsPointer(_) => self.rebuild_presentation(),
-            ConfigValue::Vial(_) => {
+            // (Another PC for the microphone changes nothing here.)
+            ConfigValue::Vial(_) | ConfigValue::SoundCard(_) | ConfigValue::MicRoute(_) => {
                 // The endpoint budget changed: every port is decided again, then the interfaces are rebuilt.
                 self.redecide([false; PORTS]);
                 self.rebuild_presentation();
@@ -4329,7 +4523,7 @@ impl Engine {
                 if !self.bt.present {
                     return Err(ErrorCode::Unsupported);
                 }
-                Response::BtHost(self.bt.info(*n).ok_or(ErrorCode::InvalidValue)?)
+                Response::BtHost(self.bt_host_info(*n).ok_or(ErrorCode::InvalidValue)?)
             }
             Request::BtPair(on) => {
                 if !self.bt.present {
@@ -4358,7 +4552,12 @@ impl Engine {
                 if self.bt.active.is_some_and(|a| *n == 0xFF || a == *n) {
                     self.switch(Target::Toggle, SwitchSource::Software);
                 }
+                // Its sound connection goes with it: to the user the two are one host.
+                let sound = self.sound_of((*n != 0xFF).then_some(*n)).fold(0u8, |m, d| m | 1 << (d.dev - 1));
                 self.emit(Output::Bt(BtOut::Forget(*n)));
+                for i in (0..ctrl::BT_DEVICES as u8).filter(|i| sound & 1 << i != 0) {
+                    self.emit(Output::Bt(BtOut::ForgetDevice(i + 1)));
+                }
                 Response::Ok
             }
             Request::BtPasskey(v) => {
@@ -4375,7 +4574,7 @@ impl Engine {
                 if !self.bt.present {
                     return Err(ErrorCode::Unsupported);
                 }
-                Response::BtDevice(self.wireless.info(*n).ok_or(ErrorCode::InvalidValue)?)
+                Response::BtDevice(self.bt_device_info(*n).ok_or(ErrorCode::InvalidValue)?)
             }
             Request::BtScan(on) => {
                 if !self.bt.present {
@@ -4679,6 +4878,14 @@ impl Engine {
                 let (offered, taken) = self.outputs(*h);
                 Response::Outputs { host: *h, offered, taken }
             }
+            Request::GetSound => Response::Sound(self.sound()),
+            Request::SoundTest(seconds) => {
+                if self.sound_port().is_none() && self.sound.wireless & ctrl::wireless_sound::HEADSET == 0 {
+                    return Err(ErrorCode::NoDevice);
+                }
+                self.emit(Output::SoundTest(*seconds));
+                Response::Ok
+            }
             Request::PlaceCursor(placement) => {
                 // Only a PC has a cursor (not the service port).
                 let pc = pc.ok_or(ErrorCode::NotActive)?;
@@ -4888,6 +5095,15 @@ mod tests {
     use super::*;
     use crate::usbdesc::fixtures::GAMING_MOUSE_CONFIG;
     use kvm_hid::normalized;
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "needs --release: unoptimised code fills gaps with anything")]
+    fn built_in_place_is_the_empty_engine() {
+        let (differ, written) = kvm_proto::place::check::differences(Engine::empty, Engine::place);
+        assert!(differ.is_empty(), "{} bytes differ, from {}", differ.len(), differ[0]);
+        // The keymaps alone; the rest of the engine is mostly room that empty vectors leave as it is.
+        assert!(written > 27_000, "{written}");
+    }
     use kvm_proto::ctrl::{AxisCal, DeviceMsg, GamepadOut, Hotkey};
     use kvm_proto::descset::DescSet;
 
@@ -4939,7 +5155,7 @@ mod tests {
     #[test]
     fn initial_descriptor_set_is_valid() {
         let mut e = engine();
-        assert_eq!(drain(&mut e), [Output::DescriptorSetChanged]);
+        assert_eq!(drain(&mut e), [Output::DescriptorSetChanged, Output::SoundLevels(e.sound_levels())]);
         let set = DescSet::parse(e.descriptor_set()).unwrap();
         assert!(set.device().is_some());
         assert_eq!(e.presentation().control.ep_out, 0x04);
@@ -5346,16 +5562,181 @@ mod tests {
     }
 
     #[test]
+    fn the_pcs_sound_card_and_its_volumes() {
+        let mut e = engine();
+        assert_eq!(e.presentation.sound, None, "off until asked for");
+        let without = e.descriptor_crc();
+        drain(&mut e);
+        e.set_config(ConfigValue::SoundCard(true), Origin::Software).unwrap();
+        assert!(e.presentation.sound.is_some() && e.descriptor_crc() != without);
+        assert!(drain(&mut e).contains(&Output::DescriptorSetChanged));
+        // A volume reaches the mix and leaves the PCs' devices alone.
+        let half = SoundVolume { percent: 50, muted: true };
+        e.set_config(ConfigValue::SoundVolume(1, half), Origin::Software).unwrap();
+        let out = drain(&mut e);
+        assert!(out.contains(&Output::SoundLevels(e.sound_levels())) && !out.contains(&Output::DescriptorSetChanged));
+        assert_eq!(e.sound_levels().pcs, [SoundVolume::FULL, half, SoundVolume::FULL, SoundVolume::FULL]);
+        let loud = SoundVolume { percent: 101, muted: false };
+        assert!(e.set_config(ConfigValue::SoundMaster(loud), Origin::Software).is_err());
+    }
+
+    #[test]
+    fn the_microphone_follows_its_route() {
+        let mut e = engine();
+        let without = e.descriptor_crc();
+        assert_eq!((e.presentation.mic, e.sound_levels().listener), (None, None), "off until asked for");
+        drain(&mut e);
+        e.set_config(ConfigValue::MicRoute(MicRoute::Active), Origin::Software).unwrap();
+        let with = e.descriptor_crc();
+        assert!(e.presentation.mic.is_some() && with != without);
+        assert!(drain(&mut e).contains(&Output::SoundLevels(e.sound_levels())));
+        assert_eq!(e.sound_levels().listener, Some(Host::Pc1));
+        // It goes along with the keyboard, however that is switched, and the PCs' devices stay as they are.
+        for pc in [Pc::Pc2, Pc::Pc1] {
+            e.switch(if pc == Pc::Pc2 { Target::Pc2 } else { Target::Pc1 }, SwitchSource::Software);
+            let out = drain(&mut e);
+            let told = out.iter().filter_map(|o| if let Output::SoundLevels(l) = o { Some(l.listener) } else { None });
+            assert_eq!(told.collect::<std::vec::Vec<_>>(), [Some(Host::pc(pc))]);
+            assert!(!out.contains(&Output::DescriptorSetChanged));
+        }
+        // Or stays with one PC.
+        e.set_config(ConfigValue::MicRoute(MicRoute::Pc2), Origin::Software).unwrap();
+        assert_eq!((e.sound_levels().listener, e.descriptor_crc()), (Some(Host::Pc2), with));
+        e.set_config(ConfigValue::MicRoute(MicRoute::Off), Origin::Software).unwrap();
+        assert_eq!((e.sound_levels().listener, e.descriptor_crc()), (None, without));
+    }
+
+    #[test]
+    fn a_bluetooth_host_hears_the_microphone_if_it_has_the_sound() {
+        let mut e = with_bt();
+        assert_eq!((e.sound_levels().card, e.sound_levels().microphone), (false, false));
+        e.set_config(ConfigValue::MicRoute(MicRoute::Active), Origin::Software).unwrap();
+        e.set_config(ConfigValue::SoundCard(true), Origin::Software).unwrap();
+        assert_eq!((e.sound_levels().card, e.sound_levels().microphone), (true, true));
+        e.switch(Target::Bt2, SwitchSource::Software);
+        assert_eq!(e.bt_active(), Some(2));
+        // Without LE Audio nobody does: the PC before least of all.
+        assert_eq!(e.sound_levels().listener, None);
+        drain(&mut e);
+        e.bt_host(bt_host(2, BT_READY | kvm_proto::link::bt::host_flags::SOUND));
+        assert_eq!(e.sound_levels().listener, Some(Host::Bt2));
+        assert!(drain(&mut e).contains(&Output::SoundLevels(e.sound_levels())));
+        e.switch(Target::Pc2, SwitchSource::Software);
+        assert_eq!(e.sound_levels().listener, Some(Host::Pc2));
+    }
+
+    #[test]
+    fn a_hosts_sound_connection_is_part_of_the_host() {
+        use kvm_proto::link::bt::{ADDR_CLASSIC, appearance, device_flags as f, host_flags as h};
+        let mut e = with_bt();
+        // The host in slot 2 has 0, 1, 2, 3, 4, 5, 2, the public address it uses over Classic too. Slot 3's phone is a
+        // stranger, and slot 4 a keyboard with an address like the host's.
+        let state = |dev, appearance, addr| DeviceState {
+            dev,
+            flags: f::BONDED | f::CONNECTED | f::ENCRYPTED,
+            appearance,
+            addr,
+            map_len: 0,
+            map_crc: 0,
+            ..wireless_state(dev, &[])
+        };
+        e.bt_device(state(2, appearance::COMPUTER, [ADDR_CLASSIC, 1, 2, 3, 4, 5, 2]), "Laptop");
+        e.bt_device(state(3, appearance::PHONE, [ADDR_CLASSIC, 1, 2, 3, 4, 5, 9]), "Phone");
+        e.bt_device(state(4, appearance::KEYBOARD, [0, 1, 2, 3, 4, 5, 2]), "Keyboard");
+        let device = |e: &mut Engine, n| match ask(e, Request::GetBtDevice(n)) {
+            Response::BtDevice(d) => d.flags & f::OF_HOST != 0,
+            r => panic!("{r:?}"),
+        };
+        let host = |e: &mut Engine, n| match ask(e, Request::GetBtHost(n)) {
+            Response::BtHost(i) => i.flags & (h::SOUND | h::PLAYS),
+            r => panic!("{r:?}"),
+        };
+        assert_eq!([2, 3, 4].map(|n| device(&mut e, n)), [true, false, false]);
+        assert_eq!([1, 2].map(|n| host(&mut e, n)), [0, h::SOUND]);
+        // The controller says so when it resolved the address itself; a random one is no Classic address.
+        for (kind, is) in [(2, true), (1, false), (0, true)] {
+            let h = bt_host(2, BT_READY);
+            e.bt_host(BtHostState { addr: [kind, 1, 2, 3, 4, 5, 2], ..h });
+            assert_eq!(device(&mut e, 2), is, "address type {kind}");
+        }
+        let wireless = ctrl::wireless_sound::PHONE | ctrl::wireless_sound::PHONE_PLAYS;
+        e.set_sound(ctrl::SoundInfo { wireless, ..ctrl::SoundInfo::NONE });
+        assert_eq!(host(&mut e, 2), h::SOUND | h::PLAYS);
+        // Away, it is still the host's.
+        e.bt_device(
+            DeviceState { flags: f::BONDED, ..state(2, appearance::COMPUTER, [ADDR_CLASSIC, 1, 2, 3, 4, 5, 2]) },
+            "Laptop",
+        );
+        assert_eq!((device(&mut e, 2), host(&mut e, 2)), (true, 0));
+        // Forgotten together; another host's forgetting leaves it.
+        drain(&mut e);
+        let forgotten = |out: &[Output]| -> std::vec::Vec<BtOut> {
+            let of = |o: &Output| match o {
+                Output::Bt(b @ (BtOut::Forget(_) | BtOut::ForgetDevice(_))) => Some(b.clone()),
+                _ => None,
+            };
+            out.iter().filter_map(of).collect()
+        };
+        assert_eq!(ask(&mut e, Request::BtForget(1)), Response::Ok);
+        assert_eq!(forgotten(&drain(&mut e)), [BtOut::Forget(1)]);
+        assert_eq!(ask(&mut e, Request::BtForget(2)), Response::Ok);
+        assert_eq!(forgotten(&drain(&mut e)), [BtOut::Forget(2), BtOut::ForgetDevice(2)]);
+    }
+
+    #[test]
+    fn a_sound_card_is_the_sound_output() {
+        // 48 kHz, 16 bit, stereo out; `protocol` 0x20 makes it a Class 2 card.
+        let card = |protocol: u8| {
+            #[rustfmt::skip]
+            let d = [
+                9, 2, 77, 0, 2, 1, 0, 0x80, 50,
+                9, 4, 0, 0, 0, 1, 1, protocol, 0,
+                9, 4, 1, 0, 0, 1, 2, protocol, 0,
+                9, 4, 1, 1, 1, 1, 2, protocol, 0,
+                7, 0x24, 1, 1, 1, 1, 0,
+                11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xBB, 0,
+                9, 5, 0x01, 0x09, 196, 0, 1, 0, 0,
+                7, 0x25, 1, 1, 0, 0, 0,
+                7, 0x24, 0xFF, 0, 0, 0, 0,
+            ];
+            Probed { config: Vec::from_slice(&d).unwrap(), ..Default::default() }
+        };
+        let mut e = engine();
+        assert_eq!(ask(&mut e, Request::SoundTest(5)), Response::Error(ErrorCode::NoDevice));
+        e.port_attached(Port::Aux1, &card(0));
+        assert_eq!(e.sound_port(), Some(Port::Aux1));
+        drain(&mut e);
+        assert_eq!(ask(&mut e, Request::SoundTest(5)), Response::Ok);
+        assert!(drain(&mut e).contains(&Output::SoundTest(5)));
+        // Off: the KVM leaves it alone.
+        e.set_config(ConfigValue::Mode(Device::Aux1, PortMode::Off), Origin::Device).unwrap();
+        assert_eq!(e.sound_port(), None);
+        e.port_detached(Port::Aux1);
+        e.port_attached(Port::Aux1, &card(0x20));
+        assert_eq!(e.sound_port(), None);
+        let Response::Sound(s) = ask(&mut e, Request::GetSound) else { panic!() };
+        assert_eq!((s.state, s.port), (ctrl::SoundState::Class2, Some(Port::Aux1)));
+        // A Bluetooth headset is an output as well, whatever the card.
+        assert_eq!(ask(&mut e, Request::SoundTest(5)), Response::Error(ErrorCode::NoDevice));
+        let wireless = ctrl::wireless_sound::HEADSET;
+        e.set_sound(ctrl::SoundInfo { wireless, microphone: true, ..ctrl::SoundInfo::NONE });
+        assert_eq!(ask(&mut e, Request::SoundTest(5)), Response::Ok);
+        let Response::Sound(s) = ask(&mut e, Request::GetSound) else { panic!() };
+        assert_eq!((s.state, s.wireless), (ctrl::SoundState::Class2, wireless));
+        e.port_detached(Port::Aux1);
+        e.set_config(ConfigValue::MicRoute(ctrl::MicRoute::Pc2), Origin::Device).unwrap();
+        let Response::Sound(s) = ask(&mut e, Request::GetSound) else { panic!() };
+        assert_eq!((s.state, s.port, s.listener), (ctrl::SoundState::NoCard, None, Some(Host::Pc2)));
+    }
+
+    #[test]
     fn webcam_goes_passthrough_and_follows_the_active_pc() {
         let mut e = engine();
         drain(&mut e);
         let cam =
             Probed { config: Vec::from_slice(crate::usbdesc::fixtures::WEBCAM_CONFIG).unwrap(), ..Default::default() };
         e.port_attached(Port::Aux2, &cam);
-        assert_eq!(
-            drain(&mut e)[0],
-            Output::Route { port: Port::Aux2, route: Route::Pc(Pc::Pc1), power_cycle: false }
-        );
+        assert_eq!(drain(&mut e)[0], Output::Route { port: Port::Aux2, route: Route::Pc(Pc::Pc1), power_cycle: false });
         e.port_detached(Port::Aux2); // Hub-0 sees it leave: ignored
         assert_eq!(e.port_info(Port::Aux2).state, PortState::Passthrough);
         e.switch(Target::Toggle, SwitchSource::Key);

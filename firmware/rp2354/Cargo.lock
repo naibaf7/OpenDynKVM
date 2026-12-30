@@ -861,11 +861,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-audio"
+version = "0.1.83"
+dependencies = [
+ "defmt",
+]
+
+[[package]]
 name = "kvm-core"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "defmt",
  "heapless 0.9.3",
+ "kvm-audio",
  "kvm-hid",
  "kvm-map",
  "kvm-proto",
@@ -873,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-hid"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "defmt",
  "heapless 0.9.3",
@@ -881,17 +889,18 @@ dependencies = [
 
 [[package]]
 name = "kvm-map"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "defmt",
  "heapless 0.9.3",
  "kvm-hid",
+ "kvm-proto",
  "xz2",
 ]
 
 [[package]]
 name = "kvm-proto"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "defmt",
  "heapless 0.9.3",
@@ -915,6 +924,7 @@ dependencies = [
  "embassy-usb-host",
  "embedded-io-async 0.7.0",
  "heapless 0.9.3",
+ "kvm-audio",
  "kvm-core",
  "kvm-hid",
  "kvm-proto",

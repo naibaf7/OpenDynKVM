@@ -13,9 +13,13 @@
 //!   or one its IRK resolves) and connects at once.
 //! - **Reports:** each input report's notification goes to the RP2354B with its report ID ([`BtMsg::DeviceInput`]);
 //!   output reports (a keyboard's LEDs) come back the other way ([`BtMsg::DeviceOutput`]).
-//! - **Classic devices** (the ESP32's firmware only, [`classic`]): its Classic host keeps its pads in the same slots, a
-//!   Classic address (type [`ADDR_CLASSIC`]) and the link key where an LE device has its LTK; this module's LE side
-//!   leaves those slots alone.
+//! - **Classic devices** (feature `classic`: the ESP32's firmware and the ESP32-S31's, [`classic`]): the Classic host
+//!   keeps its pads in the same slots, a Classic address (type [`ADDR_CLASSIC`]) and the link key where an LE device
+//!   has its LTK; this module's LE side leaves those slots alone.
+//! - **LE Audio devices** (feature `le-audio`: the ESP32-S31's firmware, [`crate::leaudio`]): headsets and earbuds,
+//!   found, paired and reconnected as the others, for their sound instead of reports. They mostly advertise in the
+//!   newer, extended way, so with this feature every scan and connection is of that kind: a controller takes no mix of
+//!   the two.
 
 use core::cell::RefCell;
 use core::ops::ControlFlow;
@@ -111,13 +115,16 @@ static OUTPUT: [Channel<CriticalSectionRawMutex, Queued, 4>; MAX_DEVICES] = [con
 /// Each slot's connection task: let the device go (forgotten).
 static DROP: [Signal<CriticalSectionRawMutex, ()>; MAX_DEVICES] = [const { Signal::new() }; MAX_DEVICES];
 
+/// Advertising data kept from a report: a legacy one's most, or what an audio device's announcement takes.
+const ADV_DATA: usize = if cfg!(feature = "le-audio") { 128 } else { 31 };
+
 #[derive(Clone, Copy)]
 struct Adv {
     addr: Address,
     rssi: i8,
     connectable: bool,
     scan_response: bool,
-    data: [u8; 31],
+    data: [u8; ADV_DATA],
     len: u8,
 }
 
@@ -131,8 +138,8 @@ impl EventHandler for Handler {
 
     fn on_adv_reports(&self, reports: LeAdvReportsIter) {
         for r in reports.flatten() {
-            let mut data = [0u8; 31];
-            let n = r.data.len().min(31);
+            let mut data = [0u8; ADV_DATA];
+            let n = r.data.len().min(ADV_DATA);
             data[..n].copy_from_slice(&r.data[..n]);
             // ADV_IND 0, ADV_DIRECT_IND 1, ADV_SCAN_IND 2, ADV_NONCONN_IND 3, SCAN_RSP 4.
             let kind = r.event_kind as u8;
@@ -141,6 +148,24 @@ impl EventHandler for Handler {
                 rssi: r.rssi,
                 connectable: kind <= 1,
                 scan_response: kind == 4,
+                data,
+                len: n as u8,
+            };
+            let _ = ADV.try_send(adv);
+        }
+    }
+
+    #[cfg(feature = "le-audio")]
+    fn on_ext_adv_reports(&self, reports: LeExtAdvReportsIter) {
+        for r in reports.flatten() {
+            let mut data = [0u8; ADV_DATA];
+            let n = r.data.len().min(ADV_DATA);
+            data[..n].copy_from_slice(&r.data[..n]);
+            let adv = Adv {
+                addr: Address::new(r.addr_kind, r.addr),
+                rssi: r.rssi,
+                connectable: r.event_kind.connectable() && !r.event_kind.scan_response(),
+                scan_response: r.event_kind.scan_response(),
                 data,
                 len: n as u8,
             };
@@ -176,8 +201,8 @@ fn report(slot: usize) {
                 st.map_len = d.map.len() as u16;
                 st.map_crc = crc32(&d.map);
                 // A Classic pad's reports go in its USB form, whose IDs pick its profile.
-                #[cfg(target_arch = "xtensa")]
-                if is_classic(d) {
+                #[cfg(feature = "classic")]
+                if is_classic(d) && !appearance::is_sound(d.appearance) {
                     (st.vid, st.pid) = (kvm_classic::pad::VID, kvm_classic::pad::PID);
                 }
                 name = d.name.clone();
@@ -246,11 +271,11 @@ pub fn handle(msg: &BtMsg, stack: &'static St) {
                 s.seen.clear();
             });
             event(if on { EventKind::ScanOpen } else { EventKind::ScanClosed }, 0, seconds as u32);
-            #[cfg(target_arch = "xtensa")]
+            #[cfg(feature = "classic")]
             crate::classic::ask(crate::classic::Ask::Scan(on));
             WAKE.signal(());
         }
-        #[cfg(target_arch = "xtensa")]
+        #[cfg(feature = "classic")]
         BtMsg::PairDevice { addr } if addr[0] == ADDR_CLASSIC => {
             if with(|s| s.scan_until.take().is_some()) {
                 event(EventKind::ScanClosed, 0, 0);
@@ -275,7 +300,7 @@ pub fn handle(msg: &BtMsg, stack: &'static St) {
             // Out of the stack's keys too, or the device would get back in encrypted without pairing.
             crate::ble::tidy_keys(stack);
             for slot in (0..MAX_DEVICES).filter(|&i| picked(i)) {
-                #[cfg(target_arch = "xtensa")]
+                #[cfg(feature = "classic")]
                 crate::classic::ask(crate::classic::Ask::Drop(slot));
                 DROP[slot].signal(());
                 set_flags(slot, |d| d.flags &= !(device_flags::BONDED | device_flags::READY));
@@ -312,7 +337,7 @@ fn send_map(dev: u8) {
     }
 }
 
-/// A Classic device's slot (the ESP32's [`classic`] host keeps it).
+/// A Classic device's slot (the [`classic`] host keeps it).
 fn is_classic(d: &Device) -> bool {
     d.address[0] == ADDR_CLASSIC
 }
@@ -337,17 +362,31 @@ fn missing(s: &State) -> bool {
     (0..MAX_DEVICES).any(|i| s.bonds.slots[i].as_ref().is_some_and(|d| !is_classic(d)) && !s.live[i])
 }
 
+/// The other one of a pair of earbuds is looked for.
+fn seeking() -> bool {
+    #[cfg(feature = "le-audio")]
+    return crate::leaudio::seeking();
+    #[cfg(not(feature = "le-audio"))]
+    false
+}
+
 fn looking(s: &State) -> bool {
     s.scan_until.is_some_and(|t| Instant::now() < t)
 }
 
-/// What an advertisement says: discoverable (LE Limited or General), a HID device (its service or appearance), its
-/// name and appearance.
+/// What an advertisement says: discoverable (LE Limited or General), a device of use to the KVM (HID, by its service or
+/// appearance; LE Audio), its name and appearance.
 struct Ad<'a> {
     discoverable: Option<bool>,
     hid: bool,
     name: Option<&'a str>,
     appearance: Option<u16>,
+}
+
+/// An LE Audio device's appearance: a headset, unless it says something the KVM knows.
+#[cfg(feature = "le-audio")]
+fn sound_appearance(a: Option<u16>) -> u16 {
+    a.filter(|a| appearance::plays(*a)).unwrap_or(appearance::HEADSET)
 }
 
 fn parse_ad(data: &[u8]) -> Ad<'_> {
@@ -371,7 +410,17 @@ fn parse_ad(data: &[u8]) -> Ad<'_> {
     if ad.appearance.is_some_and(appearance::is_hid) {
         ad.hid = true;
     }
+    #[cfg(feature = "le-audio")]
+    if kvm_leaudio::ad::parse(data).audio {
+        ad.hid = true;
+        ad.appearance = Some(sound_appearance(ad.appearance));
+    }
     ad
+}
+
+/// A device known by its address alone.
+fn peer(addr: Address) -> Identity {
+    Identity { addr, irk: None }
 }
 
 /// An advertisement seen while looking for devices: a HID device that may be paired goes to the RP2354B.
@@ -381,7 +430,7 @@ fn seen(adv: &Adv) {
     let now = Instant::now();
     let out = with(|s| {
         // A bonded device isn't one to pair.
-        if s.bonds.slot_of(&Identity { addr: adv.addr, irk: None }).is_some() || bonded_at(s, &adv.addr).is_some() {
+        if s.bonds.slot_of(&peer(adv.addr)).is_some() || bonded_at(s, &adv.addr).is_some() {
             return None;
         }
         let i = match s.seen.iter().position(|e| e.addr == addr) {
@@ -450,7 +499,18 @@ fn reconnect_scan() -> ScanConfig<'static> {
     }
 }
 
-fn connect_params() -> RequestedConnParams {
+/// The connection's parameters: short intervals for input. Sound has streams of its own next to the connection, and
+/// their controller likes an interval that is a multiple of theirs (10 ms).
+fn connect_params(sound: bool) -> RequestedConnParams {
+    if sound {
+        return RequestedConnParams {
+            min_connection_interval: Duration::from_millis(30),
+            max_connection_interval: Duration::from_millis(30),
+            max_latency: 0,
+            supervision_timeout: Duration::from_secs(4),
+            ..Default::default()
+        };
+    }
     RequestedConnParams {
         min_connection_interval: Duration::from_micros(7_500),
         max_connection_interval: Duration::from_millis(15),
@@ -481,6 +541,7 @@ pub async fn central(spawner: Spawner, stack: &'static St) {
             event(EventKind::ScanClosed, 0, 0);
         }
         let (scan, watch, until) = with(|s| (looking(s), missing(s), s.scan_until));
+        let watch = watch || seeking();
         if !scan && !watch {
             WAKE.wait().await;
             continue;
@@ -496,12 +557,18 @@ pub async fn central(spawner: Spawner, stack: &'static St) {
         };
         let found = {
             let mut scanner = Scanner::new(&mut central);
-            let Ok(session) = scanner.scan(&config).await else {
+            #[cfg(not(feature = "le-audio"))]
+            let session = scanner.scan(&config).await;
+            #[cfg(feature = "le-audio")]
+            let session = scanner.scan_ext(&config).await;
+            let Ok(session) = session else {
                 Timer::after_millis(200).await;
                 continue;
             };
             while ADV.try_receive().is_ok() {}
-            let deadline = until.unwrap_or(Instant::now() + Duration::from_secs(3600));
+            // Looked for only so long: looked at again now and then.
+            let most = Duration::from_secs(if seeking() { 10 } else { 3600 });
+            let deadline = until.unwrap_or(Instant::now() + most);
             let found = loop {
                 match select3(ADV.receive(), WAKE.wait(), Timer::at(deadline)).await {
                     Either3::First(adv) => {
@@ -512,6 +579,15 @@ pub async fn central(spawner: Spawner, stack: &'static St) {
                         }
                         if with(|s| looking(s)) {
                             seen(&adv);
+                        }
+                        #[cfg(feature = "le-audio")]
+                        if adv.connectable
+                            && with(|s| free_slot(s).is_some() && s.bonds.slot_of(&peer(adv.addr)).is_none())
+                            && crate::leaudio::belongs(&adv.data[..adv.len as usize])
+                        {
+                            log::line(format_args!("devices: the other earbud is there"));
+                            with(|s| s.to_pair = Some(adv.addr.to_bytes()));
+                            break None;
                         }
                     }
                     _ => break None,
@@ -529,15 +605,24 @@ pub async fn central(spawner: Spawner, stack: &'static St) {
 type Central = trouble_host::prelude::Central<'static, Controller, DefaultPacketPool>;
 type Conn = Connection<'static, DefaultPacketPool>;
 
+/// Connects, by the same kind of command as the scans.
+async fn connect(central: &mut Central, config: &ConnectConfig<'_>) -> Option<Conn> {
+    #[cfg(not(feature = "le-audio"))]
+    return central.connect(config).await.ok();
+    #[cfg(feature = "le-audio")]
+    central.connect_ext(config).await.ok()
+}
+
 /// Connects to bonded device `slot`, which advertises from `addr`.
 async fn reconnect(spawner: Spawner, central: &mut Central, stack: &'static St, slot: usize, addr: Address) {
     let list = [addr];
+    let sound = with(|s| s.bonds.slots[slot].as_ref().is_some_and(|d| appearance::is_sound(d.appearance)));
     let config = ConnectConfig {
         scan_config: ScanConfig { filter_accept_list: &list, ..reconnect_scan() },
-        connect_params: connect_params(),
+        connect_params: connect_params(sound),
     };
-    let conn = match with_timeout(Duration::from_secs(3), central.connect(&config)).await {
-        Ok(Ok(c)) => c,
+    let conn = match with_timeout(Duration::from_secs(3), connect(central, &config)).await {
+        Ok(Some(c)) => c,
         _ => return,
     };
     let mine = with(|s| {
@@ -561,12 +646,14 @@ async fn pair(spawner: Spawner, central: &mut Central, stack: &'static St, addr:
     };
     stage(DevicePairing::Connecting, Some(slot));
     let list = [address_of(&addr)];
+    // The other earbud comes by itself, unseen in the list.
+    let sound = with(|s| s.seen.iter().find(|e| e.addr == addr).map(|e| appearance::is_sound(e.appearance)));
     let config = ConnectConfig {
         scan_config: ScanConfig { filter_accept_list: &list, ..Default::default() },
-        connect_params: connect_params(),
+        connect_params: connect_params(sound.unwrap_or(cfg!(feature = "le-audio"))),
     };
-    let conn = match with_timeout(CONNECT_TIMEOUT, central.connect(&config)).await {
-        Ok(Ok(c)) => c,
+    let conn = match with_timeout(CONNECT_TIMEOUT, connect(central, &config)).await {
+        Ok(Some(c)) => c,
         _ => {
             log::line(format_args!("device {}: not reached", slot + 1));
             with(|s| s.live[slot] = false);
@@ -694,7 +781,7 @@ async fn encrypted_with_key(slot: usize, conn: &Conn, stack: &'static St, from: 
     }
 }
 
-type Client = GattClient<'static, Controller, DefaultPacketPool, 16>;
+pub type Client = GattClient<'static, Controller, DefaultPacketPool, 16>;
 
 /// Tries at making a connection's GATT client, `CLIENT_RETRY` apart, before the connection goes.
 const CLIENT_TRIES: u32 = 10;
@@ -755,6 +842,14 @@ async fn discover(client: &Client, bond: &BondInformation, addr: &[u8; 7]) -> Op
     let (name, appearance) =
         with(|s| s.seen.iter().find(|e| e.addr == *addr).map(|e| (e.name.clone(), e.appearance))).unwrap_or_default();
     (d.name, d.appearance) = (name, appearance);
+    // Asked for by its service: an audio device may have more services than `services` holds.
+    #[cfg(feature = "le-audio")]
+    if crate::leaudio::is_audio(client).await {
+        d.appearance = sound_appearance(Some(d.appearance));
+        let service = async |u| client.services_by_uuid(&Uuid::new_short(u)).await.ok()?.first().cloned();
+        read_common(client, &mut d, service(BATTERY_SERVICE).await, service(GAP_SERVICE).await).await;
+        return Some(d);
+    }
     let services = client.services().await.ok()?;
     let short = Uuid::new_short;
     let hid = services.iter().find(|s| s.uuid() == short(HID_SERVICE))?;
@@ -803,15 +898,23 @@ async fn discover(client: &Client, bond: &BondInformation, addr: &[u8; 7]) -> Op
     if d.map.is_empty() || !d.reports.iter().any(|r| r.kind == Report::INPUT) {
         return None;
     }
-    if let Some(bas) = services.iter().find(|s| s.uuid() == short(BATTERY_SERVICE))
-        && let Ok(cs) = client.characteristics::<4>(bas).await
+    let service = |u| services.iter().find(|s| s.uuid() == short(u)).cloned();
+    read_common(client, &mut d, service(BATTERY_SERVICE), service(GAP_SERVICE)).await;
+    Some(d)
+}
+
+/// Where a new device's battery level is, and its name if it didn't advertise one.
+async fn read_common(client: &Client, d: &mut Device, battery: Option<ServiceHandle>, gap: Option<ServiceHandle>) {
+    let short = Uuid::new_short;
+    if let Some(bas) = battery
+        && let Ok(cs) = client.characteristics::<4>(&bas).await
         && let Some(c) = cs.iter().find(|c| c.uuid == short(BATTERY_LEVEL))
     {
         d.battery = (c.handle, c.cccd_handle.unwrap_or(0));
     }
     if d.name.is_empty()
-        && let Some(gap) = services.iter().find(|s| s.uuid() == short(GAP_SERVICE))
-        && let Ok(cs) = client.characteristics::<8>(gap).await
+        && let Some(gap) = gap
+        && let Ok(cs) = client.characteristics::<8>(&gap).await
         && let Some(c) = cs.iter().find(|c| c.uuid == short(DEVICE_NAME))
     {
         let mut b = [0u8; NAME_MAX];
@@ -819,7 +922,6 @@ async fn discover(client: &Client, bond: &BondInformation, addr: &[u8; 7]) -> Op
             d.name = kvm_proto::ctrl::bt_device_name(core::str::from_utf8(&b[..n]).unwrap_or(""));
         }
     }
-    Some(d)
 }
 
 /// LE device connections at once: one per slot, whatever the other slots hold (a slot takes an LE device or a Classic
@@ -838,6 +940,8 @@ async fn connected(slot: usize, new: bool, mine: u32, conn: Conn, stack: &'stati
     log::line(format_args!("device {dev}: connected{}", if new { " (pairing)" } else { "" }));
     let current = || with(|s| s.conn_gen[slot] == mine);
     let addr = conn.peer_address().to_bytes();
+    #[cfg(feature = "le-audio")]
+    let link = conn.handle().raw();
     set_flags(slot, |d| {
         d.flags |= device_flags::CONNECTED;
         d.flags &= !(device_flags::ENCRYPTED | device_flags::READY);
@@ -930,6 +1034,13 @@ async fn connected(slot: usize, new: bool, mine: u32, conn: Conn, stack: &'stati
             log::line(format_args!("device {dev}: its reports didn't answer, letting it go"));
             return;
         }
+        #[cfg(feature = "le-audio")]
+        if appearance::is_sound(d.appearance) {
+            let ready = || set_flags(slot, |s| s.flags |= device_flags::READY);
+            let session = crate::leaudio::session(slot, link, new, d.ltk.to_le_bytes(), &client, ready);
+            select(session, DROP[slot].wait()).await;
+            return;
+        }
         let Ok(mut listener) = client.listen_all() else { return };
         set_flags(slot, |s| s.flags |= device_flags::READY);
         loop {
@@ -972,6 +1083,8 @@ async fn connected(slot: usize, new: bool, mine: u32, conn: Conn, stack: &'stati
         }
     };
     let _ = select3(client.task(), work, events).await;
+    #[cfg(feature = "le-audio")]
+    crate::leaudio::left(link);
     end(slot, new, mine, &conn, stack, current());
 }
 
@@ -1010,9 +1123,9 @@ fn end(slot: usize, new: bool, mine: u32, conn: &Conn, stack: &'static St, curre
     WAKE.signal(());
 }
 
-/// The device slots as the ESP32's Classic host uses them (`firmware/esp32/src/classic.rs`): its pads' bonds, states
+/// The device slots as the Classic host uses them (`firmware/esp32/src/classic.rs`): its pads' bonds, states
 /// and reports go through here, so that the RP2354B sees them as it sees an LE device's.
-#[cfg(target_arch = "xtensa")]
+#[cfg(feature = "classic")]
 pub mod classic {
     use super::*;
 
@@ -1027,6 +1140,20 @@ pub mod classic {
             return;
         }
         link::send(&BtMsg::Found { addr, rssi, appearance, name });
+    }
+
+    /// The device in `slot` came by itself: the looking ends.
+    #[cfg(feature = "bt-audio")]
+    pub fn stop_looking() {
+        if with(|s| s.scan_until.take().is_some()) {
+            event(EventKind::ScanClosed, 0, 0);
+        }
+    }
+
+    /// What the device bonded in `slot` is.
+    #[cfg(feature = "bt-audio")]
+    pub fn appearance(slot: usize) -> u16 {
+        with(|s| s.bonds.slots[slot].as_ref().map_or(0, |d| d.appearance))
     }
 
     /// The slot of the bonded Classic device at `addr`, and its link key.
@@ -1051,8 +1178,9 @@ pub mod classic {
         with(|s| s.live[slot] = true);
     }
 
-    /// The pad just paired into `slot`: its bond, with its report map (the USB form's), into flash.
+    /// The device just paired into `slot`: its bond, and a pad's report map (the USB form's), into flash.
     pub fn bond(slot: usize, addr: [u8; 7], key: [u8; 16], authenticated: bool, name: &str, appearance: u16) {
+        let map = if appearance::is_sound(appearance) { &[][..] } else { kvm_classic::pad::DESCRIPTOR };
         let d = Device {
             address: addr,
             irk: None,
@@ -1065,7 +1193,7 @@ pub mod classic {
             name: kvm_proto::ctrl::bt_device_name(name),
             battery: (0, 0),
             reports: heapless::Vec::new(),
-            map: heapless::Vec::from_slice(kvm_classic::pad::DESCRIPTOR).unwrap_or_default(),
+            map: heapless::Vec::from_slice(map).unwrap_or_default(),
         };
         with(|s| s.bonds.set_new(slot, d));
         report(slot);

@@ -1,7 +1,8 @@
 //! Runs the request dispatcher over an `embassy-usb-driver` implementation.
 //!
-//! All 7 IN and 7 OUT endpoints are allocated once as 64-byte interrupt endpoints (software.md §5.2), so a new
-//! descriptor set only needs a soft disconnect, never a new driver.
+//! All 7 IN and 7 OUT endpoints are allocated once (software.md §5.2), so a new descriptor set only needs a soft
+//! disconnect, never a new driver: 64-byte interrupt endpoints. EP3 OUT and EP5 IN have room for a packet of sound, and
+//! turn isochronous while the PC uses the KVM's sound card or microphone ([`Host::isochronous`]).
 
 use embassy_futures::select::{Either3, select3};
 use embassy_usb_driver::{
@@ -11,13 +12,15 @@ use heapless::Vec;
 use kvm_proto::descset::{self, DescSet};
 use kvm_proto::link::msg::UsbState;
 
-use crate::requests::{self, Action, DeviceState, Notify, Setup, config_endpoints};
+use crate::requests::{self, Action, DeviceState, Notify, Setup, Volume, config_endpoints};
 
 pub const ENDPOINTS: usize = 7;
 pub const EP_MPS: u16 = 64;
 const CONTROL_BUF: usize = 1024;
 /// How long D+ stays released when the descriptor set changes, so the hub reports a disconnect.
 pub const RECONNECT_MS: u32 = 50;
+/// What a driver needs to hold a packet of every OUT endpoint, EP0 included.
+pub const OUT_BUFFER: usize = ENDPOINTS * EP_MPS as usize + descset::AUDIO_MPS as usize;
 
 pub struct Endpoints<'d, D: Driver<'d>> {
     /// EP1–EP7 IN; index 0 is EP1.
@@ -44,6 +47,9 @@ pub trait Host {
     fn load_set(&mut self, buf: &mut [u8]) -> usize;
     /// Drives the D+ pull-up (DCTL.SDIS on the AT32F405's OTGHS).
     fn soft_connect(&mut self, connected: bool);
+    /// Endpoint `ep` (its address) is about to be switched on, as an isochronous or else an interrupt endpoint. A bus reset
+    /// makes them all interrupt endpoints again.
+    fn isochronous(&mut self, ep: u8, on: bool);
     /// The bus came up at high speed (from the controller's enumeration status).
     fn is_high_speed(&self) -> bool;
     async fn delay_ms(&mut self, ms: u32);
@@ -54,6 +60,10 @@ pub trait Host {
     fn state_changed(&mut self, state: UsbState);
     /// The PC turned remote wakeup on or off (SET/CLEAR_FEATURE DEVICE_REMOTE_WAKEUP; a bus reset turns it off).
     fn wake_enabled_changed(&mut self, enabled: bool);
+    /// The PC set the sound card's volume, or a bus reset put it back to full.
+    fn volume_changed(&mut self, volume: Volume);
+    /// The PC started or stopped recording: it switched the microphone's endpoint.
+    fn recording_changed(&mut self, recording: bool);
 }
 
 pub struct UsbCore<'d, D: Driver<'d>> {
@@ -70,28 +80,36 @@ pub struct UsbCore<'d, D: Driver<'d>> {
     state: UsbState,
     /// Remote wakeup as last told to the host side.
     wake_enabled: bool,
+    /// Likewise the sound card's volume.
+    volume: Volume,
+    recording: bool,
 }
 
 /// Allocates EP1–EP7 in both directions.
 pub fn alloc_endpoints<'d, D: Driver<'d>>(d: &mut D) -> Result<Endpoints<'d, D>, EndpointAllocError> {
     let mut eps = Endpoints { ins: Vec::new(), outs: Vec::new() };
     for n in 1..=ENDPOINTS {
-        let ep = d.alloc_endpoint_in(
-            EndpointType::Interrupt,
-            Some(EndpointAddress::from_parts(n, Direction::In)),
-            EP_MPS,
-            1,
-        )?;
+        let mps = if n == descset::MIC_EP as usize { descset::MIC_MPS } else { EP_MPS };
+        let ep =
+            d.alloc_endpoint_in(EndpointType::Interrupt, Some(EndpointAddress::from_parts(n, Direction::In)), mps, 1)?;
         let _ = eps.ins.push(ep);
+        let mps = if n == descset::AUDIO_EP as usize { descset::AUDIO_MPS } else { EP_MPS };
         let ep = d.alloc_endpoint_out(
             EndpointType::Interrupt,
             Some(EndpointAddress::from_parts(n, Direction::Out)),
-            EP_MPS,
+            mps,
             1,
         )?;
         let _ = eps.outs.push(ep);
     }
     Ok(eps)
+}
+
+/// `None`: not one of [`Endpoints`].
+fn endpoint(addr: u8) -> Option<EndpointAddress> {
+    let n = (addr & 0x0F) as usize;
+    let dir = if addr & 0x80 != 0 { Direction::In } else { Direction::Out };
+    (1..=ENDPOINTS).contains(&n).then(|| EndpointAddress::from_parts(n, dir))
 }
 
 impl<'d, D: Driver<'d>> UsbCore<'d, D> {
@@ -111,22 +129,37 @@ impl<'d, D: Driver<'d>> UsbCore<'d, D> {
             suspended: false,
             state: UsbState::Detached,
             wake_enabled: false,
+            volume: Volume::default(),
+            recording: false,
         };
         Ok((core, eps))
     }
 
+    fn set_recording(&mut self, on: bool, host: &mut impl Host) {
+        if core::mem::replace(&mut self.recording, on) != on {
+            host.recording_changed(on);
+        }
+    }
+
     fn set_state(&mut self, s: UsbState, host: &mut impl Host) {
+        if s == UsbState::Detached {
+            self.set_recording(false, host);
+        }
         if self.state != s {
             self.state = s;
             host.state_changed(s);
         }
-        self.sync_wake(host);
+        self.sync(host);
     }
 
-    fn sync_wake(&mut self, host: &mut impl Host) {
+    fn sync(&mut self, host: &mut impl Host) {
         if self.wake_enabled != self.st.remote_wakeup {
             self.wake_enabled = self.st.remote_wakeup;
             host.wake_enabled_changed(self.wake_enabled);
+        }
+        if self.volume != self.st.volume {
+            self.volume = self.st.volume;
+            host.volume_changed(self.volume);
         }
     }
 
@@ -159,7 +192,7 @@ impl<'d, D: Driver<'d>> UsbCore<'d, D> {
                 self.set_len = host.load_set(&mut self.set);
                 if DescSet::parse(&self.set[..self.set_len]).is_ok() {
                     self.st.reset();
-                    self.sync_wake(host);
+                    self.sync(host);
                     if self.started {
                         host.soft_connect(true);
                     }
@@ -201,7 +234,7 @@ impl<'d, D: Driver<'d>> UsbCore<'d, D> {
             Event::Reset => {
                 self.st.reset();
                 self.suspended = false;
-                self.configure_endpoints(0);
+                self.configure_endpoints(0, host);
                 self.set_state(UsbState::Default, host);
             }
             Event::Suspend => {
@@ -220,8 +253,10 @@ impl<'d, D: Driver<'d>> UsbCore<'d, D> {
         }
     }
 
-    /// Enables exactly the endpoints of the configuration (all off for 0).
-    fn configure_endpoints(&mut self, value: u8) {
+    /// Enables exactly the endpoints of the configuration's interfaces in their setting 0 (all off for 0).
+    fn configure_endpoints(&mut self, value: u8, host: &mut impl Host) {
+        // The microphone's setting 0 has no endpoint.
+        self.set_recording(false, host);
         for n in 1..=ENDPOINTS {
             self.bus.endpoint_set_enabled(EndpointAddress::from_parts(n, Direction::In), false);
             self.bus.endpoint_set_enabled(EndpointAddress::from_parts(n, Direction::Out), false);
@@ -231,13 +266,33 @@ impl<'d, D: Driver<'d>> UsbCore<'d, D> {
         }
         let Ok(set) = DescSet::parse(&self.set[..self.set_len]) else { return };
         let Some(cfg) = set.config() else { return };
-        for addr in config_endpoints(cfg) {
-            let n = (addr & 0x0F) as usize;
-            if (1..=ENDPOINTS).contains(&n) {
-                let dir = if addr & 0x80 != 0 { Direction::In } else { Direction::Out };
-                self.bus.endpoint_set_enabled(EndpointAddress::from_parts(n, dir), true);
+        for e in config_endpoints(cfg).filter(|e| e.alt == 0) {
+            if let Some(ep) = endpoint(e.address) {
+                host.isochronous(e.address, e.isochronous);
+                self.bus.endpoint_set_enabled(ep, true);
             }
         }
+    }
+
+    /// Enables the endpoints of `iface`'s setting `alt`, and none of its others.
+    fn set_alternate(&mut self, iface: u8, alt: u8, host: &mut impl Host) {
+        let Ok(set) = DescSet::parse(&self.set[..self.set_len]) else { return };
+        let Some(cfg) = set.config() else { return };
+        let mut recording = self.recording;
+        for on in [false, true] {
+            for e in config_endpoints(cfg).filter(|e| e.iface == iface && (e.alt == alt) == on) {
+                if let Some(ep) = endpoint(e.address) {
+                    if on {
+                        host.isochronous(e.address, e.isochronous);
+                    }
+                    if e.isochronous && e.address & 0x80 != 0 {
+                        recording = on;
+                    }
+                    self.bus.endpoint_set_enabled(ep, on);
+                }
+            }
+        }
+        self.set_recording(recording, host);
     }
 
     async fn send_in(&mut self, n: usize, length: u16, from_reply: bool) {
@@ -297,13 +352,17 @@ impl<'d, D: Driver<'d>> UsbCore<'d, D> {
                 self.set_state(UsbState::Addressed, host);
             }
             Action::Configure(v) => {
-                self.configure_endpoints(v);
+                self.configure_endpoints(v, host);
                 self.pipe.accept().await;
                 self.set_state(if v != 0 { UsbState::Configured } else { UsbState::Addressed }, host);
             }
             Action::Halt { ep, halted } => {
                 let dir = if ep & 0x80 != 0 { Direction::In } else { Direction::Out };
                 self.bus.endpoint_set_stalled(EndpointAddress::from_parts((ep & 0x0F) as usize, dir), halted);
+                self.pipe.accept().await;
+            }
+            Action::Alternate { iface, alt } => {
+                self.set_alternate(iface, alt, host);
                 self.pipe.accept().await;
             }
             Action::ReadOut => match self.read_out(s.length).await {
@@ -341,6 +400,6 @@ impl<'d, D: Driver<'d>> UsbCore<'d, D> {
             Some(Notify::Protocol { iface, protocol }) => host.protocol_changed(iface, protocol),
             None => {}
         }
-        self.sync_wake(host);
+        self.sync(host);
     }
 }

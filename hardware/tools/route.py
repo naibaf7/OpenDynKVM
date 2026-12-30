@@ -75,12 +75,21 @@ def _board_arg(argv):
 # --board NAME (2026-12-01): another board than the KVM - its module's route_spec() (hardware/NAME/board.py) gives the
 # file, the outline, the pair geometry and the tables below, and main_box() routes it.  Without it everything below is
 # the KVM's, exactly as before.
+# A KVM variant (2026-12-25) is routed by the KVM's own main() and tables instead: its board
+# module's kvm_route_plan(globals()) lays its placement's lanes, fan-outs and planned copper over them at the end of this
+# module (KVM_PLAN), and everything it leaves alone is the KVM's.  kvm itself never takes this path.
 BOARD_NAME = _board_arg(sys.argv) or 'kvm'
 SPEC = None
+KVM_PLAN = None
 if BOARD_NAME != 'kvm':
     import hwlib  # noqa: E402
-    SPEC = hwlib.load_board(BOARD_NAME).route_spec()
-    PCB = SPEC['PCB']
+    _board_mod = hwlib.load_board(BOARD_NAME)
+    if hasattr(_board_mod, 'kvm_route_plan'):
+        KVM_PLAN = _board_mod.kvm_route_plan
+        PCB = os.path.join(HERE, f'{BOARD_NAME}.kicad_pcb')
+    else:
+        SPEC = _board_mod.route_spec()
+        PCB = SPEC['PCB']
 
 
 def load_kernel():
@@ -718,6 +727,12 @@ if SPEC:
                for n, i in POWER_CURRENT.items()}
     POWER = {n: lw[0] for n, lw in RAIL_LW.items()}
     PAD_ESCAPE_SET = {ref for refs in PAD_ESCAPE.values() for ref in refs}
+
+if KVM_PLAN:                   # a variant's outline is its own board.py's
+    X0, Y0 = _board_mod.X0, _board_mod.Y0
+    X1, Y1 = X0 + _board_mod.W, Y0 + _board_mod.H
+    NX = int(round((X1 - X0) / G)) + 1
+    NY = int(round((Y1 - Y0) / G)) + 1
 
 MM = pcbnew.ToMM
 XS = X0 + np.arange(NX) * G
@@ -3084,14 +3099,17 @@ def lane_ends(B, name, items, tol=0.02):
     return free, anchored
 
 
-def reserve_xtal_lanes(B, log, late=False):
+def reserve_xtal_lanes(B, log, late=False, only=None):
     """XTAL_LANES: lay a crystal line's way out as fixed copper before the dense fan-outs are planned (see XTAL_LANES).
     A planned way out of another pin that it touches (none in a full run: the plans come after) is re-laid or dropped.
-    late: RAIL_LANES_LATE instead, laid once the pair phase has released its corridor reservations."""
+    late: RAIL_LANES_LATE instead, laid once the pair phase has released its corridor reservations.
+    only: just these nets' lanes (a seeded run: the kept nets have theirs already)."""
     lanes = ([(n, it, True) for n, it in RAIL_LANES_LATE] if late else
              [(n, it, False) for n, it in XTAL_LANES.items()] + [(n, it, True) for n, it in RAIL_LANES.items()]
              + [(n, it, True) for n, it in RAIL_LANES_MORE])
     for name, items, rail_lane in lanes:
+        if only is not None and name not in only:
+            continue
         if name not in B.netcode or len(terminals(B, name)) <= 1:
             continue
         # Placement sync: every lane here is hand-placed copper for one placement (board.py), and a part that moves
@@ -3228,6 +3246,11 @@ def offset_polyline(pts, o):
             d2 = unit((pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]))
             n1, n2 = left_of(d1), left_of(d2)
             dot = n1[0] * n2[0] + n1[1] * n2[1]
+            if 1 + dot < 1e-9:
+                # A full reversal (the fallback path, when shapely's offset came back in pieces): no mitre exists;
+                # keep the point beside the turn instead of dividing by zero. The pair check then judges the result.
+                out.append((pts[k][0] + n1[0] * o, pts[k][1] + n1[1] * o))
+                continue
             f = o / (1 + dot)
             out.append((pts[k][0] + (n1[0] + n2[0]) * f, pts[k][1] + (n1[1] + n2[1]) * f))
     return out
@@ -6869,6 +6892,11 @@ def pair_links(B):
 
 
 PCB_MTIME = None
+# the ICs main() gives a planned via fan-out (dense_fanout), in this order, once the single pairs are in
+# links whose terminal corridors are given up as soon as they are in, besides the front ports' (a variant's plan may
+# add to it)
+RELEASE_ROUTED = ()
+DENSE_FANOUT_REFS = ('U601', 'U1001', 'U1101', 'U1201', 'U1302', 'U1402', 'U1502', 'U701', 'U404', 'U801', 'U901')
 
 
 def main():
@@ -6890,6 +6918,9 @@ def main():
                        {(f'H{h}_{p}_DP', f'H{h}_{p}_DM') for h in (0, 1, 2) for p in PORTS} |
                        {('H0_UP_DP', 'H0_UP_DM'), ('SVC_DP', 'SVC_DM'), ('RP_DP', 'RP_DM'),
                         ('RP_USB_DP_PIN', 'RP_USB_DM_PIN')})
+    if KVM_PLAN:              # a variant without some of these links: only the pairs on its board
+        on_board = {str(n) for n in board.GetNetsByName()}
+        pair_nets = [p for p in pair_nets if set(p) <= on_board]
     B = Board(board, pair_nets)
     log = []
     print(f'grid {NX}x{NY}, {len(B.pads)} nets, setup {time.time() - t0:.1f}s', flush=True)
@@ -7125,11 +7156,15 @@ def main():
     # taps ("OV_PC1: rail lane not laid", the same at all three muxes).
     if not seed:
         reserve_xtal_lanes(B, log)
+    elif KVM_PLAN and reroute:     # a variant's re-routed nets get their planned copper back
+        reserve_xtal_lanes(B, log, only=set(reroute) - set(PLANES))
     for link in first:
         run(link)
-    B.unreserve({l[0] for l in first if l[0] in PORT_FIRST} & {nm for nm, *_ in B.tracks})
+    B.unreserve({l[0] for l in first if l[0] in PORT_FIRST + RELEASE_ROUTED} & {nm for nm, *_ in B.tracks})
     for link in singles:
         run(link)
+        if link[0] in RELEASE_ROUTED:
+            B.unreserve({link[0]} & {nm for nm, *_ in B.tracks})
     import itertools
 
     def route_usb_group(hub, group):
@@ -7153,8 +7188,7 @@ def main():
     B.clear_reserved()                               # (the planned copper is in already, before the fan-out plans)
     # (each IC once: the 0.21.0 renumbering had left the RP2354B in twice, and its second pass - re-planning pins that
     # already held their reserved escapes - ran for minutes without an end)
-    for ref in (() if seed else ('U601', 'U1001', 'U1101', 'U1201', 'U1302', 'U1402', 'U1502', 'U701', 'U404', 'U801',
-                                 'U901')):
+    for ref in (() if seed else DENSE_FANOUT_REFS):
         dense_fanout(B, log, ref)                    # seeded: the seed has these fan-outs
 
     for hub in (() if from_cache else (1, 2, 0)):
@@ -8488,6 +8522,15 @@ def main_box():
     if skew_over:
         raise SystemExit(f'{len(skew_over)} lane/USB pair(s) over the skew budget (board written): {skew_over}')
 
+
+
+if KVM_PLAN:
+    KVM_PLAN(globals())
+    # the values derived from the tables a plan may replace, derived again
+    PAD_ESCAPE_SET = {ref for refs in PAD_ESCAPE.values() for ref in refs}
+    RAIL_LW = {n: tuple(min(rail_width(i, t, drop=RAIL_DROP.get(n)), RAIL_W_MAX) for t in CU)
+               for n, i in POWER_CURRENT.items()}
+    POWER = {n: lw[0] for n, lw in RAIL_LW.items()}
 
 
 if __name__ == '__main__':

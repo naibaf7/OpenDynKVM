@@ -6,6 +6,7 @@
 pub mod at32prog;
 pub mod boxes;
 pub mod bt;
+pub mod channels;
 pub mod config;
 pub mod diag;
 pub mod engine;

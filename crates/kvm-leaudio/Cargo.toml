@@ -1,0 +1,12 @@
+[package]
+name = "kvm-leaudio"
+description = "LE Audio's unicast profiles without the radio: the KVM playing to headsets and earbuds, and hosts playing to the KVM"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes = { version = "0.8", default-features = false }
+cmac = { version = "0.7", default-features = false }
+heapless.workspace = true

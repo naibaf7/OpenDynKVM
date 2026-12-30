@@ -101,7 +101,8 @@ def jlc_place(fp, lcsc, corr):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0].strip())
-    ap.add_argument('--board', default='kvm', choices=['kvm', 'typeA', 'typeB'], help='board to export (default kvm)')
+    boards = sorted(d for d in os.listdir(HERE) if os.path.isfile(os.path.join(HERE, d, 'board.py')))
+    ap.add_argument('--board', default='kvm', choices=boards, help='board to export (default kvm)')
     args = ap.parse_args()
     name = args.board
     PCB = os.path.join(HERE, f'{name}.kicad_pcb')

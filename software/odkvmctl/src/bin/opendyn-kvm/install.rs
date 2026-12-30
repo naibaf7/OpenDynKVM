@@ -26,7 +26,7 @@ pub struct Files {
     /// As typed or picked; starts as the firmware shipped with the app.
     pub path: String,
     bundled: Option<PathBuf>,
-    described: Option<(String, Described)>,
+    described: Option<((String, u32), Described)>,
     for_boot: Vec<((String, bool), ForBoot)>,
     /// The release's module firmware: its version (None: the release has none).
     module: Option<(String, Result<Option<u32>, String>)>,
@@ -69,12 +69,12 @@ impl Files {
 
     /// Whether the release has the module firmware a KVM with firmware `rp_fw` takes (its own release's), for the
     /// module's `chip`.
-    pub(crate) fn module(&mut self, rp_fw: u32, chip: Chip) -> Result<(), String> {
+    pub(crate) fn module(&mut self, hw: u32, rp_fw: u32, chip: Chip) -> Result<(), String> {
         self.arrived();
         let key = self.path.trim().to_string();
-        let cached = format!("{key}\n{}", chip.name());
+        let cached = format!("{key}\n{hw:x} {}", chip.name());
         if self.module.as_ref().is_none_or(|(p, _)| *p != cached) {
-            let m = firmware::module_for(Path::new(&key), chip).map(|m| m.map(|m| m.version));
+            let m = firmware::module_for(Path::new(&key), hw, chip).map(|m| m.map(|m| m.version));
             self.module = Some((cached, m));
         }
         match &self.module.as_ref().unwrap().1 {
@@ -90,11 +90,12 @@ impl Files {
         }
     }
 
-    fn described(&mut self) -> Described {
+    /// What a KVM of hardware `hw` would get (0: an RP2354B board, until one answers).
+    fn described(&mut self, hw: u32) -> Described {
         self.arrived();
-        let key = self.path.trim().to_string();
+        let key = (self.path.trim().to_string(), hw);
         if self.described.as_ref().is_none_or(|(p, _)| *p != key) {
-            let d = if key.is_empty() { Err(String::new()) } else { firmware::describe(Path::new(&key)) };
+            let d = if key.0.is_empty() { Err(String::new()) } else { firmware::describe(Path::new(&key.0), hw) };
             self.described = Some((key, d));
         }
         self.described.as_ref().unwrap().1.clone()
@@ -187,9 +188,9 @@ impl App {
                 self.fw.path = b.display().to_string();
             }
         });
-        match self.fw.described() {
+        match self.fw.described(info.map_or(0, |i| i.hw)) {
             Ok((version, major)) => {
-                let mut line = fl!("fw-file-is", version = names::version(version), major = u32::from(major));
+                let mut line = fl!("fw-file-is", version = names::version(version), major = image::hardware(major));
                 if self.fw.is_bundled() {
                     line = format!("{line} · {}", fl!("fw-shipped-note"));
                 }
@@ -233,7 +234,7 @@ impl App {
                 sh.module_pending.is_some(),
             )
         };
-        let described = self.fw.described();
+        let described = self.fw.described(info.hw);
         let fits = described.as_ref().is_ok_and(|(v, m)| image::check_hardware(*v, *m, info.hw).is_ok());
         let layout = described.as_ref().map_or(Ok(()), |(v, _)| image::check_layout(info.rp_fw, *v));
         card(ui, &fl!("update"), |ui| {
@@ -263,10 +264,11 @@ impl App {
                 ui.label(RichText::new(text).color(ink(ui, GOOD)));
             }
             if let Some((state, done, total)) = update {
-                ui.add(
-                    egui::ProgressBar::new(done as f32 / total.max(1) as f32)
-                        .text(format!("RP2354B: {}", names::fw_state(state))),
-                );
+                ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).text(format!(
+                    "{}: {}",
+                    image::chip(image::image_major(info.hw)),
+                    names::fw_state(state)
+                )));
                 if state == FwState::AwaitingKey {
                     ui.label(RichText::new(fl!("press-key-to-install")).strong());
                 }
@@ -363,7 +365,7 @@ impl App {
                                 "boot-writes",
                                 file = file.as_str(),
                                 version = names::version(*v),
-                                major = u32::from(*m)
+                                major = image::hardware(*m)
                             ),
                         ),
                         Err(e) => {

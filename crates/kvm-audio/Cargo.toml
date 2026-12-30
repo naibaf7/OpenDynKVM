@@ -1,0 +1,23 @@
+[package]
+name = "kvm-audio"
+description = "Audio without hardware: USB Audio Class 1 descriptors and requests, the mixer, clock matching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+defmt = { workspace = true, optional = true }
+bt-classic-sbc = { version = "=0.0.6", optional = true }
+lc3 = { workspace = true, optional = true }
+
+# The tests cover the codecs as well.
+[dev-dependencies]
+kvm-audio = { path = ".", features = ["bluetooth", "le-audio"] }
+
+[features]
+defmt = ["dep:defmt"]
+# Bluetooth's codec, only for the ESP32-S31 port.
+bluetooth = ["dep:bt-classic-sbc"]
+# LE Audio's codec, only for the ESP32-S31 port too; it needs a heap.
+le-audio = ["dep:lc3"]

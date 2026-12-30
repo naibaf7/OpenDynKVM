@@ -14,26 +14,16 @@
 use kvm_proto::ctrl::diag::{BtModule, ClockSource, FwUpdates, Grade, ResetCause};
 use kvm_proto::ctrl::{LinkState, Speed, selftest};
 
-/// What the RP2354B's firmware measures for the diagnostics (`Engine::set_board_diag`), every 2 s.
+/// What the main chip's firmware measures for the diagnostics (`Engine::set_board_diag`), every 2 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct BoardDiag {
     pub reset: ResetCause,
     /// Die temperature in tenths of a °C.
     pub temp_dc: Option<i16>,
-    /// The crystal's frequency while it runs (XOSC `STATUS.STABLE`), else 0.
-    pub xosc_hz: u32,
-    /// Measured by the frequency counter; 0 = not measured.
-    pub pll_sys_hz: u32,
-    pub pll_usb_hz: u32,
-    pub clk_sys_hz: u32,
-    pub clk_usb_hz: u32,
-    pub clk_peri_hz: u32,
-    pub clk_adc_hz: u32,
-    pub rosc_hz: u32,
-    /// What `clk_sys` (and the system PLL) is set up for.
-    pub clk_sys_set_hz: u32,
-    /// The RP2354B's root port: what Hub-0 attached as (`Unknown`: nothing attached).
+    /// None: a chip that can't measure its own clocks (the ESP32-S31).
+    pub clocks: Option<Clocks>,
+    /// The main chip's root port: what Hub-0 attached as (`Unknown`: nothing attached).
     pub hub0_speed: Speed,
     pub hub0_up: bool,
     /// Hub-0 is held in reset on purpose (deep standby).
@@ -53,6 +43,38 @@ pub struct BoardDiag {
     pub enum_fails: u32,
     /// The module as a board on a front port, since start (all 0 until one was seen).
     pub board: BoardModule,
+}
+
+/// The RP2354B's clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Clocks {
+    /// The crystal's frequency while it runs (XOSC `STATUS.STABLE`), else 0.
+    pub xosc_hz: u32,
+    /// Measured by the frequency counter; 0 = not measured.
+    pub pll_sys_hz: u32,
+    pub pll_usb_hz: u32,
+    pub clk_sys_hz: u32,
+    pub clk_usb_hz: u32,
+    pub clk_peri_hz: u32,
+    pub clk_adc_hz: u32,
+    pub rosc_hz: u32,
+    /// What `clk_sys` (and the system PLL) is set up for.
+    pub clk_sys_set_hz: u32,
+}
+
+impl Clocks {
+    pub const TYPICAL: Clocks = Clocks {
+        xosc_hz: 12_000_000,
+        pll_sys_hz: 150_000_000,
+        pll_usb_hz: 48_000_000,
+        clk_sys_hz: 150_000_000,
+        clk_usb_hz: 48_000_000,
+        clk_peri_hz: 150_000_000,
+        clk_adc_hz: 48_000_000,
+        rosc_hz: 11_264_000,
+        clk_sys_set_hz: 150_000_000,
+    };
 }
 
 /// What the firmware counts of the module as a board on a front port (software.md §4.13), for bring-up.
@@ -78,15 +100,7 @@ impl BoardDiag {
     pub const TYPICAL: BoardDiag = BoardDiag {
         reset: ResetCause::PowerOn,
         temp_dc: Some(412),
-        xosc_hz: 12_000_000,
-        pll_sys_hz: 150_000_000,
-        pll_usb_hz: 48_000_000,
-        clk_sys_hz: 150_000_000,
-        clk_usb_hz: 48_000_000,
-        clk_peri_hz: 150_000_000,
-        clk_adc_hz: 48_000_000,
-        rosc_hz: 11_264_000,
-        clk_sys_set_hz: 150_000_000,
+        clocks: Some(Clocks::TYPICAL),
         hub0_speed: Speed::Full,
         hub0_up: true,
         hub0_held: false,

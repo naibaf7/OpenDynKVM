@@ -130,6 +130,34 @@ sym('ESP32-MINI-1', 'U', 'CustomFootprints:ESP32-MINI-1',
     width=20.32, lcsc='C2980305')
 
 
+# ESP32-S31-WROOM-1, a module with a USB host and Bluetooth (ESP32-S31-WROOM-1 & WROOM-1U datasheet v0.5, table 3-1 and
+# figure 3-1).  Ground pads 1, 40 and 41 (the nine squares of the exposed pad, one number) are one stacked pin.  USB_DP
+# / USB_DM: the USB OTG HS PHY (dedicated pins); IO34/D+ and IO33/D-: the USB Serial/JTAG controller.  Strapping (chip
+# datasheet v0.6, section 3): IO61 high = SPI boot, IO61 low with IO60 high = download boot (never both low); IO36
+# selects VDD_SPI (pulled up in the module); IO37 the JTAG source.
+sym('ESP32-S31-WROOM-1', 'U', 'CustomFootprints:ESP32-S31-WROOM-1',
+    'https://documentation.espressif.com/esp32-s31-wroom-1_wroom-1u_datasheet_en.pdf',
+    'ESP32-S31 module (dual-core RISC-V 320 MHz, Wi-Fi 6, Bluetooth LE 5.4 + Classic, 802.15.4, USB OTG HS), 16 MB '
+    'flash, 8 MB PSRAM (-N16R8V), PCB antenna, 18 x 25.5 mm. Strapping: IO61 low at reset = download boot (IO60 high); '
+    'EN high = on',
+    left=[('2', '3V3', 'power_in'), ('3', 'EN', 'input'), None,
+          ('55', 'USB_DP', 'bidirectional'), ('54', 'USB_DM', 'bidirectional'),
+          ('14', 'IO34/D+', 'bidirectional'), ('13', 'IO33/D-', 'bidirectional'), None,
+          ('36', 'RX0/IO59', 'bidirectional'), ('37', 'TX0/IO58', 'bidirectional'), None,
+          ('27', 'IO61/BOOT', 'bidirectional'), ('26', 'IO60', 'bidirectional'), ('21', 'IO36', 'bidirectional'),
+          ('22', 'IO37', 'bidirectional'), None,
+          ('34', 'IO54/MTDO', 'bidirectional'), ('35', 'IO55/MTCK', 'bidirectional'),
+          ('38', 'IO56/MTDI', 'bidirectional'), ('39', 'IO57/MTMS', 'bidirectional')],
+    right=[(str(n), f'IO{g}', 'bidirectional') for n, g in
+           [(8, 0), (9, 1), (4, 2), (5, 3), (6, 4), (7, 5), (10, 6), (11, 7)]
+           + [(42 + k, 8 + k) for k in range(12)]
+           + [(15, 20), (16, 21), (17, 22), (18, 23), (19, 24), (20, 25), (12, 35), (23, 38), (24, 39), (25, 40)]
+           + [(28, 42), (29, 43), (30, 44), (31, 45), (32, 46), (33, 47)]
+           + [(56 + k, 48 + k) for k in range(6)]],
+    bottom=[(['1', '40', '41'], 'GND', 'power_in')],
+    width=20.32, lcsc='')
+
+
 def pin(num, name, etype, x, y, ang, hide=False):
     eff = ['effects', ['font', ['size', 1.27, 1.27]]]
     return ['pin', etype, 'line', ['at', x, y, ang], ['length', P]] + ([['hide', 'yes']] if hide else []) + \

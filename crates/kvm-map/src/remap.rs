@@ -467,47 +467,48 @@ impl Out {
         Out { keys: KeyState::EMPTY, consumer: [0; CONSUMER_SLOTS], system: 0, buttons: 0, pad: 0, dpad: 0 };
 }
 
-impl Remap {
-    pub const fn new() -> Self {
-        Self {
-            phys: PosSet::EMPTY,
-            base: [0; POSITIONS],
-            held: [None; SLOTS],
-            toggled: 0,
-            locked: 0,
-            osl_locked: 0,
-            unlock_at_release: 0,
-            oneshot_mods: 0,
-            oneshot_locked: 0,
-            oneshot_layer: None,
-            oneshot_at: 0,
-            presses: 0,
-            pending: None,
-            buffer: Deque::new(),
-            waiting: Vec::new(),
-            combo_until: None,
-            combo_owner: [NO_COMBO; POSITIONS],
-            combos_off: false,
-            last_tap: None,
-            prev_press: None,
-            dance: None,
-            shifting: None,
-            caps_word: None,
-            last_key: None,
-            repeating: false,
-            tapping: false,
-            ko: Overrides::NONE,
-            delayed: Vec::new(),
-            macro_held: MacroHeld::NONE,
-            play: None,
-            layout: Layout::Us,
-            mouse: MouseKeys { repeat: 0, next: None, wheel_repeat: 0, next_wheel: None },
-            last: Out::EMPTY,
-            steps: Vec::new(),
-            now: 0,
-        }
+kvm_proto::placed! {
+    impl Remap {
+        pub const fn new, place;
+        phys: PosSet::EMPTY,
+        base: [0; POSITIONS],
+        held: [None; SLOTS],
+        toggled: 0,
+        locked: 0,
+        osl_locked: 0,
+        unlock_at_release: 0,
+        oneshot_mods: 0,
+        oneshot_locked: 0,
+        oneshot_layer: None,
+        oneshot_at: 0,
+        presses: 0,
+        pending: None,
+        buffer: Deque::new(),
+        waiting: Vec::new(),
+        combo_until: None,
+        combo_owner: [NO_COMBO; POSITIONS],
+        combos_off: false,
+        last_tap: None,
+        prev_press: None,
+        dance: None,
+        shifting: None,
+        caps_word: None,
+        last_key: None,
+        repeating: false,
+        tapping: false,
+        ko: Overrides::NONE,
+        delayed: Vec::new(),
+        macro_held: MacroHeld::NONE,
+        play: None,
+        layout: Layout::Us,
+        mouse: MouseKeys { repeat: 0, next: None, wheel_repeat: 0, next_wheel: None },
+        last: Out::EMPTY,
+        steps: Vec::new(),
+        now: 0,
     }
+}
 
+impl Remap {
     /// The controls held down changed.
     pub fn input(&mut self, km: &mut Keymap, phys: &PosSet, now: u32) -> Steps {
         self.input_with(km, phys, &[], now)

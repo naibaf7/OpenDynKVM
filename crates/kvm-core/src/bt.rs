@@ -23,6 +23,7 @@ use kvm_proto::ctrl::{
     BT_DEVICES, BT_HOSTS, BtDeviceInfo, BtDeviceName, BtFound, BtHostInfo, BtPolicy, DevicePairing, bt_device_name,
 };
 use kvm_proto::link::bt::{DeviceState, EventKind, HostState, MAP_MAX, report};
+use kvm_proto::place::each;
 
 use crate::usbdesc::{DeviceDesc, class, parse_config};
 
@@ -410,13 +411,9 @@ pub struct Wireless {
     pub rate_hz: u16,
 }
 
-impl Wireless {
-    /// Its gamepad's profile, by the USB IDs the module says (a Classic pad's reports come in their USB form).
-    pub fn profile(&self) -> crate::pads::Profile {
-        crate::pads::profile(self.state.vid, self.state.pid, false)
-    }
-
-    pub const EMPTY: Wireless = Wireless {
+kvm_proto::placed! {
+    impl Wireless {
+        const fn empty, place;
         state: DeviceState {
             dev: 0,
             flags: 0,
@@ -436,7 +433,23 @@ impl Wireless {
         map_state: MapState::None,
         reports: 0,
         rate_hz: 0,
-    };
+    }
+}
+
+impl Wireless {
+    /// The report map as a translator. In a call of its own: parsing takes 20 KB of stack, which the engine's decisions
+    /// after it needn't have on top.
+    #[inline(never)]
+    fn read_map(&mut self) {
+        self.translator = Layout::parse(&self.map).ok().map(Translator::new);
+    }
+
+    /// Its gamepad's profile, by the USB IDs the module says (a Classic pad's reports come in their USB form).
+    pub fn profile(&self) -> crate::pads::Profile {
+        crate::pads::profile(self.state.vid, self.state.pid, false)
+    }
+
+    pub const EMPTY: Wireless = Wireless::empty();
 
     /// It has a bond and the map its reports are read with: it is one of the KVM's devices.
     pub fn usable(&self) -> bool {
@@ -475,14 +488,19 @@ pub struct SlotChange {
     pub want_map: bool,
 }
 
-impl Devices {
-    pub const EMPTY: Devices = Devices {
-        slots: [Wireless::EMPTY, Wireless::EMPTY, Wireless::EMPTY, Wireless::EMPTY],
+kvm_proto::placed! {
+    impl Devices {
+        pub const fn empty, place;
+        slots: [Wireless::EMPTY, Wireless::EMPTY, Wireless::EMPTY, Wireless::EMPTY] => |p| each(p, Wireless::place),
         scan_until: None,
         found: Vec::new(),
         pairing: DevicePairing::Idle,
         passkey: None,
-    };
+    }
+}
+
+impl Devices {
+    pub const EMPTY: Devices = Devices::empty();
 
     pub fn slot(&self, n: u8) -> Option<&Wireless> {
         n.checked_sub(1).and_then(|i| self.slots.get(i as usize))
@@ -589,8 +607,7 @@ impl Devices {
             w.map.clear();
             return None;
         }
-        let layout = Layout::parse(&w.map).ok();
-        w.translator = layout.map(Translator::new);
+        w.read_map();
         w.map_state = if w.translator.is_some() { MapState::Held } else { MapState::Unreadable };
         Some(w.map_state)
     }

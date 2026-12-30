@@ -25,6 +25,22 @@ pub mod hid_req {
     pub const SET_PROTOCOL: u8 = 0x0B;
 }
 
+/// USB Audio Class 1 requests and the volume control's range.
+pub mod audio_req {
+    pub const SET_CUR: u8 = 0x01;
+    pub const GET_CUR: u8 = 0x81;
+    pub const GET_MIN: u8 = 0x82;
+    pub const GET_MAX: u8 = 0x83;
+    pub const GET_RES: u8 = 0x84;
+    /// Control selectors of a feature unit.
+    pub const MUTE: u8 = 1;
+    pub const VOLUME: u8 = 2;
+    /// In 1/256 dB: −60 to 0 dB in steps of 1 dB.
+    pub const VOLUME_MIN: i16 = -60 * 256;
+    pub const VOLUME_MAX: i16 = 0;
+    pub const VOLUME_RES: i16 = 256;
+}
+
 mod dt {
     pub const DEVICE: u8 = 1;
     pub const CONFIGURATION: u8 = 2;
@@ -93,6 +109,11 @@ pub enum Action {
         ep: u8,
         halted: bool,
     },
+    /// SET_INTERFACE on an interface with alternate settings.
+    Alternate {
+        iface: u8,
+        alt: u8,
+    },
 }
 
 /// Something the RP2354B should hear about.
@@ -101,6 +122,15 @@ pub enum Action {
 pub enum Notify {
     SetReport { iface: u8, report_type: u8, report_id: u8 },
     Protocol { iface: u8, protocol: u8 },
+}
+
+/// The sound card's volume control as the PC set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Volume {
+    pub muted: bool,
+    /// In 1/256 dB (0 = full).
+    pub volume: i16,
 }
 
 const CACHE: usize = 8;
@@ -115,6 +145,9 @@ pub struct DeviceState {
     reports: Vec<(u8, u8, u8, Vec<u8, 8>), CACHE>,
     /// Halted endpoints: bit n = IN n, bit 8 + n = OUT n.
     halted: u16,
+    /// Alternate settings other than 0: (interface, setting).
+    alternates: Vec<(u8, u8), CACHE>,
+    pub volume: Volume,
     pub notify: Option<Notify>,
 }
 
@@ -165,13 +198,38 @@ fn descriptors(raw: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     })
 }
 
-/// Endpoint addresses of the configuration.
-pub fn config_endpoints(config: &[u8]) -> impl Iterator<Item = u8> + '_ {
-    descriptors(config).filter(|(_, d)| d[1] == dt::ENDPOINT && d.len() >= 7).map(|(_, d)| d[2])
+/// An endpoint and the interface setting it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigEndpoint {
+    pub iface: u8,
+    pub alt: u8,
+    pub address: u8,
+    pub isochronous: bool,
+}
+
+/// Every endpoint of the configuration.
+pub fn config_endpoints(config: &[u8]) -> impl Iterator<Item = ConfigEndpoint> + '_ {
+    let mut at = (0, 0);
+    descriptors(config).filter_map(move |(_, d)| match d[1] {
+        dt::INTERFACE if d.len() >= 9 => {
+            at = (d[2], d[3]);
+            None
+        }
+        dt::ENDPOINT if d.len() >= 7 => {
+            Some(ConfigEndpoint { iface: at.0, alt: at.1, address: d[2], isochronous: d[3] & 3 == 1 })
+        }
+        _ => None,
+    })
+}
+
+/// The interface has this alternate setting.
+fn has_alternate(config: &[u8], iface: u8, alt: u8) -> bool {
+    descriptors(config).any(|(_, d)| d[1] == dt::INTERFACE && d.len() >= 9 && (d[2], d[3]) == (iface, alt))
 }
 
 /// The configuration descriptor as seen at the link's speed (`other` = the OTHER_SPEED variant). The set carries
-/// high-speed values; at full speed, interrupt intervals are converted to milliseconds.
+/// high-speed values; at full speed, intervals are converted to milliseconds. (An isochronous one is a power of two
+/// there as well; the sound card's 1 ms is 1 either way.)
 pub fn config_for(set: &DescSet, high_speed: bool, other: bool, buf: &mut [u8]) -> Option<usize> {
     let cfg = set.config()?;
     let n = cfg.len();
@@ -188,11 +246,12 @@ pub fn config_for(set: &DescSet, high_speed: bool, other: bool, buf: &mut [u8]) 
             descriptors(&buf[..n]).filter(|(_, d)| d[1] == dt::ENDPOINT && d.len() >= 7).map(|(at, _)| at).collect();
         for at in eps {
             let d = &mut buf[at..at + 7];
-            if d[3] & 3 == 3 && d[6] > 0 {
+            let isochronous = d[3] & 3 == 1;
+            if (isochronous || d[3] & 3 == 3) && d[6] > 0 {
                 let microframes = 1u32 << (d[6].min(16) - 1);
                 d[6] = (microframes / 8).clamp(1, 255) as u8;
             }
-            let mps = (u16::from_le_bytes([d[4], d[5]]) & 0x7FF).min(64);
+            let mps = (u16::from_le_bytes([d[4], d[5]]) & 0x7FF).min(if isochronous { 1023 } else { 64 });
             d[4..6].copy_from_slice(&mps.to_le_bytes());
         }
     }
@@ -286,13 +345,28 @@ fn standard(s: &Setup, set: &DescSet, st: &mut DeviceState, high_speed: bool, bu
             if v == 0 || Some(v) == ours {
                 st.configuration = v;
                 st.halted = 0;
+                st.alternates.clear();
                 Action::Configure(v)
             } else {
                 Action::Stall
             }
         }
-        (GET_INTERFACE, true) => copy(buf, &[0]),
-        (SET_INTERFACE, false) if s.value == 0 => Action::Accept,
+        (GET_INTERFACE, true) => {
+            copy(buf, &[st.alternates.iter().find(|(i, _)| *i == s.index as u8).map_or(0, |(_, a)| *a)])
+        }
+        (SET_INTERFACE, false) => {
+            let (iface, alt) = (s.index as u8, s.value as u8);
+            let has = |alt| set.config().is_some_and(|c| has_alternate(c, iface, alt));
+            if !has(1) {
+                // Nothing to choose from.
+                return if s.value == 0 { Action::Accept } else { Action::Stall };
+            }
+            if s.value > 0xFF || !has(alt) {
+                return Action::Stall;
+            }
+            put(&mut st.alternates, iface, alt);
+            Action::Alternate { iface, alt }
+        }
         _ => Action::Stall,
     }
 }
@@ -306,6 +380,9 @@ fn class(s: &Setup, set: &DescSet, st: &mut DeviceState, buf: &mut [u8]) -> Acti
     let flags = set.iface_flags(iface);
     if flags & ifl::FORWARD != 0 {
         return Action::Forward;
+    }
+    if flags & ifl::AUDIO != 0 {
+        return volume_control(s, st, buf);
     }
     if flags & ifl::LOCAL_HID == 0 {
         return Action::Stall;
@@ -343,6 +420,22 @@ fn class(s: &Setup, set: &DescSet, st: &mut DeviceState, buf: &mut [u8]) -> Acti
     }
 }
 
+/// The sound card's volume control (UAC1 §5.2.2.4.3); its unit is the only one with controls.
+fn volume_control(s: &Setup, st: &DeviceState, buf: &mut [u8]) -> Action {
+    use audio_req::*;
+    let selector = (s.value >> 8) as u8;
+    match (s.request, selector, s.is_in()) {
+        (SET_CUR, MUTE, false) if s.length == 1 => Action::ReadOut,
+        (SET_CUR, VOLUME, false) if s.length == 2 => Action::ReadOut,
+        (GET_CUR, MUTE, true) => copy(buf, &[st.volume.muted as u8]),
+        (GET_CUR, VOLUME, true) => copy(buf, &st.volume.volume.to_le_bytes()),
+        (GET_MIN, VOLUME, true) => copy(buf, &VOLUME_MIN.to_le_bytes()),
+        (GET_MAX, VOLUME, true) => copy(buf, &VOLUME_MAX.to_le_bytes()),
+        (GET_RES, VOLUME, true) => copy(buf, &VOLUME_RES.to_le_bytes()),
+        _ => Action::Stall,
+    }
+}
+
 fn vendor(s: &Setup, set: &DescSet, buf: &mut [u8]) -> Action {
     if s.is_in() {
         if let Some(r) = set.find_tag(tag::MSOS10_COMPAT)
@@ -366,7 +459,7 @@ fn vendor(s: &Setup, set: &DescSet, buf: &mut [u8]) -> Action {
     if forwarded { Action::Forward } else { Action::Stall }
 }
 
-/// Completes an [`Action::ReadOut`] (SET_REPORT on a local HID interface).
+/// Completes an [`Action::ReadOut`]: SET_REPORT on a local HID interface, or the sound card's volume.
 pub fn out_data(s: &Setup, st: &mut DeviceState, data: &[u8]) -> Action {
     if s.kind() == 1 && s.request == hid_req::SET_REPORT {
         let (iface, report_type, report_id) = (s.index as u8, (s.value >> 8) as u8, s.value as u8);
@@ -382,6 +475,17 @@ pub fn out_data(s: &Setup, st: &mut DeviceState, data: &[u8]) -> Action {
         }
         st.notify = Some(Notify::SetReport { iface, report_type, report_id });
         Action::Accept
+    } else if s.kind() == 1 && s.request == audio_req::SET_CUR {
+        match ((s.value >> 8) as u8, data) {
+            (audio_req::MUTE, &[m]) => st.volume.muted = m != 0,
+            // 0x8000 is silence.
+            (audio_req::VOLUME, &[_, 0x80]) if data[0] == 0 => st.volume.volume = i16::MIN,
+            (audio_req::VOLUME, &[a, b]) => {
+                st.volume.volume = i16::from_le_bytes([a, b]).clamp(audio_req::VOLUME_MIN, audio_req::VOLUME_MAX);
+            }
+            _ => return Action::Stall,
+        }
+        Action::Accept
     } else {
         Action::Stall
     }
@@ -393,6 +497,7 @@ mod tests {
     use kvm_core::presentation::{MirrorSource, Params, build};
     use kvm_core::usbdesc::parse_config;
     use kvm_proto::ctrl::{Polling, Port};
+    use kvm_proto::descset::{AUDIO_EP, AUDIO_MPS, MIC_EP};
 
     /// Two HID interfaces: 0 with EP 0x81, 1 with EP 0x82 IN and 0x02 OUT.
     #[rustfmt::skip]
@@ -405,6 +510,10 @@ mod tests {
     const EP1_INTERVAL: usize = 9 + 9 + 9 + 6;
 
     fn set_buf(mirrored: bool) -> std::vec::Vec<u8> {
+        set_with(mirrored, false)
+    }
+
+    fn set_with(mirrored: bool, sound: bool) -> std::vec::Vec<u8> {
         let mut out = [0u8; 4096];
         let cfg = parse_config(GAMING_MOUSE_CONFIG).unwrap();
         let rd: &[u8] = &[0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0xC0];
@@ -418,6 +527,8 @@ mod tests {
             normalized: true,
             mouse_abs: false,
             gamepad: kvm_proto::ctrl::GamepadOut::Off,
+            sound,
+            mic: sound,
         };
         let (n, _) = build(&p, &mut out).unwrap();
         out[..n].to_vec()
@@ -436,6 +547,49 @@ mod tests {
             _ => std::vec::Vec::new(),
         };
         (a, data)
+    }
+
+    #[test]
+    fn the_sound_card() {
+        let set = set_with(false, true);
+        let cfg = DescSet::parse(&set).unwrap().config().unwrap().to_vec();
+        let (ac, stream) = (4u16, 5u16);
+        let mut st = DeviceState::default();
+        // Its endpoint belongs to alternate setting 1 only.
+        // Likewise the microphone's; nothing else is isochronous.
+        let iso: std::vec::Vec<_> = config_endpoints(&cfg).filter(|e| e.isochronous || e.alt != 0).collect();
+        let at = |iface, address| ConfigEndpoint { iface, alt: 1, address, isochronous: true };
+        assert_eq!(iso, [at(stream as u8, AUDIO_EP), at(stream as u8 + 2, 0x80 | MIC_EP)]);
+        let mic = stream + 2;
+        assert_eq!(run(&set, setup(0x01, 11, 1, mic, 0), &mut st, true).0, Action::Alternate { iface: 7, alt: 1 });
+        assert_eq!(run(&set, setup(0xA1, 0x81, 0x0200, 2 << 8 | (mic - 1), 2), &mut st, true).0, Action::Stall);
+        assert_eq!(run(&set, setup(0x01, 11, 1, stream, 0), &mut st, true).0, Action::Alternate { iface: 5, alt: 1 });
+        assert_eq!(run(&set, setup(0x81, 10, 0, stream, 1), &mut st, true).1, [1]);
+        assert_eq!(run(&set, setup(0x01, 11, 2, stream, 0), &mut st, true).0, Action::Stall);
+        assert_eq!(run(&set, setup(0x01, 11, 1, 0, 0), &mut st, true).0, Action::Stall);
+        assert_eq!(run(&set, setup(0x01, 11, 0, 0, 0), &mut st, true).0, Action::Accept);
+        assert_eq!(run(&set, setup(0x00, 9, 1, 0, 0), &mut st, true).0, Action::Configure(1));
+        assert_eq!(run(&set, setup(0x81, 10, 0, stream, 1), &mut st, true).1, [0], "back to 0");
+        // The same 196 bytes every millisecond at either speed.
+        for (hs, interval) in [(true, 4), (false, 1)] {
+            let (_, c) = run(&set, setup(0x80, 6, 0x0200, 0, 1024), &mut st, hs);
+            let ep = c.windows(7).find(|w| w[..4] == [9, 5, AUDIO_EP, 9]).unwrap();
+            assert_eq!((u16::from_le_bytes([ep[4], ep[5]]), ep[6]), (AUDIO_MPS, interval));
+        }
+        // Volume and mute.
+        let unit = 2 << 8 | ac;
+        let get = |st: &mut DeviceState, req, cs: u16| run(&set, setup(0xA1, req, cs << 8, unit, 2), st, true).1;
+        assert_eq!(get(&mut st, 0x82, 2), (-60i16 * 256).to_le_bytes());
+        assert_eq!(get(&mut st, 0x83, 2), [0, 0]);
+        for (cs, data) in [(2u16, &(-12i16 * 256).to_le_bytes()[..]), (1, &[1])] {
+            let s = setup(0x21, 1, cs << 8, unit, data.len() as u16);
+            assert_eq!(run(&set, s, &mut st, true).0, Action::ReadOut);
+            assert_eq!(out_data(&s, &mut st, data), Action::Accept);
+        }
+        assert_eq!(st.volume, Volume { muted: true, volume: -12 * 256 });
+        assert_eq!(get(&mut st, 0x81, 2), (-12i16 * 256).to_le_bytes());
+        // Nobody else's class requests get there.
+        assert_eq!(run(&set, setup(0xA1, 0x81, 0x0200, stream, 2), &mut st, true).0, Action::Stall);
     }
 
     #[test]
@@ -475,7 +629,8 @@ mod tests {
         assert_eq!(run(&set, setup(0x80, 0, 0, 0, 2), &mut st, true).1, [2, 0]);
         assert_eq!(run(&set, setup(0x02, 3, 0, 0x81, 0), &mut st, true).0, Action::Halt { ep: 0x81, halted: true });
         assert_eq!(run(&set, setup(0x82, 0, 0, 0x81, 2), &mut st, true).1, [1, 0]);
-        let eps: std::vec::Vec<u8> = config_endpoints(DescSet::parse(&set).unwrap().config().unwrap()).collect();
+        let set = DescSet::parse(&set).unwrap();
+        let eps: std::vec::Vec<u8> = config_endpoints(set.config().unwrap()).map(|e| e.address).collect();
         assert_eq!(eps, [0x81, 0x82, 0x83, 0x84, 0x04]);
     }
 

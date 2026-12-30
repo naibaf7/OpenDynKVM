@@ -22,21 +22,28 @@ reports go: no PC sees a disconnect, nothing re-enumerates, and High-Speed USB o
 latency. Devices that cannot be emulated (webcams, flash drives) go straight to PC1 or PC2 in passthrough mode.
 Keyboards without their own remapping can be remapped on the KVM with the Vial app.
 
-- **Back:** four USB-C ports, PC1, PC3, PC4 and PC2 from left to right. Any PC that is on powers the KVM. PC4's port is
-  also the recovery port, and PC3 / PC4 take a video switch box instead of a PC.
+- **Back:** four USB-C ports, PC1, PC3, PC4 and PC2 from left to right. Any PC that is on powers the KVM. PC1
+  and PC2 are High-Speed USB with passthrough; PC3 and PC4 are Full-Speed (about 0.5 ms of latency on average) and
+  have no passthrough. PC4's port is also the recovery port, and PC3 / PC4 take a video switch box instead of a PC.
 - **Front:** four USB-A ports, Keyboard, Mouse, Aux 1 and Aux 2; a mechanical key (tap = switch PC) with an RGB LED;
   status LEDs for the PCs and per port.
 - **Inside:** an RP2354B (USB host for the front ports, all switching logic), two AT32F405 (each a High-Speed USB
   device to PC1 or PC2 and a Full-Speed one to PC3 or PC4), three USB 2.0 hubs, a 1:3 analog USB switch per front port
-  but Aux 1, which has no passthrough, and an optional ESP32 Bluetooth module.
+  but Aux 1, which has no passthrough, and an optional ESP32-MINI-1 Bluetooth module.
+- **Wireless** (with the module): up to four more hosts (laptops, tablets, phones) use the KVM's keyboard and mouse
+  over Bluetooth, and up to four Bluetooth keyboards, mice and gamepads work like devices on the front ports.
+- **DAC Share** (not tried on hardware yet): the PCs share one USB sound card (DAC) on Aux 1. It plays the sound of all
+  four at once, and its microphone goes to one PC at a time.
 
-**Status (2026-12-09):** hardware 0.21.0, with four PCs, is designed and routed, not ordered yet. The one board built
-so far is a 0.12.0 (two PCs, a PWR/SERVICE port, three front ports, no Bluetooth module); firmware 0.1.68 serves both.
+**Status (2026-12-26):** hardware 0.21.0, described here, was ordered on 2026-12-14; nothing of it has run on a board
+yet. The one board built so far is a 0.12.0 (two PCs, a PWR/SERVICE port, three front ports, no Bluetooth module). The
+same firmware serves both.
 What has been verified on a board and what has not: [DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status).
 
 **Video switch boxes:** two 3:1 boxes switch the monitor along with the KVM, one for Type A and one for Type B video
 ports: three PC inputs, one monitor output, chained to the KVM over USB-C ([link-protocol.md](link-protocol.md)), or
-used standalone from a PC over USB. Their boards are designed and routed, not ordered yet.
+used standalone from a PC over USB. The Type B board was ordered together with the KVM; Type A is designed and routed,
+not ordered yet.
 
 <p align="center">
   <img src="hardware/render/typeA-front-readme.png" alt="The Type A switch box board, hardware 0.2.0: three PC inputs at the back, the monitor output, the USB-C ports and the side button at the front" width="400">
@@ -59,10 +66,11 @@ used standalone from a PC over USB. Their boards are designed and routed, not or
 
 There are no boards for sale. The board is ordered assembled from JLCPCB with the files in [`hardware/`](hardware/):
 [hardware/jlcpcb.md](hardware/jlcpcb.md) lists every setting of the quote form. Only the MX key switch is plugged into
-its socket by hand. The Bluetooth module is optional: a BOM without it is included. A board without it (and the
-0.12.0 board, which has none) can use a small ESP32-C3 board with a USB port (the chip's own, as most have) on a front
-port instead: the KVM programs it with the module's firmware when it is new or erased, and that port then serves the
-wireless hosts rather than a PC ([software.md §4.13](software.md)).
+its socket by hand. The Bluetooth module is optional: a BOM without it is included. A board without it (and the 0.12.0
+board, which has none) can use a small ESP32-C3 board with a USB port (the chip's own, as most have), or an ESP32
+board with a CP210x USB chip, on a front port instead: the KVM programs it with the module's firmware when it is new
+or erased, and that port then serves Bluetooth ([software.md §4.13](software.md)). An ESP32-C3 is Bluetooth LE only;
+the ESP32, on the board or on a port, also takes the PS5 controller, which pairs only over Bluetooth Classic.
 
 A 3D-printable case (a tray, a lid with the logo, four spacers and four M3 screws) is in
 [`hardware/case/`](hardware/case/), with how to print and assemble it, along with one case that fits both switch
@@ -83,7 +91,8 @@ The chips arrive blank. A USB-C cable is all it takes ([design.md §10](design.m
    blinking red = failed (PC LEDs: that side's links, hub, AT32F405 and CC controller; port LEDs: the port's power
    switch; key LED: Hub-0 and the power readings). `odkvmctl status` shows failures in words.
 5. Connect the PCs to the rear USB-C ports and the devices to the front. Any PC's port can power the KVM, but a USB 2.0
-   port (500 mA) is not enough; a USB-C charger on any rear port covers everything, in place of a PC
+   port (500 mA) is not enough; a USB-C charger on any rear port covers everything, in place of a PC. With several
+   on, PC1's port is used first, then PC3's, PC2's and PC4's; `odkvmctl power prefer pc4` puts another first
    ([design.md §6](design.md)).
 
 **Firmware updates** later come from any PC: the *Firmware* page's *Install*, or `odkvmctl update` (both take the
@@ -171,7 +180,7 @@ Windows needs no drivers.
   | `normalized` | the KVM's own keyboard/mouse | ordinary keyboards and mice; switching is seamless |
   | `mirrored` | the device's own HID interfaces, copied | extra buttons, dials, gamepads |
   | `identity` | as mirrored, plus the device's VID/PID and name | the device maker's own configuration software on the active PC |
-  | `passthrough` | the real device on that PC's hub | webcams, storage, firmware updates of a device |
+  | `passthrough` | the real device on PC1's or PC2's hub | webcams, storage, firmware updates of a device |
   | `off` | nothing: its input goes nowhere | a device kept plugged in but not wanted in this profile |
 
   Mirrored devices share 3 USB endpoints, one per HID interface (2 with Vial on). While the keyboard and the mouse
@@ -179,17 +188,28 @@ Windows needs no drivers.
   that doesn't fit runs normalized where it can, otherwise passthrough (on Aux 1: off); `odkvmctl status` and the GUI
   say why.
 
+  **DAC Share:** a USB sound card (DAC) belongs on Aux 1: the KVM takes it over there without a setting (on another
+  port, set it to `normalized`). `odkvmctl config set sound-card on`, or the app's Audio page, then gives every PC a
+  sound card that plays there, all PCs at once, each with its own volume. If the DAC has a microphone,
+  `odkvmctl config set mic-route active` gives it to the PC that has the keyboard, `pc1` to `pc4` to one PC for good; it
+  takes one of the 3 endpoints above. Not tried on hardware yet.
+
   After swapping the device on a passthrough port, run `odkvmctl port <port> redetect`.
-- **Where a device's input goes** (`odkvmctl port <port> route follow|pc1|pc2|host1-host4`, also per profile): by
+- **Where a device's input goes** (`odkvmctl port <port> route follow|pc1-pc4|host1-host4`, also per profile): by
   default every device follows the active PC or Bluetooth host. Pinned, it types into its host whichever is active:
   a webcam that stays with the work PC, a second keyboard that always goes to the tablet. A pinned keyboard's keys go
   as they are (the keymap and screen hop are the active host's), its hotkeys still work, and its Caps Lock LED is its
-  host's. A device in passthrough can be pinned to a PC only.
-- **Bluetooth devices** (boards with the module): up to four Bluetooth LE keyboards, mice and other input devices pair
-  with the KVM (`odkvmctl device scan`, `odkvmctl device pair 1`, or the GUI's Wireless page: *Look for devices*,
-  *Pair*; a keyboard that asks for it gets six digits to type on it). Each is then a device like a front port's, with
-  its mode (auto, normalized, off) and routing in every profile, and works with the PCs and the Bluetooth hosts at
-  the same time. Bluetooth Classic devices can't pair: the module is Bluetooth LE only.
+  host's. A device in passthrough can be pinned to PC1 or PC2 only, and follows the active PC only between those two.
+- **Bluetooth hosts** (with the module): `odkvmctl wireless pair`, or the GUI's Wireless page, makes the KVM
+  discoverable for 60 s; pair it on the laptop, tablet or phone. Up to four pair, and each is then switched to like a
+  PC. They get the KVM's own keyboard and mouse only: no mirrored devices and no passthrough.
+- **Bluetooth devices** (with the module): up to four Bluetooth keyboards, mice and gamepads pair with the KVM
+  (`odkvmctl device scan`, `odkvmctl device pair 1`, or the GUI's Wireless page: *Look for devices*, *Pair*; a
+  keyboard that asks for it gets six digits to type on it). Each is then a device like a front port's, with its mode
+  (auto, normalized, off) and routing in every profile, and works with the PCs and the Bluetooth hosts at the same
+  time. They connect over Bluetooth LE. Of the devices that pair only over Bluetooth Classic, the PS5 controller
+  works, and needs the ESP32 (an ESP32-C3 is LE only); Classic keyboards and mice don't work. Devices tried:
+  [qualified_hardware.md](qualified_hardware.md).
 - **Settings:** `odkvmctl config get`, `odkvmctl config set <name> <value>`, `odkvmctl config save` (they are also saved 5 s
   after the last change), `odkvmctl config reset`. The GUI has the same on its settings page.
 - **Backups of the settings:** `odkvmctl backup` writes a human-readable mirror of everything the KVM keeps — the
@@ -209,8 +229,8 @@ Windows needs no drivers.
   for its limits; *Copy* gives the text for a bug report. Details: [software.md §8.4](software.md).
 - **Other:** `odkvmctl watch` (events), `odkvmctl identify` (blink the LEDs), `odkvmctl list` (KVMs this PC sees).
 - **PCs off or asleep:**
-  - The KVM follows the PC that is on: when the active PC is switched off, the other one becomes active (and the
-    monitors follow, if set up below).
+  - The KVM follows the PC that is on: when the active PC is switched off, the next one that is on becomes active
+    (and the monitors follow, if set up below).
   - After 10 s without any PC using it, the KVM goes into standby: LEDs dark, front ports off.
   - While the active PC sleeps, the keyboard and mouse stay powered, and a key press wakes the PC; that key isn't
     typed.
@@ -338,10 +358,10 @@ fixed in the 0.21.0 design:
 - **E4:** a USB-A port whose 5 V is already on, hot-plugged into PC1 or PC2 through an A-to-C cable, can spike the
   LM66200 power OR past its rating. Prefer USB-C to USB-C cables to the PCs.
 
-Bluetooth works on the first board with an ESP32-C3 board on a front port (pairing, switching, screen hop onto a
-wireless host). Not yet tried on a board: anything of 0.21.0 (PC3 / PC4, the power muxes, the Bluetooth module on the
-board, the switch boxes), standby with remote wakeup, switching
-monitor inputs over DDC/CI, and the AT32F405 recovery paths; the full list is in
+Bluetooth works on the 0.12.0 board with an ESP32-C3 board on a front port (pairing, switching, screen hop onto a
+wireless host), and the PS5 controller with an ESP32 one. Not yet tried on a board: anything of 0.21.0 (PC3 / PC4, Aux 1,
+the power muxes, the Bluetooth module on the board, the switch boxes), DAC Share (sound and microphone), standby with
+remote wakeup, switching monitor inputs over DDC/CI, and the AT32F405 recovery paths; the full list is in
 [DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status). The Windows installer and the Linux packages are not signed yet.
 
 ## Licensing
@@ -354,7 +374,9 @@ monitor inputs over DDC/CI, and the AT32F405 recovery paths; the full list is in
   checks, fabrication, solvers) are [MIT](LICENSES/MIT.txt).
 - **Third party:** the HRO USB-C footprint comes from the KiCad library ([CC-BY-SA-4.0](LICENSES/CC-BY-SA-4.0.txt) with
   the [KiCad libraries exception](LICENSES/KiCad-libraries-exception.txt)); parts of `crates/kvm-map` are adapted from
-  [RMK](https://github.com/HaoboGu/rmk) ([notice](crates/kvm-map/LICENSE-RMK-MIT)). The wordmark is set in
+  [RMK](https://github.com/HaoboGu/rmk) ([notice](crates/kvm-map/LICENSE-RMK-MIT)); `crates/lc3` is a copy of
+  [lc3-rs](https://github.com/jj2218/lc3-rs), a port of Google's liblc3, under [Apache-2.0](LICENSES/Apache-2.0.txt)
+  only ([notice](crates/lc3/NOTICE)), and only the experimental ESP32-S31 port uses it. The wordmark is set in
   [Montserrat](https://github.com/JulietaUla/Montserrat) (SIL OFL 1.1) and converted to outlines; no font file is
   distributed. The window's text font is [Adwaita Sans](https://gitlab.gnome.org/GNOME/adwaita-fonts) (derived from
   [Inter](https://github.com/rsms/inter); [SIL OFL 1.1](LICENSES/OFL-1.1.txt),
