@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-proto"
-version = "0.1.86"
+version = "0.1.96"
 dependencies = [
  "defmt",
  "heapless",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-usbhost"
-version = "0.1.86"
+version = "0.1.96"
 dependencies = [
  "defmt",
  "embassy-usb-driver",

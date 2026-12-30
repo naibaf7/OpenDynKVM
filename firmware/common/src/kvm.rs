@@ -37,6 +37,10 @@ static MODULE_UPDATE: AtomicBool = AtomicBool::new(false);
 
 /// Something changed that belongs in flash (the storage task pulls the items from the engine).
 pub static SAVE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The engine has a deadline sooner than the one the ticker sleeps on (`system::ticker`).
+pub static WAKE_TICKER: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The last [`Engine::hop_settles_at`] the ticker was woken for.
+static SETTLES_AT: AtomicU32 = AtomicU32::new(0);
 pub static REBOOT: Signal<CriticalSectionRawMutex, RebootTarget> = Signal::new();
 /// Port whose VBUS should be cycled (passthrough switch with `power-cycle-on-switch`, a probe's last retry).
 pub static POWER_CYCLE: [Signal<CriticalSectionRawMutex, ()>; PORTS] = [const { Signal::new() }; PORTS];
@@ -64,6 +68,12 @@ pub fn with<R>(f: impl FnOnce(&mut Engine) -> R) -> R {
         let r = f(e);
         while let Some(o) = e.poll_output() {
             route(e, o);
+        }
+        // The ticker sleeps on the deadline it saw last, up to 100 ms: a new one this close wakes it, once.
+        if let Some(t) = e.hop_settles_at()
+            && SETTLES_AT.swap(t, Ordering::Relaxed) != t
+        {
+            WAKE_TICKER.signal(());
         }
         r
     });

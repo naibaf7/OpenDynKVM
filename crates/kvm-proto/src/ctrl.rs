@@ -3316,8 +3316,8 @@ pub enum Request {
     GetSound,
     /// Play a quiet 1 kHz tone on the sound card for this many seconds (0 stops). `NoDevice` without one.
     SoundTest(u8),
-    /// Where the asking PC's own cursor is, in its display arrangement's pixels. With screen hop, the KVM
-    /// takes it over while it isn't moving the pointer itself: a touchpad or a program moved it.
+    /// Where the asking computer's own cursor is (a PC's or a Bluetooth host's), in its display arrangement's pixels.
+    /// With screen hop, the KVM takes it over while it isn't moving the pointer itself: a touchpad or a program moved it.
     PointerAt([i16; 2]),
     /// The asking PC's host software places its cursor on these screens, for [`PLACE_LEASE_MS`] from
     /// now: it asks again before then while it can, and says `Off` when it can't (a screen it may not place on, as

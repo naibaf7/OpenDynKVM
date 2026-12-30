@@ -107,6 +107,13 @@ pub fn take_motion() -> Option<kvm_proto::link::bt::Out> {
     MOTION.lock(|m| m.borrow_mut().take())
 }
 
+/// The motion that waits, for the link to send, unless something was queued before it: the engine may queue that (the
+/// position before a push onto a Mac's other display) between the link's look at the queue and its taking the motion,
+/// from the other core.
+pub fn next_motion() -> Option<kvm_proto::link::bt::Out> {
+    MOTION.lock(|m| if TO_BT_HI.is_empty() { m.borrow_mut().take() } else { None })
+}
+
 /// Queues a message for the module; dropped (and counted) if the queue is full.
 fn queue(m: &BtMsg) {
     let mut buf = [0u8; MAX_MSG];
@@ -144,6 +151,7 @@ pub fn send(o: BtOut) {
         BtOut::Passkey { host, value } => BtMsg::Passkey { host: *host, value: *value },
         BtOut::Policy { host, policy } => BtMsg::Policy { host: *host, policy: *policy },
         BtOut::RequestState => BtMsg::RequestState,
+        BtOut::Settle(host) => BtMsg::Settle { host: *host },
         BtOut::Scan { on, seconds } => BtMsg::Scan { on: *on, seconds: *seconds },
         BtOut::PairDevice(addr) => BtMsg::PairDevice { addr: *addr },
         BtOut::ForgetDevice(dev) => BtMsg::ForgetDevice { dev: *dev },

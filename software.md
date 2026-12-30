@@ -860,8 +860,9 @@ The RP2354B side runs on core 0 (`bt::run`); core 1 keeps to the AT32F405 links.
 | 0x6B | RP → BT | `RequestMap`: send a device's report map |
 | 0x6C | RP → BT | `DeviceOutput`: a device's output report (a keyboard's LEDs), report ID, data |
 | 0x6D | RP → BT | `EraseAll`: forget every host and device, write empty records into both flash sectors of each, drop the stack's keys, and restart |
+| 0x6E | RP → BT | `Settle`: a Mac's pointer was pushed onto another of its displays (after each push); its next report waits until all before it has been delivered (0.1.90) |
 | 0x70 | BT → RP | `Output`: a host's keyboard LEDs |
-| 0x71 | BT → RP | `Host`: a slot's flags (bonded, connected, encrypted, subscribed, control session; the ESP32-S31 port also: sound, plays, records), interval, latency, address, RSSI |
+| 0x71 | BT → RP | `Host`: a slot's flags (bonded, connected, encrypted, subscribed, control session; the ESP32-S31 port also: sound, plays, records), interval, latency, address, RSSI, the reports it subscribed to (16 bits since 0.1.95, the low byte alone before) |
 | 0x72 | BT → RP | `Event`: pairing open / closed, passkey wanted, paired, pairing failed, bond lost, settings held in RAM; looking for devices open / closed, how far a device's pairing got, the passkey to type on it, a device's bond lost |
 | 0x73 | BT → RP | `DeviceInput`: a device's input report as it came, its report ID (0: its map has none), data |
 | 0x74 | BT → RP | `Device`: a device slot's flags (bonded, connected, encrypted, ready), RSSI, battery, appearance, address, its map's length and CRC-32, its name |
@@ -871,15 +872,47 @@ The RP2354B side runs on core 0 (`bt::run`); core 1 keeps to the AT32F405 links.
 | 0x78–0x7B | BT → RP | `ControlRequest`: a control-protocol report host 1–4 wrote to the control service (the host in the type, so the 64 bytes fit; trailing zeros left out, `link::bt::control::trim`) |
 | 0x50–0x53 | RP → BT | `ControlReply`: the answer to one of host 1–4's requests, or an event for it, to notify |
 
-**Reports.** One HID service with a fixed report map (`kvm_proto::link::bt::report::MAP`, 305 bytes): keyboard (boot
+**Reports.** One HID service with a fixed report map (`kvm_proto::link::bt::report::MAP`, 307 bytes): keyboard (boot
 layout, ID 1, with the LED output report), mouse (16 buttons, 16-bit X/Y, wheel, AC pan, ID 2), consumer (one 16-bit
-usage, ID 3), screen hop's absolute pointer (16 buttons, X/Y 0–32767, wheel, AC pan, ID 4), and the virtual gamepad (32
+usage, ID 3), screen hop's absolute pointer (X/Y 0–32767, wheel, AC pan, ID 4), and the virtual gamepad (32
 buttons, a hat, X, Y, Z, Rx, Ry, Rz of 16 bits, ID 5, since 0.1.51). The pointer and the gamepad are top-level
 collections of their own, as on the PCs' USB interface, so a host that takes no absolute pointer or no gamepad leaves it
 alone; the engine sends the pointer nothing unless screen hop puts that host's pointer there (§4.14). Which input
 reports a host subscribed to goes to the RP2354B with its state (`HostState::reports`, the module's notification bits):
 the gamepad's tells whether the host took it (§4.11). A host bonded before 0.1.51 knows the old map and gets the gamepad
-only after pairing again. Desktop and mobile systems take it without a driver: HID over GATT is built into them. Motion
+only after pairing again. The buttons are the mouse's alone (0.1.87): macOS makes one pointing device of the whole map
+and takes each button from the last collection that has it, so with 16 buttons on the pointer too no click came through
+on a Mac (2026-12-30; `abs-pointer` and `abs-separate` change the USB interfaces only). The pointer keeps button 16,
+never pressed, as udev on Linux takes an absolute device without any button for no mouse. Its inner (physical)
+collection has the usage Mouse, the outer one Pointer (0.1.88): macOS takes absolute X/Y for a joystick's axes, which
+move no cursor, unless a collection around them, whichever, is a Mouse (Apple's
+`IOHIDEventDriver::checkMultiAxisElement`); Linux and Windows go by the outer one, and the pointer stays a device of its
+own there. A host that keeps the old map has to be paired again. Tried and dropped (0.1.93, macOS 27.2, 2026-12-30): a
+pen's tip and barrel switch (Digitizer page) on the pointer in place of button 16, for a Mac only, so that a position
+carries the left and the right button. No click came through: Apple's published `IOHIDEventDriver` takes them as buttons,
+but macOS 27 runs a DriverKit driver instead (`IOUserHIDEventDriver`), whose `parsePointerElement` takes X and Y alone,
+whose `parseDigitizerElement` wants a Digitizer collection around the switches, and whose `parseRemainingElement` gives
+every button left to the relative mouse where the device has one, to the absolute pointer only where it has none (as on
+USB with `abs-separate`). A Mac paired with 0.1.93 keeps that map; its mouse has all its buttons there, so 0.1.94 needs
+no new pairing. Message type 0x6F of the module's link was that version's.
+
+**A second HID service (0.1.95)**, last in the table so that the handles bonded hosts know stay as they are, has an
+absolute pointer with 16 buttons and nothing else (`report::OWN_MAP`, report 6): what `abs-separate` is on USB. macOS
+makes an input device of each HID service (`HIDService` in its BTLEServer, one per service found, not per UUID), and in
+one without a relative mouse the buttons go with the position, so a drag can go by positions. The KVM uses it for a host
+set to `cursor-screen` that subscribed to it (`HostState::reports` bit 9, kept with the bond), else the first service's
+pointer and the mouse's buttons as before, so a Mac paired before 0.1.95 changes nothing until it is paired again. Every
+host sees the service, as a second pointer that never moves; Android takes the first HID service alone (`bta_hh_le.cc`).
+
+**Both HID services want an encrypted link (0.1.96)** for everything a host reads or switches on in them. Open until
+then, a Mac pairing anew had read them while the passkey was still being typed. macOS makes no input device on a link that
+isn't encrypted (BTLEServer logs "Not creating HID device as the link is not encrypted") and doesn't try again once it is:
+the Mac was paired, the app's control session worked, and no key, motion or click arrived; with its Bluetooth switched off
+and on it didn't connect again either (2026-12-30). It was a race. The pairings that worked were those in which the app's
+own request, refused on the open link, held up macOS's reads until the pairing was done; the second service of 0.1.95 made
+the reads longer, and it lost every time.
+
+Desktop and mobile systems take it without a driver: HID over GATT is built into them. Motion
 is coalesced on its way (`link::bt::Motion`, on the RP2354B before the link and in the module before each notification):
 a mouse reports up to 1000 times a second, the link to a module on a front port carries about 200 messages a second, and
 a host takes notifications at its connection events (7.5–15 ms for the selected one). So one motion report waits at a
@@ -959,7 +992,16 @@ dropped. Each connection has a task of its own and holds its slot from the momen
   connection parameters only once it is complete, so the connection's task keeps taking events while the keys go
   across.
 - **Connection parameters:** the selected host is asked for 7.5–15 ms, the others for 30–50 ms with latency 4 (`params`),
-  but for a `stay-fast` host the short interval all the time (`fast`).
+  but for a `stay-fast` host the short interval all the time (`fast`). A host that is to have the short interval and
+  sets another, or a latency, is asked again, up to 5 times, 1 s after the change and then ever later (`ASK_AGAIN`,
+  0.1.90): macOS sets latency 22 when it starts the keyboard, which left a `stay-fast` Mac with stuttering keys and
+  pointer until it reconnected.
+  A host that made 15 ms of the 7.5–15 ms is then asked for exactly 11.25 ms, at most twice (`HID_INTERVAL`, 0.1.92:
+  Apple's guidelines are said to allow a keyboard or mouse that); one that refuses keeps 15 ms, as the one Mac tried did
+  ("Unacceptable Connection Parameters", 2026-12-30). And the app's refresh
+  over Bluetooth, dozens of requests a second on the same link, waits while this computer's cursor moves (at most 5 s,
+  `REFRESH_HELD`), and reads the settings every 2 minutes rather than every 10 s: motion waits while the ESP32's
+  controller holds two packets of any kind.
   The request goes over the link layer first. The ESP32's 4.2 controller takes the command and only its `LE Connection
   Update Complete` says that the host's link layer doesn't know the request (`UNSUPPORTED_REMOTE_FEATURE`), after
   trouble-host has returned: its own fallback to L2CAP never ran, and such a host stayed on its own interval (a
@@ -1368,21 +1410,46 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   software detects it, in logical pixels: points). The KVM keeps that display (`Pointer::cursor`, where it last put the
   cursor; not known after a reset: the main screen, where macOS starts it; the host software's `PointerAt` corrects
   it). On it, an absolute report scaled to that display alone. Onto another (`Pointer::place_on_display`): an
-  absolute report onto the edge of the display the cursor is on, at the point nearest to the pointer; a relative push
-  of `hop::DISPLAY_PUSH` (50 counts, before macOS's acceleration) across that edge; and an absolute report onto the
-  display beyond it, at the point nearest to the pointer: the pointer itself where that is its display, the next one
-  on the way otherwise, and the next report goes on from there (a row of three, one display a report). Three reports,
-  as a PC's AT32F405 queues four an endpoint and drops the oldest. The buttons stay on the absolute pointer and the
-  push carries none, so a drag goes across and is let go there. A Mac paired over Bluetooth the same: the push on its
-  mouse report, also without buttons, and the motion coalescing on the way to the module (`link::bt::Motion`) keeps
-  the three in order, as a report of the other kind sends the waiting one first. A trackpad or mouse on the Mac that takes the cursor to
-  another display misleads the KVM until the next crossing, unless the host software runs (`PointerAt`); with its
+  absolute report onto the edge of the display the cursor is on, where the other one is right beyond it (`hop::seam`,
+  0.1.91: the point of the stretch they share nearest to the pointer, 8 points from its ends; before, the point
+  nearest to the pointer, which was a corner where the arrangement differs from the Mac's own); a relative push of
+  `hop::DISPLAY_PUSH` (50 counts, before macOS's acceleration) straight across that edge; and a second one of
+  `hop::DISPLAY_PUSH_AGAIN` (20, 0.1.91), as macOS may swallow the first (DeskHop pushes five times: "once doesn't
+  seem reliable enough"). Then no motion for
+  `hop::CROSS_MS` (20 ms, on the engine's timer, which the firmware's ticker is woken for; over Bluetooth the module
+  besides holds the next report after each push until the controller has delivered it, `BtMsg::Settle`, at most 0.5 s), and an absolute report onto the display beyond it, where
+  the pointer is by then (`Pointer::settle`, on the engine's timer), or the next push where another display is still on
+  the way. Until 0.1.89 that report went right after the push: macOS still had the cursor on the display left, and the
+  position landed at the far side of that one, as if the pointer wrapped around (first Mac, over Bluetooth,
+  2026-12-30: a handful of crossings recorded: wrong where no push
+  showed before the position, right where they came 9 and 21 ms apart). In 0.1.90 it still
+  did: an ESP32 module that waited for room (`MOTION_WAIT`) took the newest motion then, ahead of reports queued
+  meanwhile, so the Mac got the push before the edge (recorded: the push from where the cursor was, then the edge's
+  position on the display beyond it, its far corner), or no push showed and the pointer stayed on the display left
+  until the next crossing. Since 0.1.91 queued reports go first, on the KVM's side of the link too
+  (`bt::next_motion`). Meanwhile the wheel goes on;
+  a button waits with the position on a PC, and goes at once on a Bluetooth host's mouse report. The buttons stay on the absolute pointer and the
+  push carries none, so a drag goes across and is let go there. A Mac paired over Bluetooth the same, but
+  its buttons are on its mouse report, and while one is held it gets relative motion only (0.1.88, `bt_mac_drags`):
+  macOS would read a position as "no button", which may end the drag. The Mac's cursor drifts from the pointer
+  meanwhile, by what its acceleration differs. Until 0.1.91 the first position after the button took that back: the
+  pointer jumped, with the window where macOS hadn't let go of it yet (2026-12-30; not over USB, whose absolute pointer
+  has the buttons). Since 0.1.92 a drag of more than 16 counts (`DRIFT_COUNTS`) is followed by relative motion until the
+  app says where the cursor came to rest (`PointerAt`), and positions go on from there, without a jump; without the app
+  (nothing asked for 10 s, `TELLS_MS`) the first motion after 0.4 s of rest is a position, which still jumps by the
+  drift, but the window is long let go. A Mac that took the second HID service's pointer (0.1.95, §4.13) has the buttons
+  on that (`bt_own_pointer`), each there or on the mouse and never on both, and drags by positions as over USB, the push
+  across changing no button; the motion coalescing on the way to the module (`link::bt::Motion`) keeps
+  them in order, as a report of the other kind sends the waiting one first. A trackpad or mouse on the Mac that takes the cursor to
+  another display misleads the KVM until the next crossing, unless the host software runs (`PointerAt`, over Bluetooth
+  too since 0.1.91); with its
   placement on (below) the cursor goes exactly where the pointer is anyway. Apple documents none of this, and its open
   HID code stops short of the display: `IOHIDEventService::dispatchAbsolutePointerEvent` only scales the report to
   0–1, and the display is WindowServer's choice. The display-under-the-cursor rule is what tools that map a USB
   touchscreen onto its own display report and work around (mac-touchscreen-mapper, tested on macOS 26, also finds that
   making the panel the main display changes nothing; touch-bridge, macOS 11.7 and 15.7; touchscreen-display-mapper,
-  macOS 27; one, macTouchScreen, says the main display). Not measured here yet (DEVELOPMENT.md). Each host has its own mapping: a Mac, a
+  macOS 27; one, macTouchScreen, says the main display). Measured on the first Mac over Bluetooth (2026-12-30): the display its cursor is on, as macOS
+  knows it a few milliseconds late. Each host has its own mapping: a Mac, a
   Windows PC, a Linux PC and a Bluetooth host each get theirs in one arrangement.
   - Tried and dropped (0.1.26, first board, 2026-11-16): an external pen instead (page Digitizer, usage Digitizer),
     which Windows maps onto its whole virtual desktop where it puts an absolute mouse on its main screen only. It
@@ -1395,7 +1462,7 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   button down on the device it was pressed on. A button stays on the pointer it was pressed on and is released there
   (`PcOutput::held`); switching away releases both, the absolute one where it is.
   - With `main-screen` the buttons go on the relative pointer, and the absolute one only places the cursor (a
-    Bluetooth host likewise: its mouse report carries them, its pointer report none). An absolute report always
+    Bluetooth host likewise, with any mapping: its pointer has no buttons, §4.13). An absolute report always
     carries a position, and that pointer's reaches the main screen only: until 0.1.23 a window dragged from the main
     screen onto another was let go by the absolute pointer at its last position, and Windows dropped it back on the
     main screen (first board, 2026-11-16). Windows keeps one button state for all its mice, so a press on one and the
@@ -1412,7 +1479,8 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
     1:1 up to the threshold (0.4 − 0.25 s, at least 0.2), then a rise of 1.1 + 0.75 s to the cap 2 + 1.5 s, with s
     = speed / 10, averaged between the last speed and this one (Simpson's rule) as libinput does.
   - Mouse keys of the keymap accelerate themselves and go through unaccelerated.
-- **Cursor sync** (`PointerAt`): a PC's host software may say where its own cursor is (its pixels).
+- **Cursor sync** (`PointerAt`): a PC's or a Bluetooth host's (0.1.91) software may say where its own cursor is (its
+  pixels).
   Taken over once the KVM hasn't moved the pointer for 150 ms: a touchpad or a program moved it, or Windows'
   acceleration on a screen reached relatively. `opendyn-kvm` sends it on Windows and macOS each time the cursor has
   rested for 250 ms while hop is on in the active profile; on Linux the position isn't available to programs on
@@ -1454,8 +1522,10 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   short of its resistance, a corner, a held button), the push goes on to the host as well, so its cursor meets that
   edge too: where the host's acceleration differs from the KVM's, the cursor drifts from the pointer only until the
   next edge. Leaving
-  a Bluetooth host releases its buttons on its mouse and on its absolute pointer. A Bluetooth host has no host
-  software: no cursor sync, and its screens are added by hand (`hostN 2388x1668 200% at …`), not detected.
+  a Bluetooth host releases its buttons on its mouse and on its absolute pointer. A computer that controls the KVM over Bluetooth
+  (§8.1) detects its screens as a PC does (*Detect*, `odkvmctl screens detect`: `Status.asking` names its slot), but
+  gets no cursor sync or placement (`NotActive` over the module). Tablets and phones have no host software: their
+  screens are added by hand (`hostN 2388x1668 200% at …`).
 - Costs (measured 2026-11-13): the pointer with its speed tracker is 504 bytes of the engine (a place and a cursor for
   each host), and the config in RAM 824 bytes, 632 of them the four arrangements. In flash each arrangement's item is
   at most 160 bytes (`config::ARRANGEMENT_ITEM_MAX`), the config item at most 344 of `config::ITEM_MAX` 576. The
@@ -1818,8 +1888,8 @@ Limit 4 KB. The AT32F405 keeps the active set and a staging buffer, and checks t
     clears it too.
   - **Not over Bluetooth:** firmware updates (`Fw*` but `FwStatus`: the module that carries the stream is what an
     update replaces, and a module that needs one is off the air), restarts into a bootloader (only USB brings the
-    board back), and what streams to a PC or needs its cursor (`WatchControls`, `MonitorDevice`, `LearnHotkey`,
-    `PointerAt`, `PlaceCursor`: `NotActive`; stopping them is no error). The software locks apply as from a PC.
+    board back), and what streams to a PC (`WatchControls`, `MonitorDevice`, `LearnHotkey`, `PlaceCursor`:
+    `NotActive`; stopping them is no error). `PointerAt` works since 0.1.91. The software locks apply as from a PC.
   - **Who asks:** `Status.asking` names the host, a PC or the Bluetooth slot (`Host`, one byte as before: 0x11–0x14
     for the slots).
 
@@ -1843,7 +1913,7 @@ yet); events use request id 0.
 | 0x10–0x13 `FwBegin` / `FwData` / `FwCommit` / `FwStatus` | §4.9 |
 | 0x14 `GetBtHost` | a Bluetooth host slot (1–4): flags (on the ESP32-S31 port also whether it can play its sound here, plays, and hears the microphone, over LE Audio or a Classic connection of its own), interval, latency, RSSI, address (§4.13) |
 | 0x15 `BtPair` / 0x16 `BtForget` / 0x17 `BtPasskey` | open or close pairing; forget a slot (0xFF = all); the passkey a pairing host shows |
-| 0x18 `PointerAt` | where the asking PC's cursor is, in its own pixels (two i16), for screen hop's cursor sync (§4.14); `NotActive` from the service port |
+| 0x18 `PointerAt` | where the asking computer's cursor is, in its own pixels (two i16), for screen hop's cursor sync (§4.14); `NotActive` from the service port |
 | 0x19 `PlaceCursor` | the asking PC's host software places its cursor (0 off, 1 the screens its mapping reaches only relatively, 2 all) for `PLACE_LEASE_MS` from now, screen hop's "Placed by the PC" (§4.14); `NotActive` from the service port |
 | 0x1A `GetBtDevice` | a Bluetooth device slot (1–4): flags (bit 5: it is only a host's sound connection, which the programs show with the host), RSSI, battery, appearance, address, name (§4.13) |
 | 0x1B `BtScan` / 0x1C `GetBtFound` | look for devices to pair for 60 s, or stop (host pairing closes); entry n of the devices found (address, RSSI, appearance, name), none past the last |
@@ -2077,8 +2147,8 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     profile using them, `*` the one in use, or the one named) slot by slot with the profiles using each, each host's
     mapping, units and (a Bluetooth host's) pointer, and the pointer settings, with a warning naming the arrangements
     where this computer's display settings no longer match the KVM's copy; `odkvmctl screens [--arrangement …]
-    detect` brings this computer's screens up to date in that arrangement (the active profile's by default; as PC1 or
-    PC2, whichever the KVM says this computer is: those already there keep their place and on/off, new ones go beside
+    detect` brings this computer's screens up to date in that arrangement (the active profile's by default; as the PC
+    or Bluetooth host the KVM says this computer is: those already there keep their place and on/off, new ones go beside
     their neighbours, gone ones go) and sets its mapping and units (§4.14). `odkvmctl profile <which> arrangement
     <n|name|none>` picks a profile's arrangement, and `odkvmctl profile` lists them. The settings themselves are
     `config set abs-pointer`, `abs-separate`, `hop-accel`, `hop-speed`, `hop-resistance`, `hop-corner`, `hop-mapping-pc1/2`,
@@ -2098,7 +2168,7 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     the Aux 2 port instead of the webcam, Normalized, with the virtual gamepad on).
 - **GUI** (`opendyn-kvm`), laid out after Creative's Sound Blaster app: a sidebar with the logo, coloured page icons
   and, at its foot, the quick controls (profile, the board's PCs in the rear panel's order, four on two rows, and the KVM's LED colours,
-  LED brightness, dark / light), and
+  LED brightness, dark / light; they stay, and the pages above them scroll in a window too low for both), and
   the pages as rounded cards. The accent colour is the active PC's. Pages:
   - *Overview*: the board's PCs, two or four in the rear panel's order, four on two rows (active one highlighted, which one this
     computer is, link and VBUS or what is on a middle port, switch button), a note when a 0.21.0 board runs degraded

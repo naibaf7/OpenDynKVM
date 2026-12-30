@@ -19,7 +19,8 @@
 //! it (`EventKind::SettingsHeld`: a fault in the hosts' software, a warning in the diagnostics).
 //!
 //! Record: `magic u32 | seq u32 | 4 × slot (48 bytes) | crc32 u32`; a slot is `used u8 | security u8 | address 7 |
-//! irk 16 | ltk 16 | notify u8 | pad 6` (`notify` 0: not known yet).
+//! irk 16 | ltk 16 | notify u16 | pad 5` (`notify` 0: not known yet; one byte until 0.1.95, and 0.1.93 wrote 1 into the
+//! next for a Mac, which is why bit 8 stays unused).
 //!
 //! The four device slots ([`DeviceBonds`]) live the same way in the two sectors before those, with what a device needs
 //! to report at once when it reconnects: its keys, its report map and its reports' handles. A device's save never
@@ -46,24 +47,27 @@ pub struct Slot {
     pub authenticated: bool,
     /// The host's notification settings ([`notify`]): a GATT server keeps them for a bonded client, which doesn't
     /// write them again when it reconnects.
-    pub notify: u8,
+    pub notify: u16,
 }
 
 /// [`Slot::notify`]: one bit per characteristic that notifies (`ble::cccds`), and whether they are known.
 pub mod notify {
-    pub const KEYBOARD: u8 = 1 << 0;
-    pub const MOUSE: u8 = 1 << 1;
-    pub const CONSUMER: u8 = 1 << 2;
-    pub const POINTER: u8 = 1 << 3;
-    // Bit 4: the battery level.
-    pub const GAMEPAD: u8 = 1 << 5;
+    pub const KEYBOARD: u16 = 1 << 0;
+    pub const MOUSE: u16 = 1 << 1;
+    pub const CONSUMER: u16 = 1 << 2;
+    pub const POINTER: u16 = 1 << 3;
+    pub const BATTERY: u16 = 1 << 4;
+    pub const GAMEPAD: u16 = 1 << 5;
     /// Everything of the sound services (`hostsound`), by the one that says the host uses them.
     #[cfg(feature = "le-audio")]
-    pub const SOUND: u8 = 1 << 6;
+    pub const SOUND: u16 = 1 << 6;
     /// The bits below are the host's: set once it was seen. Until then the input reports count as on, which is what
     /// every HID host sets. The same bits as `kvm_proto::link::bt::reports`, which the RP2354B is told.
-    pub const KNOWN: u8 = 1 << 7;
-    pub const REPORTS: u8 = KEYBOARD | MOUSE | CONSUMER | POINTER | GAMEPAD;
+    pub const KNOWN: u16 = 1 << 7;
+    /// The second HID service's pointer. Not in [`REPORTS`]: a host whose bits aren't known may never have seen it.
+    pub const OWN_POINTER: u16 = 1 << 9;
+    pub const REPORTS: u16 = KEYBOARD | MOUSE | CONSUMER | POINTER | GAMEPAD;
+    const _: () = assert!(OWN_POINTER == kvm_proto::link::bt::reports::OWN_POINTER);
     const _: () =
         assert!(GAMEPAD == kvm_proto::link::bt::reports::GAMEPAD && KNOWN == kvm_proto::link::bt::reports::KNOWN);
 }
@@ -101,7 +105,7 @@ impl Slot {
     }
 
     /// The notifications to restore for this host when it reconnects.
-    pub fn notifications(&self) -> u8 {
+    pub fn notifications(&self) -> u16 {
         if self.notify & notify::KNOWN != 0 { self.notify } else { notify::REPORTS }
     }
 }
@@ -148,7 +152,7 @@ impl Bonds {
                     irk: (irk != 0).then_some(irk),
                     ltk,
                     authenticated: s[1] == 2,
-                    notify: s[41],
+                    notify: u16::from_le_bytes([s[41], s[42]]),
                 });
             }
             best = Some((seq, slots));
@@ -235,7 +239,7 @@ impl Bonds {
                 s[2..9].copy_from_slice(&slot.address);
                 s[9..25].copy_from_slice(&slot.irk.unwrap_or(0).to_le_bytes());
                 s[25..41].copy_from_slice(&slot.ltk.to_le_bytes());
-                s[41] = slot.notify;
+                s[41..43].copy_from_slice(&slot.notify.to_le_bytes());
             }
         }
         let crc = crc32(&r[..RECORD_LEN - 4]);

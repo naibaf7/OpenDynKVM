@@ -21,7 +21,7 @@ pub async fn ticker() -> ! {
             e.deadline()
         });
         let wait = next.map_or(100, |d| d.saturating_sub(now).clamp(1, 100));
-        Timer::after_millis(wait as u64).await;
+        let _ = select(Timer::after_millis(wait as u64), kvm::WAKE_TICKER.wait()).await;
     }
 }
 

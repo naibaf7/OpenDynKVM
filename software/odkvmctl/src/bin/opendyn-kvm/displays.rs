@@ -168,8 +168,8 @@ impl Displays {
                     ui.spinner();
                     ui.label(fl!("asking-monitors"));
                 }
-                match this_pc {
-                    Some(pc) => chip(ui, &fl!("this-computer-is", pc = pc.name().to_uppercase()), GOOD),
+                match cx.snap.and_then(|s| Some(crate::screens::host_label(s, s.this_host()?))) {
+                    Some(name) => chip(ui, &fl!("this-computer-is", pc = name), GOOD),
                     None => chip(ui, &fl!("kvm-not-connected"), WARN),
                 }
             });

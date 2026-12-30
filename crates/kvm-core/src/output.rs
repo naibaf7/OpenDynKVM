@@ -105,6 +105,16 @@ impl PcOutput {
         buttons_rel: bool,
         p: &Presentation,
     ) -> Vec<(u8, Report), 3> {
+        // Its cursor is on its way onto another display: the wheel goes, the buttons go with the position after it
+        // (the absolute pointer lets go at its own last place, on the display left).
+        if motion == hop::Report::Hold {
+            let mut out = Vec::new();
+            if wheel != 0 || pan != 0 {
+                let input = MouseInput { buttons: self.held[REL], wheel, pan, ..MouseInput::default() };
+                let _ = out.push(self.mouse(&input, p));
+            }
+            return out;
+        }
         let abs = match motion {
             hop::Report::Abs(at) if p.mouse_abs && !self.boot_mouse => Some(at),
             _ => None,
@@ -142,7 +152,7 @@ impl PcOutput {
             (None, hop::Report::Abs(_)) => {
                 let _ = out.push(self.mouse(&MouseInput { buttons: held_rel, wheel, pan, ..MouseInput::default() }, p));
             }
-            (None, hop::Report::Place(_)) => {
+            (None, hop::Report::Place(_) | hop::Report::Hold) => {
                 if held_rel != self.rel_sent || wheel != 0 || pan != 0 {
                     let input = MouseInput { buttons: held_rel, wheel, pan, ..MouseInput::default() };
                     let _ = out.push(self.mouse(&input, p));

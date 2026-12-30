@@ -1102,6 +1102,8 @@ impl SimTransport {
                     self.later(800, Delayed::BtHost(h));
                 }
             }
+            // Reports reach no real computer here.
+            BtOut::Settle(_) => {}
             BtOut::RequestState => {
                 for h in *hosts {
                     self.engine.bt_host(h);
@@ -1735,6 +1737,8 @@ mod tests {
 
     #[test]
     fn over_the_wireless_module_the_kvm_waits_for_its_key_then_answers_in_batches() {
+        use crate::screens::{Detected, Detection, differs, merge};
+        use kvm_proto::ctrl::{Host, Mapping, Screen, Units};
         let mut c = Client::new(Box::new(SimTransport::over_wireless()));
         assert_eq!(c.link(), crate::transport::Link::Bluetooth);
         // Its identity, and nothing else until the key allowed it.
@@ -1746,6 +1750,28 @@ mod tests {
         let s = c.snapshot().unwrap();
         assert_eq!((s.status.asking_bt(), s.status.asking_pc()), (Some(1), None));
         assert!(s.config.contains(&ConfigValue::BtControl(0, true)));
+        // This computer's screens go into the arrangement as that wireless host's.
+        let host = s.this_host().unwrap();
+        assert_eq!(host, Host::Bt1);
+        let found = Detection {
+            screens: vec![Detected { name: "A".into(), w: 1512, h: 982, scale: 200, desk: [0, 0], main: true }],
+            units: Units::Logical,
+        };
+        let a = s.hop().current();
+        let was = s.hop().arrangements[a as usize].screens;
+        let next = merge(&was, host, &found);
+        for (i, sc) in next.iter().enumerate().filter(|(i, sc)| was[*i] != **sc) {
+            c.set_config(ConfigValue::Screen(a, i as u8, *sc)).unwrap();
+        }
+        c.set_config(ConfigValue::HopMapping(host, Mapping::CursorScreen)).unwrap();
+        c.set_config(ConfigValue::HopUnits(host, found.units)).unwrap();
+        let hop = c.snapshot().unwrap().hop();
+        assert!(!differs(&hop.arrangements[a as usize].screens, host, hop.units(host), &found));
+        assert_eq!(hop.mapping(host), Mapping::CursorScreen);
+        // The PCs' screens stay as they were.
+        let pcs = |l: &[Screen]| l.iter().filter(|x| x.host.is_some_and(|h| h != host)).copied().collect::<Vec<_>>();
+        assert_eq!(pcs(&hop.arrangements[a as usize].screens), pcs(&was));
+        c.events(Duration::from_millis(50)).unwrap();
         // A setting goes through, and its event comes back over the module.
         c.set_config(ConfigValue::DoubleTapMs(450)).unwrap();
         let ev = c.events(Duration::from_millis(50)).unwrap();

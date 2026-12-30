@@ -764,11 +764,10 @@ fn print_screens(s: &Snapshot, only: Option<u8>) {
 }
 
 /// Whether the KVM's copies of this computer's screens and units are what its display settings say (only when the KVM
-/// says which PC this is): a warning naming the arrangements that are not.
+/// says which host this is): a warning naming the arrangements that are not.
 fn check_screens(s: &Snapshot) {
-    let Some(pc) = s.this_pc() else { return };
+    let Some(host) = s.this_host() else { return };
     let hop = s.hop();
-    let host = Host::pc(pc);
     // The simulator's screens aren't this computer's.
     if hop.simulated {
         return;
@@ -2452,8 +2451,7 @@ fn main() -> Result<()> {
             let named = arrangement.as_deref().map(|w| find_arrangement(w, &hop)).transpose()?;
             match action {
                 Some(ScreensAction::Detect) => {
-                    let Some(pc) = s.this_pc() else { bail!(fl!("cli-screens-which-pc")) };
-                    let host = Host::pc(pc);
+                    let Some(host) = s.this_host() else { bail!(fl!("cli-screens-which-pc")) };
                     let a = named.unwrap_or(hop.current());
                     let found = odkvmctl::screens::detect().map_err(anyhow::Error::msg)?;
                     let screens = &hop.arrangements[a as usize].screens;
@@ -2470,7 +2468,7 @@ fn main() -> Result<()> {
                         fl!(
                             "hop-detected",
                             count = found.screens.len(),
-                            pc = pc.name().to_uppercase(),
+                            pc = host_label(&s, host),
                             mapping = names::mapping(odkvmctl::screens::MAPPING)
                         )
                     );

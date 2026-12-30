@@ -219,10 +219,18 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
         });
 }
 
-/// A sidebar entry: coloured icon and label; returns true when clicked.
-pub fn nav_item(ui: &mut Ui, icon: &str, icon_color: Color32, label: &str, selected: bool, accent: Color32) -> bool {
+/// A sidebar entry: coloured icon and label.
+pub fn nav_item(
+    ui: &mut Ui,
+    icon: &str,
+    icon_color: Color32,
+    label: &str,
+    selected: bool,
+    accent: Color32,
+) -> egui::Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     let painter = ui.painter();
     if selected {
         painter.rect_filled(rect, CornerRadius::same(8), accent.gamma_multiply(0.22));
@@ -246,7 +254,7 @@ pub fn nav_item(ui: &mut Ui, icon: &str, icon_color: Color32, label: &str, selec
         egui::FontId::proportional(14.5),
         if selected { text } else { text.gamma_multiply(0.85) },
     );
-    response.clicked()
+    response
 }
 
 #[cfg(test)]

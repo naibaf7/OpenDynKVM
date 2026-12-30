@@ -43,7 +43,7 @@ async fn to_radio() -> ! {
         if let Ok(m) = bt::TO_BT_HI.try_receive() {
             link::FROM_RP.send(m).await;
         } else if !link::FROM_RP.is_full()
-            && let Some((host, id, data)) = bt::take_motion()
+            && let Some((host, id, data)) = bt::next_motion()
         {
             let mut buf = [0u8; MAX_MSG];
             if let Ok(n) = (BtMsg::Input { host, id, data: &data }).encode(&mut buf)

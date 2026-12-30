@@ -13,8 +13,9 @@ use kvm_proto::ctrl::diag::{self as cdiag, BtModule, ClockSource, Grade, Item, i
 use kvm_proto::ctrl::{
     self, Advertised, AutoReason, BtPointer, ChainPort, ConfigValue, DEVICES, Device, DevicePairing, ErrorCode, Event,
     FaultKind, FwState, FwTarget, GamepadOut, HOSTS, HopState, Host, Hotkey, HotkeyAction, Info, KeyAction, LearnEnd,
-    LinkState, MAX_ARRANGEMENTS, MiddleState, PCS, PORTS, Pc, PcInfo, Port, PortInfo, PortMode, PortState, PowerSource,
-    MicRoute, RebootTarget, Request, Response, Routing, SoundVolume, Speed, StringKind, SwitchSource, Target, VialMode, status_flags,
+    LinkState, MAX_ARRANGEMENTS, MicRoute, MiddleState, PCS, PORTS, Pc, PcInfo, Port, PortInfo, PortMode, PortState,
+    PowerSource, RebootTarget, Request, Response, Routing, SoundVolume, Speed, StringKind, SwitchSource, Target,
+    VialMode, status_flags,
 };
 use kvm_proto::link::bt::{
     DeviceState, EventKind as BtEventKind, HostState as BtHostState, control as btcontrol, host_flags as bthost,
@@ -36,6 +37,14 @@ use crate::policy::{self, Budget, Candidate, DeviceSummary, Extras};
 use crate::presentation::{self, IdentitySource, MirrorSource, Params, Presentation, Role};
 use crate::standby::{PowerMode, PowerPlan, Presence, Tracker};
 use crate::usbdesc::{DeviceDesc, parse_config};
+
+/// A drag on a Mac over Bluetooth up to this long, in counts, drifts too little to matter ([`Engine::bt_mac_drags`]).
+const DRIFT_COUNTS: u32 = 16;
+/// After a longer one, without software on the Mac, the hand rests this long before the pointer is absolute again.
+const DRIFT_REST_MS: u32 = 400;
+/// A Bluetooth host's software that asked something this recently still runs: it asks every second, less often while
+/// the pointer moves (at least every 5 s, `opendyn-kvm`'s `REFRESH_HELD`).
+const TELLS_MS: u32 = 10_000;
 
 pub const MAX_CONFIG_DESC: usize = 512;
 pub const MAX_REPORT_DESC: usize = 1024;
@@ -543,6 +552,17 @@ pub struct Engine {
     bt_pointer_at: Option<[u16; 2]>,
     /// The buttons last sent in the active Bluetooth host's mouse report.
     bt_mouse_buttons: u16,
+    /// How far, in counts, a Mac's cursor over Bluetooth went by relative motion in a drag since the KVM last knew its
+    /// place ([`Engine::bt_mac_drags`]).
+    bt_drift: u32,
+    /// Those last sent with its pointer of its own (a Mac's, [`btreport::OWN_MAP`]), never the mouse's too, and where
+    /// that was put last: they are let go there when no position follows.
+    bt_held: u16,
+    bt_held_at: [u16; 2],
+    /// When each Bluetooth host's software last asked something, once it has said where its cursor is (`PointerAt`).
+    bt_tells: [Option<u32>; ctrl::BT_HOSTS],
+    /// The buttons with screen hop's last motion ([`Engine::hop_settle`]).
+    hop_buttons: u16,
     /// Each PC's host software places its cursor on these screens until then (`Request::PlaceCursor`, a lease).
     placer: [Option<(ctrl::Placement, u32)>; PCS],
     /// Each PC's last `Event::PlaceCursor`: when it went, and a later place waiting for the next millisecond.
@@ -719,6 +739,11 @@ kvm_proto::placed! {
         hosts_stored: false,
         bt_pointer_at: None,
         bt_mouse_buttons: 0,
+        bt_drift: 0,
+        bt_held: 0,
+        bt_held_at: [0; 2],
+        bt_tells: [None; ctrl::BT_HOSTS],
+        hop_buttons: 0,
         placer: [None; PCS],
         place_sent: [None; PCS],
         place_pending: [None; PCS],
@@ -1770,7 +1795,8 @@ impl Engine {
     fn cycle_target(&self, forward: bool) -> Host {
         let now = self.active_host();
         let at = Host::PANEL.iter().position(|h| *h == now).unwrap_or(0);
-        let round = || (1..HOSTS).map(|k| Host::PANEL[if forward { (at + k) % HOSTS } else { (at + HOSTS - k) % HOSTS }]);
+        let round =
+            || (1..HOSTS).map(|k| Host::PANEL[if forward { (at + k) % HOSTS } else { (at + HOSTS - k) % HOSTS }]);
         round()
             .find(|h| self.selectable(*h) && h.as_pc().is_none_or(|pc| !self.pc_absent(pc)))
             .or_else(|| round().find(|h| self.selectable(*h)))
@@ -1808,6 +1834,8 @@ impl Engine {
         self.bt.sent_keyboard = [0; btreport::KEYBOARD_LEN];
         self.bt.sent_consumer = 0;
         self.bt_mouse_buttons = 0;
+        self.bt_drift = 0;
+        self.bt_held = 0;
         self.after_switch();
         self.event(Event::BtActive(n));
     }
@@ -1903,8 +1931,11 @@ impl Engine {
         self.bt_input(n, btreport::KEYBOARD, &[0; btreport::KEYBOARD_LEN]);
         self.bt_input(n, btreport::MOUSE, &[0; btreport::MOUSE_LEN]);
         self.bt_mouse_buttons = 0;
+        self.bt_drift = 0;
+        self.bt_let_go(n);
         if let Some([x, y]) = self.bt_pointer_at.take() {
-            self.bt_input(n, btreport::POINTER, &kvm_proto::link::bt::pointer_report(0, x, y, 0, 0));
+            let id = if self.bt_own_pointer(n) { btreport::OWN_POINTER } else { btreport::POINTER };
+            self.bt_input(n, id, &kvm_proto::link::bt::pointer_report(0, x, y, 0, 0));
         }
         self.bt_input(n, btreport::CONSUMER, &[0; btreport::CONSUMER_LEN]);
         if self.bt.hosts.get(n as usize - 1).is_some_and(|h| h.takes(btreports::GAMEPAD)) {
@@ -2588,7 +2619,9 @@ impl Engine {
         }
         if let Some(mouse) = m.mouse {
             let buttons = (self.mirr.buttons() | self.norm.buttons()) & !self.suppressed_buttons;
+            self.bt_let_go(n);
             let r = kvm_proto::link::bt::mouse_report(buttons, mouse.x, mouse.y, mouse.wheel, mouse.pan);
+            self.bt_mouse_buttons = buttons;
             self.bt_input(n, btreport::MOUSE, &r);
         }
         if m.consumer.is_some() {
@@ -2964,7 +2997,9 @@ impl Engine {
             return;
         }
         if let Some(n) = self.bt.active {
+            self.bt_let_go(n);
             let r = kvm_proto::link::bt::mouse_report(buttons, m.x, m.y, m.wheel, m.pan);
+            self.bt_mouse_buttons = buttons;
             self.bt_input(n, btreport::MOUSE, &r);
             return;
         }
@@ -2984,25 +3019,43 @@ impl Engine {
             (None, Some(n)) => n,
             (None, None) => return,
         };
-        // Absolute on the main screen only: buttons go on the mouse, as on a PC (`PcOutput::pointer`), so a window
-        // dragged onto another screen is let go there.
-        let buttons_rel = self.config.mapping(host) == ctrl::Mapping::MainScreen;
+        // The buttons are the mouse's: the absolute pointer has none (`btreport::MAP`) and only places. A Mac's pointer of
+        // its own has them (`btreport::OWN_MAP`), and each is on one of the two only: on the pointer, unless it was
+        // pressed on the mouse.
+        let own = self.bt_own_pointer(n);
+        let pointers = if own { !self.bt_mouse_buttons } else { 0 };
+        if !own {
+            self.bt_let_go(n);
+        }
         match motion {
             hop::Report::Abs([x, y]) => {
                 self.bt_pointer_at = Some([x, y]);
-                let r = kvm_proto::link::bt::pointer_report(if buttons_rel { 0 } else { buttons }, x, y, wheel, pan);
-                self.bt_input(n, btreport::POINTER, &r);
-                if buttons_rel && buttons != self.bt_mouse_buttons {
+                (self.bt_held, self.bt_held_at) = (buttons & pointers, [x, y]);
+                let buttons = buttons & !pointers;
+                let r = kvm_proto::link::bt::pointer_report(self.bt_held, x, y, wheel, pan);
+                self.bt_input(n, if own { btreport::OWN_POINTER } else { btreport::POINTER }, &r);
+                if buttons != self.bt_mouse_buttons {
                     self.bt_mouse_buttons = buttons;
                     self.bt_input(n, btreport::MOUSE, &kvm_proto::link::bt::mouse_report(buttons, 0, 0, 0, 0));
                 }
             }
             hop::Report::Rel(mut d) => {
-                // A push from one of a Mac's displays to the next (`Mapping::CursorScreen`): the buttons stay on the
-                // absolute pointer, so a drag goes across and is let go there; on the mouse they would stay held.
-                let pushed = self.config.mapping(host) == ctrl::Mapping::CursorScreen
-                    && self.config.bt_pointer(host) != BtPointer::Relative;
-                let buttons = if pushed { 0 } else { buttons };
+                // A Mac's push across its displays leaves the pointer's buttons as they are, pressed or not: the
+                // position after it says what they are by then. Where it takes relative motion alone, all are the
+                // mouse's.
+                let buttons = if self.hop_map(host).relative {
+                    self.bt_let_go(n);
+                    buttons
+                } else {
+                    buttons & !pointers
+                };
+                // A Mac's cursor may be on another display now: leaving it doesn't put it back ([`Engine::leave_bt`]).
+                if self.config.mapping(host) == ctrl::Mapping::CursorScreen {
+                    self.bt_pointer_at = None;
+                    if buttons != 0 || self.bt_mouse_buttons != 0 {
+                        self.bt_drift = self.bt_drift.saturating_add(d[0].unsigned_abs() + d[1].unsigned_abs());
+                    }
+                }
                 // The mouse report carries ±32767 each way: a longer move (a park) takes several.
                 let (mut wheel, mut pan) = (wheel, pan);
                 loop {
@@ -3016,9 +3069,35 @@ impl Engine {
                         break;
                     }
                 }
+                if self.hop.take_pushed() {
+                    self.emit(Output::Bt(BtOut::Settle(n)));
+                }
+            }
+            // On its way onto another display: no motion, but its mouse's buttons and wheel.
+            hop::Report::Hold => {
+                let buttons = buttons & !pointers;
+                if buttons != self.bt_mouse_buttons || wheel != 0 || pan != 0 {
+                    self.bt_mouse_buttons = buttons;
+                    self.bt_input(n, btreport::MOUSE, &kvm_proto::link::bt::mouse_report(buttons, 0, 0, wheel, pan));
+                }
             }
             // A Bluetooth host has no host software to place its cursor.
             hop::Report::Place(_) => {}
+        }
+    }
+
+    /// Whether Bluetooth host `n` is a Mac that took the absolute pointer with buttons, in the second HID service
+    /// ([`btreport::OWN_MAP`], 0.1.95): its positions go there, with the buttons.
+    fn bt_own_pointer(&self, n: u8) -> bool {
+        self.bt.host(n).is_some_and(|h| h.own_pointer())
+            && Host::bt(n).is_some_and(|h| self.config.mapping(h) == ctrl::Mapping::CursorScreen)
+    }
+
+    /// Lets go of the buttons Bluetooth host `n`'s pointer of its own holds, where it is.
+    fn bt_let_go(&mut self, n: u8) {
+        if core::mem::take(&mut self.bt_held) != 0 {
+            let [x, y] = self.bt_held_at;
+            self.bt_input(n, btreport::OWN_POINTER, &kvm_proto::link::bt::pointer_report(0, x, y, 0, 0));
         }
     }
 
@@ -3050,6 +3129,17 @@ impl Engine {
         }
     }
 
+    /// A Mac's cursor that was pushed onto another display is there by now ([`hop::CROSS_MS`]): it is put where the
+    /// pointer went meanwhile, with the buttons as they are now.
+    fn hop_settle(&mut self) {
+        let host = self.active_host();
+        let layout = *self.config.layout();
+        let map = self.hop_map(host);
+        for r in self.hop.settle(&layout, host, map, self.now) {
+            self.send_host_pointer(host, r, self.hop_buttons, 0, 0);
+        }
+    }
+
     /// The screens `pc`'s host software places the cursor on now: none once its lease ran out.
     fn placement(&self, pc: Pc) -> ctrl::Placement {
         match self.placer[pc.index()] {
@@ -3072,8 +3162,35 @@ impl Engine {
         hop::Map {
             mapping: self.config.mapping(host),
             units: self.config.units(host),
-            relative: self.config.bt_pointer(host) == BtPointer::Relative,
+            relative: self.config.bt_pointer(host) == BtPointer::Relative || self.bt_mac_drags(host),
             placed: host.as_pc().map_or(ctrl::Placement::Off, |pc| self.placement(pc)),
+        }
+    }
+
+    /// Whether a button of the mouse is held on `host`, a Mac over Bluetooth ([`ctrl::Mapping::CursorScreen`]): its
+    /// pointer then goes by relative motion, up to and with the report that lets go. To macOS an absolute position says
+    /// "no button" for those, which may end the drag. Other hosts keep the absolute pointer throughout, and so does a
+    /// Mac with a pointer of its own, which has the buttons ([`Engine::bt_own_pointer`]).
+    ///
+    /// After a drag that went further than [`DRIFT_COUNTS`] the pointer stays relative: the Mac's own acceleration took
+    /// its cursor elsewhere than the KVM's, and a position would make it jump, with the window where macOS hadn't let
+    /// go of that yet (0.1.91, 2026-12-30). It is absolute again once the Mac's software said where its cursor is
+    /// (`PointerAt`, when it rests), and without that software once the hand rested ([`Engine::end_drift`]).
+    fn bt_mac_drags(&self, host: Host) -> bool {
+        self.bt_held == 0
+            && (self.bt_mouse_buttons != 0 || self.bt_drift > DRIFT_COUNTS)
+            && host.bt_slot().is_some_and(|n| self.bt.active == Some(n))
+            && self.config.mapping(host) == ctrl::Mapping::CursorScreen
+            && self.hop.knows_cursor(host)
+    }
+
+    /// Before a motion: a drag's drift ([`Engine::bt_mac_drags`]) is taken back by the position this motion brings, once
+    /// the hand has rested and the Mac has no software that says where its cursor is.
+    fn end_drift(&mut self) {
+        let told = self.bt.active.and_then(|n| self.bt_tells.get(n as usize - 1).copied().flatten());
+        let waits = told.is_some_and(|t| self.now.wrapping_sub(t) < TELLS_MS);
+        if self.bt_mouse_buttons == 0 && !waits && self.hop.rested(self.now, DRIFT_REST_MS) {
+            self.bt_drift = 0;
         }
     }
 
@@ -3094,6 +3211,8 @@ impl Engine {
     /// active host gets where it is, and a push across an edge onto another host's screen switches to that host.
     fn hop_motion(&mut self, m: MouseInput, accelerate: bool) {
         let host = self.active_host();
+        self.hop_buttons = m.buttons;
+        self.end_drift();
         let h = self.config.hop;
         let d = if accelerate {
             self.hop.accel.apply(m.x, m.y, self.now, h.accel, h.speed)
@@ -3994,6 +4113,12 @@ impl Engine {
         self.fw
     }
 
+    /// When a Mac's cursor is placed after a push onto another display ([`hop::CROSS_MS`]): too soon for a ticker that
+    /// sleeps on the deadline it saw last.
+    pub fn hop_settles_at(&self) -> Option<u32> {
+        self.hop.settles_at()
+    }
+
     /// Next time `tick` must run, if anything is pending (hotkey replay, autosave).
     pub fn deadline(&self) -> Option<u32> {
         let save = self.dirty_since.map(|t| {
@@ -4026,6 +4151,7 @@ impl Engine {
             self.bt.pairing_until,
             scan,
             place,
+            self.hop.settles_at(),
             watch,
             monitor,
         ]
@@ -4037,6 +4163,9 @@ impl Engine {
     pub fn tick(&mut self, now: u32) {
         self.now = now;
         self.place_waiting();
+        if self.hop.settles_at().is_some() {
+            self.hop_settle();
+        }
         self.pump_boxes();
         if let Some(k) = self.hotkeys.tick(now) {
             self.replay_tap(k);
@@ -4338,6 +4467,9 @@ impl Engine {
         if !(1..=ctrl::BT_HOSTS as u8).contains(&host) {
             return;
         }
+        if let Some(Some(told)) = self.bt_tells.get_mut(host as usize - 1) {
+            *told = now;
+        }
         let raw = btcontrol::pad(data);
         let resp = self.control(Asker::Bt(host), &raw);
         self.bt_reply(host, resp);
@@ -4346,8 +4478,7 @@ impl Engine {
     /// What a Bluetooth host may ask: `Some` answers it here, `None` lets the request through. One that may not control
     /// the KVM gets its identity (to see whether it speaks this protocol) and may ask to; one that may doesn't get what
     /// only the USB control interface can see through (firmware: the module that carries the request is the one being
-    /// replaced; a restart into a bootloader, which only USB brings back), nor what streams to a PC or needs its
-    /// cursor.
+    /// replaced; a restart into a bootloader, which only USB brings back), nor what streams to a PC.
     fn bt_gate(&self, n: u8, req: &Request) -> Result<Option<Response>, ErrorCode> {
         let allowed = (n as usize).checked_sub(1).is_some_and(|i| self.config.bt_control.get(i) == Some(&true));
         Ok(match req {
@@ -4362,7 +4493,6 @@ impl Engine {
             Request::LearnHotkey(true)
             | Request::WatchControls(_)
             | Request::MonitorDevice(_, true)
-            | Request::PointerAt(_)
             | Request::PlaceCursor(_) => return Err(ErrorCode::NotActive),
             _ => None,
         })
@@ -4952,14 +5082,19 @@ impl Engine {
                 Response::Ok
             }
             Request::PointerAt(at) => {
-                // Only a PC has a cursor (not the service port).
-                let pc = pc.ok_or(ErrorCode::NotActive)?;
+                // A PC or a Bluetooth host has a cursor, the service port doesn't.
+                let host = asker.host().ok_or(ErrorCode::NotActive)?;
                 if self.config.hop_on() {
-                    let host = Host::pc(pc);
                     let active = host == self.active_host();
                     let map = self.hop_map(host);
                     let layout = *self.config.layout();
                     self.hop.sync(&layout, host, map, *at, self.now, active);
+                    if let Some(told) = host.bt_slot().and_then(|n| self.bt_tells.get_mut(n as usize - 1)) {
+                        *told = Some(self.now);
+                        if active && self.hop.has_cursor_at(host, *at) {
+                            self.bt_drift = 0;
+                        }
+                    }
                 }
                 Response::Ok
             }
@@ -6452,7 +6587,7 @@ mod tests {
             (Request::LearnHotkey(true), ErrorCode::NotActive),
             (Request::WatchControls(1), ErrorCode::NotActive),
             (Request::MonitorDevice(Device::Keyboard, true), ErrorCode::NotActive),
-            (Request::PointerAt([10, 10]), ErrorCode::NotActive),
+            (Request::PlaceCursor(ctrl::Placement::All), ErrorCode::NotActive),
         ];
         for (req, code) in refused {
             assert_eq!(ask_bt(&mut e, 2, req.clone()), Response::Error(code), "{req:?}");
@@ -6509,11 +6644,11 @@ mod tests {
             "already on: nothing to wait for"
         );
         e.set_config(ConfigValue::SwSwitchAllowed(false), Origin::Software).unwrap();
-        assert_eq!(ask(&mut e, Request::SetConfig(ConfigValue::SwSwitchAllowed(true))), Response::Error(ErrorCode::Busy));
         assert_eq!(
-            ask(&mut e, Request::SetConfig(ConfigValue::BtControl(2, true))),
+            ask(&mut e, Request::SetConfig(ConfigValue::SwSwitchAllowed(true))),
             Response::Error(ErrorCode::Busy)
         );
+        assert_eq!(ask(&mut e, Request::SetConfig(ConfigValue::BtControl(2, true))), Response::Error(ErrorCode::Busy));
         e.key(KeyEvent::Tap);
         assert!(e.config().bt_control[1]);
         assert!(!e.config().sw_switch_allowed);
@@ -7407,16 +7542,28 @@ mod tests {
             e.device_report(Port::Mouse, 1, &[0x01, (-100i8) as u8, 0], T0 + 2 + t);
         }
         let out = reports(&drain(&mut e));
-        // The crossing: three reports, within what a PC's chip queues an endpoint (four). The push carries no
-        // button, so the drag stays on the absolute pointer, which lets it go on the second display.
+        // The crossing: onto the edge and two pushes. They carry no button, so the drag stays on the absolute
+        // pointer, which lets it go on the second display.
         let rel =
             normalized::mouse_rel_report(&MouseInput { x: -hop::DISPLAY_PUSH, ..Default::default() }, false, false);
         let i = out.iter().position(|r| r.2 == rel.to_vec()).expect("no push across");
         assert_eq!(out[i - 1], (Pc::Pc1, 0x82, abs(1, [0, 16399])));
-        assert_eq!(out[i + 1], (Pc::Pc1, 0x82, abs(1, [32101, 16399])));
+        let again = MouseInput { x: -hop::DISPLAY_PUSH_AGAIN, ..Default::default() };
+        assert_eq!(out[i + 1].2, normalized::mouse_rel_report(&again, false, false).to_vec());
         assert_eq!(out.len(), i + 2, "the crossing is the last motion's reports");
-        e.device_report(Port::Mouse, 1, &[0x00, 0, 0], T0 + 20);
-        assert_eq!(reports(&drain(&mut e)), [(Pc::Pc1, 0x82, abs(0, [32101, 16399]))]);
+        // Until the Mac has its cursor there, nothing: neither the motion after it nor the button let go.
+        let crossed = T0 + 11 + hop::CROSS_MS;
+        assert_eq!(e.deadline(), Some(crossed));
+        e.device_report(Port::Mouse, 1, &[0x01, (-100i8) as u8, 0], T0 + 12);
+        e.device_report(Port::Mouse, 1, &[0x00, 0, 0], T0 + 13);
+        e.tick(crossed - 1);
+        assert_eq!(reports(&drain(&mut e)), []);
+        // Then where the pointer is by now, let go there.
+        e.tick(crossed);
+        let at = ((1919.0 - 139.0f32) / 1919.0 * 32767.0 + 0.5) as u16;
+        assert_eq!(reports(&drain(&mut e)), [(Pc::Pc1, 0x82, abs(0, [at, 16399]))]);
+        e.tick(crossed + 1);
+        assert_eq!(reports(&drain(&mut e)), [], "once");
     }
 
     #[test]
@@ -7609,8 +7756,91 @@ mod tests {
         assert_eq!(reports(&out).last(), Some(&(Pc::Pc1, 0x82, abs(0, [0, 16399]))));
     }
 
+    /// A host that took the second service's pointer too.
+    const OWN: u16 = btreports::KNOWN | btreports::ALL | btreports::OWN_POINTER;
+
     #[test]
-    fn a_mac_over_bluetooth_gets_its_cursor_pushed_across_its_displays_and_a_drag_let_go_there() {
+    fn a_mac_over_bluetooth_with_a_pointer_of_its_own_drags_by_positions_across_its_displays() {
+        let mut e = hopping_with_a_tablet(ctrl::BtPointer::Absolute);
+        let second = ctrl::Screen { desk: [-1024, 0], ..ctrl::Screen::new(Host::Bt2, 1024, 768, [-2048, 0]) };
+        e.set_config(ConfigValue::Screen(0, 3, second), Origin::Software).unwrap();
+        e.set_config(ConfigValue::HopUnits(Host::Bt2, ctrl::Units::Logical), Origin::Software).unwrap();
+        drain(&mut e);
+        e.set_config(ConfigValue::HopMapping(Host::Bt2, ctrl::Mapping::CursorScreen), Origin::Software).unwrap();
+        drain(&mut e);
+        // It subscribed to the second service's pointer.
+        e.bt_host(BtHostState { reports: OWN, ..bt_host(2, BT_READY) });
+        push_until(&mut e, -100, T0 + 1, |e| e.bt_active() == Some(2));
+        let mouse = |b: u16, dx: i32| (2, btreport::MOUSE, kvm_proto::link::bt::mouse_report(b, dx, 0, 0, 0).to_vec());
+        let go = |e: &mut Engine, b: u8, dx: i8, t: u32| {
+            e.device_report(Port::Mouse, 1, &[b, dx as u8, 0], T0 + t);
+            bt_inputs(&drain(e))
+        };
+        // Every report a position with these buttons, none of the mouse's.
+        let placed = |out: &[(u8, u8, std::vec::Vec<u8>)], b: u8| {
+            !out.is_empty() && out.iter().all(|r| r.1 == btreport::OWN_POINTER && r.2[..2] == [b, 0])
+        };
+        go(&mut e, 0, -100, 100);
+        for b in [1, 2, 3] {
+            assert!(placed(&go(&mut e, b, 0, 101), b), "button {b} is with the position");
+            assert!(placed(&go(&mut e, 0, 0, 102), 0), "and let go with it");
+        }
+        // A drag to the second display: positions with the button, the edge, two pushes that change no button.
+        let mut out = go(&mut e, 1, 0, 110);
+        for t in 0..10 {
+            out.extend(go(&mut e, 1, -100, 111 + t));
+        }
+        let i = out.iter().position(|r| r.1 == btreport::MOUSE).expect("no push across");
+        assert!(placed(&out[..i], 1));
+        assert_eq!(out[i..], [mouse(0, -hop::DISPLAY_PUSH), mouse(0, -hop::DISPLAY_PUSH_AGAIN)]);
+        // Let go on the way: with the position there, not before.
+        assert_eq!(go(&mut e, 0, 0, 122), []);
+        e.tick(T0 + 121 + hop::CROSS_MS + 1);
+        assert!(placed(&bt_inputs(&drain(&mut e)), 0));
+        // Dragged there and let go in motion: by positions throughout, and after it at once.
+        for (b, t) in [(1, 200), (1, 201), (0, 202), (0, 203)] {
+            assert!(placed(&go(&mut e, b, 10, t), b));
+        }
+        // The other buttons drag by positions too, alone or with the left one.
+        for (b, t) in [(4, 300), (5, 301), (1, 302), (0, 303)] {
+            assert!(placed(&go(&mut e, b, 5, t), b));
+        }
+        // The KVM switches away in a drag: let go on the Mac.
+        assert!(placed(&go(&mut e, 1, 1, 1100), 1));
+        e.switch(Target::Pc1, SwitchSource::Hotkey);
+        let out = bt_inputs(&drain(&mut e));
+        assert!(placed(&out.into_iter().filter(|r| r.1 == btreport::OWN_POINTER).collect::<std::vec::Vec<_>>(), 0));
+    }
+
+    #[test]
+    fn the_pointer_with_buttons_goes_to_no_host_that_is_no_mac_and_none_stays_held() {
+        let mut e = hopping_with_a_tablet(ctrl::BtPointer::Absolute);
+        e.bt_host(BtHostState { reports: OWN, ..bt_host(2, BT_READY) });
+        push_until(&mut e, -100, T0 + 1, |e| e.bt_active() == Some(2));
+        let go = |e: &mut Engine, b: u8, t: u32| {
+            e.device_report(Port::Mouse, 1, &[b, 0, 0], T0 + t);
+            bt_inputs(&drain(e))
+        };
+        let click = |b: u16| (2, btreport::MOUSE, kvm_proto::link::bt::mouse_report(b, 0, 0, 0, 0).to_vec());
+        assert_eq!(go(&mut e, 1, 100).last(), Some(&click(1)), "set to another mapping: the mouse's");
+        go(&mut e, 0, 101);
+        e.set_config(ConfigValue::HopMapping(Host::Bt2, ctrl::Mapping::CursorScreen), Origin::Software).unwrap();
+        go(&mut e, 0, 102);
+        let held = go(&mut e, 1, 103);
+        assert_eq!((held.last().unwrap().1, held.last().unwrap().2[0]), (btreport::OWN_POINTER, 1));
+        // Screen hop goes off meanwhile: the pointer lets go, the mouse has the button from here on.
+        e.set_config(ConfigValue::ProfileArrangement(0, None), Origin::Software).unwrap();
+        drain(&mut e);
+        e.device_report(Port::Mouse, 1, &[1, 5, 0], T0 + 104);
+        let out = bt_inputs(&drain(&mut e));
+        assert_eq!(
+            out.iter().map(|r| (r.1, r.2[0])).collect::<std::vec::Vec<_>>(),
+            [(btreport::OWN_POINTER, 0), (btreport::MOUSE, 1)]
+        );
+    }
+
+    #[test]
+    fn a_mac_over_bluetooth_gets_positions_a_push_across_its_displays_and_drags_by_relative_motion() {
         let mut e = hopping_with_a_tablet(ctrl::BtPointer::Absolute);
         // Bluetooth host 2 a Mac: its main display (the tablet's slot, left of PC1) and a second one left of that.
         let second = ctrl::Screen { desk: [-1024, 0], ..ctrl::Screen::new(Host::Bt2, 1024, 768, [-2048, 0]) };
@@ -7623,26 +7853,119 @@ mod tests {
         }
         drain(&mut e);
         push_until(&mut e, -100, T0 + 1, |e| e.bt_active() == Some(2));
-        // A press on the Mac, held, and 1100 to the left: across onto its second display.
-        e.device_report(Port::Mouse, 1, &[0x01, 0, 0], T0 + 100);
-        drain(&mut e);
+        let mouse = |b: u16, dx: i32| (2, btreport::MOUSE, kvm_proto::link::bt::mouse_report(b, dx, 0, 0, 0).to_vec());
+        let settles = core::cell::Cell::new(0);
+        let mut go = |b: u8, dx: i8, t: u32| {
+            e.device_report(Port::Mouse, 1, &[b, dx as u8, 0], T0 + t);
+            let out = drain(&mut e);
+            // The module waits for each push to arrive: told right after it, the last time as the last of its outputs.
+            let told = |o: &Output| matches!(o, Output::Bt(BtOut::Settle(2)));
+            let at: std::vec::Vec<usize> = (0..out.len()).filter(|&i| told(&out[i])).collect();
+            if let [first, second] = at[..] {
+                assert_eq!(bt_inputs(&out[..first]).last(), Some(&mouse(0, -hop::DISPLAY_PUSH)));
+                assert_eq!(bt_inputs(&out[first..second]), [mouse(0, -hop::DISPLAY_PUSH_AGAIN)]);
+                assert!(bt_inputs(&out[second..]).is_empty());
+            } else {
+                assert!(at.is_empty());
+            }
+            settles.set(settles.get() + at.len());
+            (bt_inputs(&out), e.status(None).pointer)
+        };
+        // No button: positions, and onto the second display the edge and a push across it.
         let mut out = std::vec::Vec::new();
         for t in 0..11 {
-            e.device_report(Port::Mouse, 1, &[0x01, (-100i8) as u8, 0], T0 + 101 + t);
-            out.extend(bt_inputs(&drain(&mut e)));
+            out.extend(go(0, -100, 100 + t).0);
         }
-        let push = kvm_proto::link::bt::mouse_report(0, -hop::DISPLAY_PUSH, 0, 0, 0).to_vec();
         let i = out.iter().position(|r| r.1 == btreport::MOUSE).expect("no push across");
-        assert_eq!(out[i], (2, btreport::MOUSE, push));
+        assert_eq!(out[i], mouse(0, -hop::DISPLAY_PUSH));
         let at = (540.0f32 / 767.0 * 32767.0 + 0.5) as u16;
-        assert_eq!(out[i - 1], (2, btreport::POINTER, kvm_proto::link::bt::pointer_report(1, 0, at, 0, 0).to_vec()));
-        assert_eq!(out[i + 1].1, btreport::POINTER);
-        assert_eq!(out[i + 1].2[..2], [1, 0], "the drag goes on on the absolute pointer");
-        // Only that one push on the mouse, and never a button on it.
-        assert_eq!(out.iter().filter(|r| r.1 == btreport::MOUSE).count(), 1);
-        e.device_report(Port::Mouse, 1, &[0x00, 0, 0], T0 + 200);
-        let out = bt_inputs(&drain(&mut e));
-        assert!(out.iter().all(|r| r.1 == btreport::POINTER && r.2[..2] == [0, 0]), "{out:?}");
+        assert_eq!(out[i - 1], (2, btreport::POINTER, kvm_proto::link::bt::pointer_report(0, 0, at, 0, 0).to_vec()));
+        // No position until the Mac has its cursor there: it would land on the display left, at its far side. A click
+        // meanwhile goes at once.
+        assert_eq!(out.len(), i + 2, "{out:?}");
+        assert_eq!(settles.get(), 2);
+        assert_eq!(go(0, -10, 112).0, []);
+        assert_eq!(go(1, 0, 113).0, [mouse(1, 0)]);
+        assert_eq!(go(0, 0, 114).0, [mouse(0, -10)], "with the motion that waited");
+        // Then the place there.
+        let (out, _) = go(0, -10, 110 + hop::CROSS_MS + 1);
+        assert_eq!(out.iter().map(|r| r.1).collect::<std::vec::Vec<_>>(), [btreport::POINTER]);
+        // A press: the place, then the button.
+        let (out, from) = go(1, 0, 200);
+        assert_eq!((out[0].1, out.last()), (btreport::POINTER, Some(&mouse(1, 0))));
+        // Held: relative motion with the button, never a position, across onto the main display too.
+        let mut moved = 0;
+        for t in 0..5 {
+            let (out, _) = go(1, 100, 201 + t);
+            assert!(out.iter().all(|r| r.1 == btreport::MOUSE && r.2[..2] == [1, 0]), "{out:?}");
+            moved += out.iter().map(|r| i16::from_le_bytes([r.2[2], r.2[3]]) as i32).sum::<i32>();
+        }
+        assert_eq!(moved, 500);
+        // Let go in motion: the last of it with the button up, still no position before it.
+        let (out, to) = go(0, 10, 210);
+        assert_eq!(out, [mouse(0, 10)]);
+        assert_eq!(to[0] - from[0], 510);
+        // The Mac's cursor isn't where the KVM's pointer is by now: a position would make it jump. Relative motion goes
+        // on until the hand has rested (no software on the Mac says where its cursor is).
+        assert_eq!(go(0, 10, 211).0, [mouse(0, 10)]);
+        assert_eq!(go(0, 10, 211 + DRIFT_REST_MS - 1).0, [mouse(0, 10)]);
+        let kinds =
+            |out: std::vec::Vec<(u8, u8, std::vec::Vec<u8>)>| out.iter().map(|r| r.1).collect::<std::vec::Vec<_>>();
+        let t = 210 + 2 * DRIFT_REST_MS;
+        assert_eq!(kinds(go(0, 10, t).0), [btreport::POINTER]);
+        // A click that hardly moved doesn't matter: positions at once.
+        go(1, 0, t + 1);
+        assert_eq!(go(1, 2, t + 2).0, [mouse(1, 2)]);
+        go(0, 0, t + 3);
+        assert_eq!(kinds(go(0, 10, t + 4).0), [btreport::POINTER]);
+        // The app on it, over Bluetooth, says its cursor is on the second display (a crossing failed, or the trackpad
+        // moved it): the pointer goes on from there.
+        e.set_config(ConfigValue::BtControl(1, true), Origin::Device).unwrap();
+        e.tick(T0 + 2000);
+        let raw = Request::PointerAt([-500, 300]).encode(1).unwrap();
+        e.bt_control(2, btcontrol::trim(&raw), T0 + 2000);
+        assert_eq!(e.status(None).pointer, [-1524, 300]);
+        // With the app, a drag's drift stays however long the hand rests, until the app says where the cursor came to
+        // rest: from there, by positions, without a jump.
+        let go = |e: &mut Engine, b: u8, dx: i8, t: u32| {
+            e.device_report(Port::Mouse, 1, &[b, dx as u8, 0], T0 + t);
+            bt_inputs(&drain(e))
+        };
+        go(&mut e, 1, 0, 2100);
+        go(&mut e, 1, 100, 2101);
+        go(&mut e, 0, 0, 2102);
+        assert_eq!(go(&mut e, 0, 10, 2102 + DRIFT_REST_MS), [mouse(0, 10)]);
+        let raw = Request::PointerAt([-450, 310]).encode(1).unwrap();
+        e.bt_control(2, btcontrol::trim(&raw), T0 + 3500);
+        drain(&mut e);
+        assert_eq!(e.status(None).pointer, [-1474, 310]);
+        assert_eq!(kinds(go(&mut e, 0, 1, 3600)), [btreport::POINTER]);
+        assert!((e.status(None).pointer[0] + 1474).abs() <= 1, "{:?}", e.status(None).pointer);
+        // The app is gone: the rest alone counts again.
+        go(&mut e, 1, 0, 3700);
+        go(&mut e, 1, 100, 3701);
+        go(&mut e, 0, 0, 3702);
+        assert_eq!(kinds(go(&mut e, 0, 10, 3702 + TELLS_MS)), [btreport::POINTER]);
+    }
+
+    #[test]
+    fn a_windows_or_linux_pc_over_bluetooth_drags_on_the_absolute_pointer() {
+        for mapping in [ctrl::Mapping::Desktop, ctrl::Mapping::MainScreen] {
+            let mut e = hopping_with_a_tablet(ctrl::BtPointer::Absolute);
+            e.set_config(ConfigValue::HopMapping(Host::Bt2, mapping), Origin::Software).unwrap();
+            push_until(&mut e, -100, T0 + 1, |e| e.bt_active() == Some(2));
+            let mut go = |b: u8, dx: i8, t: u32| {
+                e.device_report(Port::Mouse, 1, &[b, dx as u8, 0], T0 + t);
+                bt_inputs(&drain(&mut e))
+            };
+            let click = |b: u16| (2, btreport::MOUSE, kvm_proto::link::bt::mouse_report(b, 0, 0, 0, 0).to_vec());
+            assert_eq!(go(1, 0, 100).last(), Some(&click(1)));
+            for t in 0..5 {
+                let out = go(1, -100, 101 + t);
+                assert_eq!((out.len(), out[0].1), (1, btreport::POINTER), "{mapping:?}: {out:?}");
+            }
+            assert_eq!(go(0, 0, 200).last(), Some(&click(0)));
+        }
     }
 
     #[test]
@@ -8100,10 +8423,7 @@ mod tests {
         // X rests at 140 (raw) and reaches only 20 and 235.
         let cal = AxisCal { min: -27500, centre: 1542, max: 27500, deadzone: 8 };
         assert_eq!(ask(&mut e, Request::SetCalibration(Device::Aux2, 0, cal)), Response::Ok);
-        assert_eq!(
-            ask(&mut e, Request::GetCalibration(Device::Aux2, 0)),
-            Response::Calibration(Device::Aux2, 0, cal)
-        );
+        assert_eq!(ask(&mut e, Request::GetCalibration(Device::Aux2, 0)), Response::Calibration(Device::Aux2, 0, cal));
         drain(&mut e);
         e.device_report(Port::Aux2, 0, &[0, 0, 0x0F, 134, 128, 128, 128], 10);
         let r = last_on(&drain(&mut e), e.presentation().nkro.ep_in).unwrap();

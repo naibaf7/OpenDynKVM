@@ -55,6 +55,8 @@ pub enum BtOut {
         policy: BtPolicy,
     },
     RequestState,
+    /// A Mac's cursor was pushed onto another display: its next position waits until the push has arrived there.
+    Settle(u8),
     Scan {
         on: bool,
         seconds: u8,
@@ -704,6 +706,64 @@ mod tests {
         assert_eq!(report::input_len(report::GAMEPAD), Some(raw.len() - 1));
         let g = t.translate(&raw).gamepad.unwrap();
         assert_eq!((g.buttons, g.hat, g.axes[0], g.axes[1], g.axes[5]), (1 << 16 | 1, 2, -32767, 100, 32767));
+    }
+
+    /// macOS makes one pointing device of the whole report map and takes each button from the last collection that has
+    /// it, so no button the mouse uses may be on the absolute pointer too.
+    #[test]
+    fn the_mouse_alone_has_the_buttons_in_the_report_map() {
+        let t = kvm_hid::Translator::new(kvm_hid::Layout::parse(report::MAP).unwrap());
+        let read = |id: u8, r: &[u8]| {
+            let mut raw = std::vec![id];
+            raw.extend(r);
+            assert_eq!(report::input_len(id), Some(r.len()));
+            t.translate(&raw).mouse.unwrap()
+        };
+        let m = read(report::MOUSE, &kvm_proto::link::bt::mouse_report(0xFFFF, 5, -6, 1, 0));
+        assert_eq!((m.buttons, m.x, m.y, m.wheel), (0xFFFF, 5, -6, 1));
+        let p = read(report::POINTER, &kvm_proto::link::bt::pointer_report(0xFFFF, 100, 200, 1, 0));
+        assert_eq!((p.buttons, p.wheel), (0x8000, 1), "only button 16, which is never pressed");
+    }
+
+    /// The second service's pointer has its buttons, and no relative X/Y: with those macOS would take them for a mouse's.
+    #[test]
+    fn the_pointer_of_its_own_has_buttons_and_no_relative_motion() {
+        let layout = kvm_hid::Layout::parse(report::OWN_MAP).unwrap();
+        assert_eq!(layout.applications.len(), 1);
+        assert!(!report::OWN_MAP.windows(6).any(|w| w == [0x75, 0x10, 0x95, 0x02, 0x81, 0x06]), "relative X/Y");
+        let mut raw = std::vec![report::OWN_POINTER];
+        raw.extend(kvm_proto::link::bt::pointer_report(0x8003, 100, 200, 1, 0));
+        assert_eq!(report::input_len(report::OWN_POINTER), Some(raw.len() - 1));
+        let p = kvm_hid::Translator::new(layout).translate(&raw).mouse.unwrap();
+        assert_eq!((p.buttons, p.wheel), (0x8003, 1));
+    }
+
+    /// macOS takes an absolute X/Y for the cursor's place only within a collection of usage Mouse, at any depth. Linux
+    /// and Windows go by the outermost collection: a Pointer there, so the pointer isn't merged with the mouse.
+    #[test]
+    fn the_absolute_pointer_is_a_mouse_inside_a_pointer_in_the_report_map() {
+        // The usages of the collections open around each absolute X of report 4, outermost first.
+        let (mut page, mut id, mut usages, mut open) = (0u32, 0u8, std::vec![], std::vec![]);
+        let (mut found, mut i) = (std::vec![], 0);
+        while i < report::MAP.len() {
+            let head = report::MAP[i];
+            let n = [0, 1, 2, 4][(head & 3) as usize];
+            let v = report::MAP[i + 1..i + 1 + n].iter().rev().fold(0u32, |v, b| v << 8 | *b as u32);
+            i += 1 + n;
+            match head & 0xFC {
+                0x04 => page = v,
+                0x84 => id = v as u8,
+                0x08 => usages.push((page, v)),
+                0xA0 => open.push(usages[0]),
+                0xC0 => drop(open.pop()),
+                0x80 if id == report::POINTER && v & 4 == 0 && usages.contains(&(1, 0x30)) => found.push(open.clone()),
+                _ => {}
+            }
+            if matches!(head & 0xFC, 0x80 | 0x90 | 0xA0 | 0xC0) {
+                usages.clear();
+            }
+        }
+        assert_eq!(found, [[(1, 1), (1, 2)]]);
     }
 
     #[test]

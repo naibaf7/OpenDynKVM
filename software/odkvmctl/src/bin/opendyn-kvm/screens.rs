@@ -12,7 +12,7 @@ use odkvmctl::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use kvm_proto::ctrl::{
     Accel, BT_HOSTS, BtPointer, ConfigValue, Device, HOP_CORNER_MAX, HOP_SPEED, HOSTS, HopState, Host,
-    MAX_ARRANGEMENTS, MAX_SCREENS, Mapping, Pc, Placement, PortMode, ProfileName, SCREEN_PX, Screen, Units,
+    MAX_ARRANGEMENTS, MAX_SCREENS, Mapping, Placement, PortMode, ProfileName, SCREEN_PX, Screen, Units,
 };
 use odkvmctl::client::{HopView, Snapshot};
 use odkvmctl::screens::Detection;
@@ -529,10 +529,11 @@ impl App {
                         self.screens.selected = Some(slot);
                     }
                 }
-                if let Some(pc) = s.this_pc() {
-                    let label = fl!("hop-detect", pc = pc.name().to_uppercase());
+                if let Some(host) = s.this_host() {
+                    let name = host_label(s, host);
+                    let label = fl!("hop-detect", pc = name.as_str());
                     if ui.button(label).on_hover_text(fl!("hop-detect-hover")).clicked() {
-                        self.detect(hop, pc);
+                        self.detect(hop, host, &name);
                     }
                 }
                 if let Some(i) = self.screens.selected.filter(|i| screens[*i].host.is_some())
@@ -559,8 +560,8 @@ impl App {
                     }
                 });
             }
-            if let Some(pc) = s.this_pc() {
-                self.freshness(ui, &cur, hop, pc);
+            if let Some(host) = s.this_host() {
+                self.freshness(ui, &cur, hop, host);
             }
             match &self.screens.detect_note {
                 Some(Ok(t)) => note(ui, t.clone()),
@@ -631,7 +632,7 @@ impl App {
                     }
                     // This computer runs Windows, which puts the absolute pointer on its main screen alone: across all
                     // screens, every position lands off and the other screens can't be reached (2026-11-12).
-                    if cfg!(windows) && s.this_pc().map(Host::pc) == Some(h) && m != Mapping::MainScreen {
+                    if cfg!(windows) && s.this_host() == Some(h) && m != Mapping::MainScreen {
                         ui.label("");
                         ui.label(RichText::new(fl!("hop-mapping-windows")).color(ink(ui, WARN)));
                         ui.end_row();
@@ -640,7 +641,7 @@ impl App {
                     // pointer on the display its cursor is on (touchscreen tools find so; Apple doesn't
                     // document it), what Detect sets (`odkvmctl::screens`).
                     if cfg!(target_os = "macos")
-                        && s.this_pc().map(Host::pc) == Some(h)
+                        && s.this_host() == Some(h)
                         && (m != odkvmctl::screens::MAPPING || u != Units::Logical)
                     {
                         ui.label("");
@@ -649,7 +650,8 @@ impl App {
                     }
                 }
             });
-            // This computer's cursor placed from here (Windows, macOS): optional, the KVM does without it.
+            // This computer's cursor placed from here (Windows, macOS): optional, the KVM does without it. A PC's only:
+            // the KVM takes no placement over the module.
             if odkvmctl::screens::PLACEMENT != Placement::Off && !hop.simulated && s.this_pc().is_some() {
                 self.placement(ui);
             }
@@ -951,8 +953,7 @@ impl App {
 
     /// This computer's screens into the draft (`odkvmctl::screens::merge`), with its mapping and units: applied with
     /// the rest of the arrangement.
-    fn detect(&mut self, hop: &HopView, pc: Pc) {
-        let host = Host::pc(pc);
+    fn detect(&mut self, hop: &HopView, host: Host, name: &str) {
         match odkvmctl::screens::detect() {
             Ok(found) => {
                 self.edit(hop, |a| {
@@ -963,7 +964,7 @@ impl App {
                 self.screens.detect_note = Some(Ok(fl!(
                     "hop-detected",
                     count = found.screens.len(),
-                    pc = pc.name().to_uppercase(),
+                    pc = name,
                     mapping = names::mapping(odkvmctl::screens::MAPPING)
                 )));
                 self.screens.now = Some((Instant::now(), Ok(found)));
@@ -975,9 +976,8 @@ impl App {
     /// Whether the arrangement as shown (the draft, or the KVM's) has this computer's screens (their resolution, scaling
     /// and place on it) and units as its system reports them now, read again every [`RECHECK`]; a warning if not (the
     /// Detect button puts it right).
-    fn freshness(&mut self, ui: &mut Ui, cur: &Arrangement, hop: &HopView, pc: Pc) {
+    fn freshness(&mut self, ui: &mut Ui, cur: &Arrangement, hop: &HopView, host: Host) {
         let screens = &cur.screens;
-        let host = Host::pc(pc);
         // The simulator's screens aren't this computer's.
         if !screens.iter().any(|s| s.host == Some(host)) || hop.simulated {
             return;

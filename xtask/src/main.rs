@@ -235,7 +235,7 @@ fn build_module(root: &Path, esp: &Esp, espflash: &Path) -> Result<Module> {
     let mut envs: Vec<(&str, std::ffi::OsString)> = Vec::new();
     if esp.chip == Chip::Esp32 {
         let Some(gcc) = xtensa_gcc() else {
-            return none("the Xtensa toolchain is missing (espup install --targets esp32)");
+            return none("the Xtensa toolchain is missing (espup install --targets esp32 --toolchain-version 1.97.0.0)");
         };
         let mut path = std::ffi::OsString::from(gcc);
         path.push(":");

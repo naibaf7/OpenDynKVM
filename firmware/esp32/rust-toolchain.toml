@@ -1,4 +1,4 @@
-# The Xtensa toolchain (espup: `espup install --targets esp32`, then `. ~/export-esp.sh`); upstream Rust has no Xtensa
-# backend.
+# The Xtensa toolchain (espup: `espup install --targets esp32 --toolchain-version 1.97.0.0`, then `. ~/export-esp.sh`);
+# upstream Rust has no Xtensa backend. The version can't be pinned here: build.rs checks it.
 [toolchain]
 channel = "esp"

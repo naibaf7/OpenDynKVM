@@ -50,7 +50,7 @@ use kvm_proto::link::{Arq, FRAME_LEN, Frame, MAX_MSG, PROTOCOL_VERSION, Prio};
 
 use crate::bt::{
     DEVICES_LIVE, LINK_ERRORS, MOTION_READY, STATE, State, TO_BT_HI, TO_BT_LO, chip, control_busy, deliver, set_chip,
-    set_state, state, take_motion,
+    next_motion, set_state, state,
 };
 use crate::dongle::Dongle;
 use crate::espisp::{self, Line};
@@ -324,7 +324,7 @@ async fn link_loop<L: Line>(
         }
         // The motion so far, after what was queued before it.
         if arq.free(Prio::High) > 0
-            && let Some((host, id, data)) = take_motion()
+            && let Some((host, id, data)) = next_motion()
         {
             push(&mut arq, &BtMsg::Input { host, id, data: &data });
             window.motion += 1;

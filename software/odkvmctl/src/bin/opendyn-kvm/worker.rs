@@ -309,6 +309,12 @@ pub struct Finished {
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 const REFRESH: Duration = Duration::from_millis(1000);
+/// Over Bluetooth a refresh waits while this computer's cursor moves, this long at most: its dozens of questions and
+/// answers share the link with the pointer, which stuttered (a Mac, 0.1.91, 2026-12-30; not over USB). What changes
+/// meanwhile comes as an event, and what the window sets is read back at once (`Seen::stale`).
+const REFRESH_HELD: Duration = Duration::from_secs(5);
+/// The cursor moves while its last step was this recent.
+const CURSOR_MOVES: Duration = Duration::from_millis(500);
 /// In a browser: how long the KVM may take to come back after its firmware was installed.
 #[cfg(target_arch = "wasm32")]
 const RESTART_WAIT: Duration = Duration::from_secs(60);
@@ -332,16 +338,21 @@ struct CursorSync {
 
 #[maybe_async::maybe_async]
 impl CursorSync {
+    /// Whether a refresh due now waits for the cursor to rest: `link` carries the pointer too, `refreshed` was the last.
+    fn holds(&self, link: odkvmctl::transport::Link, stale: bool, refreshed: Instant) -> bool {
+        link == odkvmctl::transport::Link::Bluetooth
+            && !stale
+            && self.since.is_some_and(|t| t.elapsed() < CURSOR_MOVES)
+            && refreshed.elapsed() < REFRESH_HELD
+    }
+
     async fn poll(&mut self, c: &mut Client, hop: bool) {
-        if !hop {
-            return;
-        }
         let Some(p) = odkvmctl::screens::cursor() else { return };
         if self.seen != Some(p) {
             *self = CursorSync { seen: Some(p), since: Some(Instant::now()), sent: false };
             return;
         }
-        if !self.sent && self.since.is_some_and(|t| t.elapsed() >= CURSOR_REST) {
+        if hop && !self.sent && self.since.is_some_and(|t| t.elapsed() >= CURSOR_REST) {
             self.sent = true;
             let _ = c.pointer_at(p.map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16)).await;
         }
@@ -1088,6 +1099,8 @@ struct Seen {
 
 /// The settings are read in full at least this often, should an event about them be missed.
 const CONFIG_REFRESH: Duration = Duration::from_secs(10);
+/// The same over Bluetooth, where that takes the link for longer.
+const CONFIG_REFRESH_WIRELESS: Duration = Duration::from_secs(120);
 
 /// Runs one of the window's commands. Ok(true): it changes what the snapshot shows; the diagnostics and the mapping
 /// editor's own reads and writes don't (the editor renews its watch every few seconds, which a full snapshot after each
@@ -1131,7 +1144,8 @@ async fn refresh(
     follow: &Option<Sender<KvmState>>,
     seen: &mut Seen,
 ) -> Result<(), ()> {
-    let keep = !seen.stale && seen.config_at.is_some_and(|t| t.elapsed() < CONFIG_REFRESH);
+    let every = if c.link() == odkvmctl::transport::Link::Bluetooth { CONFIG_REFRESH_WIRELESS } else { CONFIG_REFRESH };
+    let keep = !seen.stale && seen.config_at.is_some_and(|t| t.elapsed() < every);
     let config = keep.then(|| seen.last.as_ref().map(|l| l.config.clone())).flatten();
     let full = config.is_none();
     match c.snapshot_keeping(config).await {
@@ -1320,6 +1334,7 @@ pub fn spawn_with(
             let mut next_look = Instant::now();
             seen.last = None;
             let mut cursor = CursorSync::default();
+            let mut refreshed = Instant::now();
             'connected: loop {
                 if changed_over(sim) {
                     break 'connected;
@@ -1353,11 +1368,12 @@ pub fn spawn_with(
                         Err(TryRecvError::Disconnected) => return,
                     }
                 }
-                if Instant::now() >= next_refresh {
+                if Instant::now() >= next_refresh && !cursor.holds(c.link(), seen.stale, refreshed) {
                     if refresh(&mut c, &shared, &follow, &mut seen).is_err() {
                         break 'connected;
                     }
-                    next_refresh = Instant::now() + REFRESH;
+                    refreshed = Instant::now();
+                    next_refresh = refreshed + REFRESH;
                     wake();
                     // The module's turn, or (on a snapshot taken after everything ran) the end of the update.
                     if let Some(cmd) = module_due(&shared) {
@@ -1640,6 +1656,21 @@ mod tests {
         assert!(!finish_update(&shared));
         let s = shared.lock().unwrap();
         assert!(s.module_result.is_some() && s.finished.is_none() && s.expected.is_none());
+    }
+
+    #[test]
+    fn a_refresh_over_bluetooth_waits_while_the_cursor_moves() {
+        use odkvmctl::transport::Link;
+        let now = Instant::now();
+        let moving = CursorSync { seen: Some([1, 2]), since: Some(now), sent: false };
+        assert!(moving.holds(Link::Bluetooth, false, now));
+        assert!(!moving.holds(Link::Usb, false, now), "USB has room for both");
+        assert!(!moving.holds(Link::Bluetooth, true, now), "the window changed something");
+        assert!(!CursorSync::default().holds(Link::Bluetooth, false, now), "no cursor to see");
+        if let (Some(long_ago), Some(rested)) = (now.checked_sub(REFRESH_HELD), now.checked_sub(CURSOR_MOVES)) {
+            assert!(!moving.holds(Link::Bluetooth, false, long_ago), "not for ever");
+            assert!(!CursorSync { since: Some(rested), ..moving }.holds(Link::Bluetooth, false, now));
+        }
     }
 
     #[test]

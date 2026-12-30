@@ -125,6 +125,8 @@ struct App {
     bt_passkey: String,
     /// The page that was open when it went away for a moment (`Page::shown`), to go back to.
     hidden_page: Option<Page>,
+    /// The page the sidebar last scrolled to: another one is brought into view once.
+    nav_page: Option<Page>,
     bt_names: [Option<String>; 4],
     /// "Erase all pairings" pressed once: the second press erases them.
     bt_erase_armed: bool,
@@ -304,6 +306,7 @@ impl App {
             hotkey_seen: [None; kvm_proto::ctrl::MAX_HOTKEYS],
             bt_passkey: String::new(),
             hidden_page: None,
+            nav_page: None,
             bt_names: Default::default(),
             bt_erase_armed: false,
             adopt_armed: None,
@@ -466,86 +469,110 @@ impl App {
             self.page = p;
             self.hidden_page = None;
         }
-        for page in Page::ALL.into_iter().filter(|p| p.shown(snap)) {
-            let (glyph, color) = page.icon();
-            if look::nav_item(ui, glyph, color, &page.title(), self.page == page, accent) {
-                self.page = page;
-                self.hidden_page = None;
-            }
-        }
-        // Quick controls at the foot, as the Creative App keeps its output switch and volume there.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.add_space(4.0);
-            let dark = ui.visuals().dark_mode;
-            let label =
-                if dark { format!("☀  {}", fl!("light-mode")) } else { format!("🌙  {}", fl!("dark-mode")) };
-            if ui.add(egui::Button::new(label).frame(false)).clicked() {
-                self.local.theme = if dark { local::Theme::Light } else { local::Theme::Dark };
-                self.local_changed(ui.ctx());
-            }
-            let Some(s) = snap else {
-                look::note(ui, fl!("no-kvm-connected"));
+            self.sidebar_foot(ui, snap);
+            ui.add_space(6.0);
+            // The pages get what is left between the logo and the foot, and scroll where that is too little.
+            let rest = ui.available_rect_before_wrap();
+            if !rest.is_positive() {
                 return;
-            };
-            let locked = s.status.flags & status_flags::SW_CONFIG_ALLOWED == 0;
-            let mut b =
-                config(s, |v| if let ConfigValue::LedBrightness(b) = v { Some(*b) } else { None }).unwrap_or(64);
-            ui.add_enabled_ui(!locked, |ui| {
-                ui.spacing_mut().slider_width = ui.available_width() - 50.0;
-                if ui.add(egui::Slider::new(&mut b, 0..=255).show_value(false).text(fl!("leds"))).changed() {
-                    self.set(ConfigValue::LedBrightness(b));
-                }
-            });
-            ui.add_space(4.0);
-            // The paired Bluetooth hosts, small, under PC1 | PC2 (bottom-up: added before what sits above them).
-            self.sidebar_bt(ui, s);
-            // The PCs in the rear panel's order (PC1 | PC2, or PC1 | PC3 | PC4 | PC2): the switch, coloured like the
-            // KVM's LEDs.
-            let colors = pc_colors(s);
-            let switchable = s.status.flags & status_flags::SW_SWITCH_ALLOWED != 0;
-            let pcs: Vec<Pc> = s.panel_pcs().collect();
-            // `columns` would lay out downwards from the bottom-up cursor, below the panel.  Four PCs on two rows
-            // (`pcs_per_row`), the bottom one added first.
-            let per_row = pcs_per_row(pcs.len());
-            for row in pcs.chunks(per_row).rev() {
-                ui.horizontal(|ui| {
-                    let n = per_row as f32;
-                    let width = (ui.available_width() - ui.spacing().item_spacing.x * (n - 1.0)) / n;
-                    for pc in row.iter().copied() {
-                        let active = s.status.active == pc && s.status.bt_active == 0;
-                        let c = look::color32(colors[pc.index()]);
-                        let ink = if active { Color32::WHITE } else { look::ink_on(c, look::palette(ui).sidebar) };
-                        let text = RichText::new(pc.name().to_uppercase()).strong().color(ink);
-                        let button = egui::Button::new(text)
-                            .fill(if active { c } else { c.gamma_multiply(0.12) })
-                            .stroke(egui::Stroke::new(1.0, c))
-                            .min_size(egui::vec2(width, 34.0));
-                        if ui.add_enabled(switchable || active, button).clicked() && !active {
-                            self.switch(pc);
+            }
+            let down = egui::UiBuilder::new().max_rect(rest).layout(egui::Layout::top_down(egui::Align::Min));
+            ui.scope_builder(down, |ui| {
+                // The bar shows also without the pointer on it: cut off between two entries, nothing else says there
+                // are more.
+                ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                egui::ScrollArea::vertical().id_salt("nav-pages").auto_shrink(false).show(ui, |ui| {
+                    for page in Page::ALL.into_iter().filter(|p| p.shown(snap)) {
+                        let (glyph, color) = page.icon();
+                        let entry = look::nav_item(ui, glyph, color, &page.title(), self.page == page, accent);
+                        if entry.clicked() {
+                            self.page = page;
+                            self.hidden_page = None;
+                        }
+                        // Also a page opened from elsewhere (a hint that leads to Firmware).
+                        if self.page == page && self.nav_page != Some(page) {
+                            self.nav_page = Some(page);
+                            entry.scroll_to_me(None);
                         }
                     }
                 });
-            }
-            ui.label(RichText::new(fl!("active-pc")).strong());
-            if let Some((active, count, list)) = s.profiles() {
-                ui.add_space(8.0);
-                let mut pick = active;
-                ui.add_enabled_ui(!locked, |ui| {
-                    egui::ComboBox::from_id_salt("profile")
-                        .selected_text(&list[active as usize].name)
-                        .width(ui.available_width())
-                        .show_ui(ui, |ui| {
-                            for (i, p) in list.iter().enumerate().take(count as usize) {
-                                ui.selectable_value(&mut pick, i as u8, &p.name);
-                            }
-                        });
-                });
-                if pick != active {
-                    self.set(ConfigValue::Profile(pick));
-                }
-                ui.label(RichText::new(fl!("profile")).strong());
+            });
+        });
+    }
+
+    /// Quick controls at the sidebar's foot, as the Creative App keeps its output switch and volume there; `ui` is laid
+    /// out bottom-up.
+    fn sidebar_foot(&mut self, ui: &mut egui::Ui, snap: Option<&Snapshot>) {
+        ui.add_space(4.0);
+        let dark = ui.visuals().dark_mode;
+        let label = if dark { format!("☀  {}", fl!("light-mode")) } else { format!("🌙  {}", fl!("dark-mode")) };
+        if ui.add(egui::Button::new(label).frame(false)).clicked() {
+            self.local.theme = if dark { local::Theme::Light } else { local::Theme::Dark };
+            self.local_changed(ui.ctx());
+        }
+        let Some(s) = snap else {
+            look::note(ui, fl!("no-kvm-connected"));
+            return;
+        };
+        let locked = s.status.flags & status_flags::SW_CONFIG_ALLOWED == 0;
+        let mut b = config(s, |v| if let ConfigValue::LedBrightness(b) = v { Some(*b) } else { None }).unwrap_or(64);
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.spacing_mut().slider_width = ui.available_width() - 50.0;
+            if ui.add(egui::Slider::new(&mut b, 0..=255).show_value(false).text(fl!("leds"))).changed() {
+                self.set(ConfigValue::LedBrightness(b));
             }
         });
+        ui.add_space(4.0);
+        // The paired Bluetooth hosts, small, under PC1 | PC2 (bottom-up: added before what sits above them).
+        self.sidebar_bt(ui, s);
+        // The PCs in the rear panel's order (PC1 | PC2, or PC1 | PC3 | PC4 | PC2): the switch, coloured like the
+        // KVM's LEDs.
+        let colors = pc_colors(s);
+        let switchable = s.status.flags & status_flags::SW_SWITCH_ALLOWED != 0;
+        let pcs: Vec<Pc> = s.panel_pcs().collect();
+        // `columns` would lay out downwards from the bottom-up cursor, below the panel.  Four PCs on two rows
+        // (`pcs_per_row`), the bottom one added first.
+        let per_row = pcs_per_row(pcs.len());
+        for row in pcs.chunks(per_row).rev() {
+            ui.horizontal(|ui| {
+                let n = per_row as f32;
+                let width = (ui.available_width() - ui.spacing().item_spacing.x * (n - 1.0)) / n;
+                for pc in row.iter().copied() {
+                    let active = s.status.active == pc && s.status.bt_active == 0;
+                    let c = look::color32(colors[pc.index()]);
+                    let ink = if active { Color32::WHITE } else { look::ink_on(c, look::palette(ui).sidebar) };
+                    let text = RichText::new(pc.name().to_uppercase()).strong().color(ink);
+                    let button = egui::Button::new(text)
+                        .fill(if active { c } else { c.gamma_multiply(0.12) })
+                        .stroke(egui::Stroke::new(1.0, c))
+                        .min_size(egui::vec2(width, 34.0));
+                    if ui.add_enabled(switchable || active, button).clicked() && !active {
+                        self.switch(pc);
+                    }
+                }
+            });
+        }
+        ui.label(RichText::new(fl!("active-pc")).strong());
+        if let Some((active, count, list)) = s.profiles() {
+            ui.add_space(8.0);
+            let mut pick = active;
+            ui.add_enabled_ui(!locked, |ui| {
+                egui::ComboBox::from_id_salt("profile")
+                    .selected_text(&list[active as usize].name)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for (i, p) in list.iter().enumerate().take(count as usize) {
+                            ui.selectable_value(&mut pick, i as u8, &p.name);
+                        }
+                    });
+            });
+            if pick != active {
+                self.set(ConfigValue::Profile(pick));
+            }
+            ui.label(RichText::new(fl!("profile")).strong());
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1165,6 +1192,63 @@ mod tests {
         }
     }
 
+    /// In the smallest window the sidebar's pages scroll above the quick controls, which stay: the last page is reached
+    /// with the wheel, and a page opened from elsewhere is brought into view.
+    #[test]
+    fn the_sidebars_pages_scroll_in_a_low_window() {
+        let (ctx, mut app, _shared) = simulated();
+        ctx.enable_accesskit();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        // The first and last entry's places in the sidebar and the foot's top (the profile, 100 above PC1) after `events` and the frames an animation takes.
+        let mut run = |app: &mut App, events: Vec<egui::Event>| {
+            let mut events = Some(events);
+            let mut at = (0.0, 0.0, 0.0);
+            for _ in 0..12 {
+                time += 0.1;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0))),
+                    time: Some(time),
+                    events: events.take().unwrap_or_default(),
+                    ..Default::default()
+                };
+                app.logic(&ctx, &mut frame);
+                let mut out = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+                out.textures_delta.clear();
+                let y =
+                    |label: &str| buttons_at(&out, label).into_iter().find(|p| p.x < 212.0).map_or(f32::NAN, |p| p.y);
+                at = (y(&Page::Overview.title()), y(&Page::Firmware.title()), y("PC1") - 100.0);
+            }
+            at
+        };
+        let (first, last, foot) = run(&mut app, Vec::new());
+        assert!(first > 50.0 && first < foot, "{first} {foot}");
+        assert!(last > foot, "the pages fit: {last} {foot}");
+        let over = egui::pos2(100.0, first);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, last, still) = run(&mut app, vec![egui::Event::PointerMoved(over), wheel]);
+        assert!(last > 50.0 && last < foot, "{last} {foot}");
+        assert_eq!(still, foot, "the quick controls stay");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(100.0, last),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(egui::pos2(100.0, last))]);
+        run(&mut app, vec![click(true), click(false)]);
+        assert!(app.page == Page::Firmware);
+        app.page = Page::Overview;
+        let (first, last, _) = run(&mut app, Vec::new());
+        assert!(first > 50.0 && first < foot && last > foot, "{first} {last} {foot}");
+    }
+
     /// A screen dragged on the Screen hop page's canvas stays where it was dropped, in the page's draft: the KVM keeps
     /// its arrangement until Apply, then has the screen there, and the draft goes once the KVM's copy confirms it. The
     /// arrangement is picked on the page (arrangement 2, which no profile uses).
@@ -1419,6 +1503,9 @@ mod tests {
                 app.page = page;
                 shot(&mut app, format!("{theme_name}-{page:?}.ppm"), h);
             }
+            // The smallest window's height: the sidebar's pages scroll above the quick controls.
+            app.page = Page::Overview;
+            shot(&mut app, format!("{theme_name}-overview-low.ppm"), 480);
             // Screen hop's whole page (OPENDYN_SIM_HOP=1 sets it up), with a screen selected for its editor.
             app.page = Page::Screens;
             app.screens.select(Some(1));

@@ -30,7 +30,7 @@
 use core::cell::RefCell;
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either3, Either4, select3, select4};
+use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -60,6 +60,16 @@ const ACTIVITIES: u8 = 10;
 const NAME: &str = "OpenDynKVM";
 
 const MAP_LEN: usize = report::MAP.len();
+const OWN_MAP_LEN: usize = report::OWN_MAP.len();
+const OWN_MAP: [u8; OWN_MAP_LEN] = {
+    let mut a = [0u8; OWN_MAP_LEN];
+    let mut i = 0;
+    while i < OWN_MAP_LEN {
+        a[i] = report::OWN_MAP[i];
+        i += 1;
+    }
+    a
+};
 const MAP: [u8; MAP_LEN] = {
     let mut a = [0u8; MAP_LEN];
     let mut i = 0;
@@ -76,13 +86,14 @@ const PNP_ID: [u8; 7] = [0x02, 0x09, 0x12, 0x01, 0x00, 0x00, 0x01];
 const MAKER: [u8; 10] = *b"OpenDynKVM";
 
 #[cfg(not(feature = "le-audio"))]
-#[gatt_server(connections_max = HOST_CONNS, attribute_table_size = 84)]
+#[gatt_server(connections_max = HOST_CONNS, attribute_table_size = 95)]
 #[allow(dead_code)] // the Device Information and Battery services are only read by the hosts
 struct Server {
     hid: HidService,
     dis: DeviceInformation,
     bas: BatteryService,
     ctl: ControlService,
+    own: OwnPointerService,
 }
 
 /// The same, and the sound services behind them (the macro takes no `cfg` on a service). Its table is as large as it
@@ -100,6 +111,7 @@ struct Server {
     common: hostsound::Common,
     roles: hostsound::Roles,
     volume: hostsound::VolumeControl,
+    own: OwnPointerService,
 }
 
 #[cfg(feature = "le-audio")]
@@ -107,36 +119,87 @@ fn sound<'a>(server: &'a Server<'_>) -> hostsound::Services<'a> {
     hostsound::Services { capabilities: &server.capabilities, endpoints: &server.endpoints, volume: &server.volume }
 }
 
+/// Everything a host reads or switches on here wants an encrypted link (0.1.96), as in other keyboards' firmware. Open
+/// before, a Mac pairing anew could read it all while the passkey was still being typed: macOS makes no input device on
+/// a link that isn't encrypted ("Not creating HID device as the link is not encrypted") and doesn't try again, so it was
+/// paired and took no input (2026-12-30). Refused, it waits for the pairing and then reads.
 #[gatt_service(uuid = service::HUMAN_INTERFACE_DEVICE)]
 struct HidService {
-    #[characteristic(uuid = characteristic::HID_INFORMATION, read, value = HID_INFO)]
+    #[characteristic(uuid = characteristic::HID_INFORMATION, read, permissions(encrypted), value = HID_INFO)]
     info: [u8; 4],
-    #[characteristic(uuid = characteristic::REPORT_MAP, read, value = MAP)]
+    #[characteristic(uuid = characteristic::REPORT_MAP, read, permissions(encrypted), value = MAP)]
     report_map: [u8; MAP_LEN],
     #[characteristic(uuid = characteristic::HID_CONTROL_POINT, write_without_response, value = 0)]
     control_point: u8,
-    #[characteristic(uuid = characteristic::PROTOCOL_MODE, read, write_without_response, value = 1)]
+    #[characteristic(
+        uuid = characteristic::PROTOCOL_MODE, read, write_without_response,
+        permissions(encrypted),
+        value = 1
+    )]
     protocol_mode: u8,
     #[descriptor(uuid = descriptors::REPORT_REFERENCE, read, value = [report::KEYBOARD, 1])]
-    #[characteristic(uuid = characteristic::REPORT, read, notify, value = [0; report::KEYBOARD_LEN])]
+    #[characteristic(
+        uuid = characteristic::REPORT, read, notify,
+        permissions(encrypted),
+        value = [0; report::KEYBOARD_LEN]
+    )]
     keyboard: [u8; report::KEYBOARD_LEN],
     #[descriptor(uuid = descriptors::REPORT_REFERENCE, read, value = [report::KEYBOARD, 2])]
-    #[characteristic(uuid = characteristic::REPORT, read, write, write_without_response, value = [0; report::LEDS_LEN])]
+    #[characteristic(
+        uuid = characteristic::REPORT, read, write, write_without_response,
+        permissions(encrypted),
+        value = [0; report::LEDS_LEN]
+    )]
     leds: [u8; report::LEDS_LEN],
     #[descriptor(uuid = descriptors::REPORT_REFERENCE, read, value = [report::MOUSE, 1])]
-    #[characteristic(uuid = characteristic::REPORT, read, notify, value = [0; report::MOUSE_LEN])]
+    #[characteristic(
+        uuid = characteristic::REPORT, read, notify,
+        permissions(encrypted),
+        value = [0; report::MOUSE_LEN]
+    )]
     mouse: [u8; report::MOUSE_LEN],
     #[descriptor(uuid = descriptors::REPORT_REFERENCE, read, value = [report::CONSUMER, 1])]
-    #[characteristic(uuid = characteristic::REPORT, read, notify, value = [0; report::CONSUMER_LEN])]
+    #[characteristic(
+        uuid = characteristic::REPORT, read, notify,
+        permissions(encrypted),
+        value = [0; report::CONSUMER_LEN]
+    )]
     consumer: [u8; report::CONSUMER_LEN],
     /// Screen hop's absolute pointer (report 4), for a host set to take it.
     #[descriptor(uuid = descriptors::REPORT_REFERENCE, read, value = [report::POINTER, 1])]
-    #[characteristic(uuid = characteristic::REPORT, read, notify, value = [0; report::POINTER_LEN])]
+    #[characteristic(
+        uuid = characteristic::REPORT, read, notify,
+        permissions(encrypted),
+        value = [0; report::POINTER_LEN]
+    )]
     pointer: [u8; report::POINTER_LEN],
     /// The virtual gamepad (report 5), for a host that subscribes to it (hid_mapping.md §6.1).
     #[descriptor(uuid = descriptors::REPORT_REFERENCE, read, value = [report::GAMEPAD, 1])]
-    #[characteristic(uuid = characteristic::REPORT, read, notify, value = [0; report::GAMEPAD_LEN])]
+    #[characteristic(
+        uuid = characteristic::REPORT, read, notify,
+        permissions(encrypted),
+        value = [0; report::GAMEPAD_LEN]
+    )]
     gamepad: [u8; report::GAMEPAD_LEN],
+}
+
+/// A second HID service, the last of the table so that the handles bonded hosts know stay as they are: the absolute
+/// pointer with buttons (report 6), which a Mac makes a device of its own ([`report::OWN_MAP`], 0.1.95).
+#[gatt_service(uuid = service::HUMAN_INTERFACE_DEVICE)]
+struct OwnPointerService {
+    #[characteristic(uuid = characteristic::HID_INFORMATION, read, permissions(encrypted), value = HID_INFO)]
+    info: [u8; 4],
+    #[characteristic(uuid = characteristic::REPORT_MAP, read, permissions(encrypted), value = OWN_MAP)]
+    report_map: [u8; OWN_MAP_LEN],
+    #[characteristic(uuid = characteristic::HID_CONTROL_POINT, write_without_response, value = 0)]
+    control_point: u8,
+    #[descriptor(uuid = descriptors::REPORT_REFERENCE, read, value = [report::OWN_POINTER, 1])]
+    #[characteristic(
+        uuid = characteristic::REPORT, read, notify,
+        permissions(encrypted),
+        value = [0; report::POINTER_LEN]
+    )]
+    pointer: [u8; report::POINTER_LEN],
 }
 
 #[gatt_service(uuid = service::DEVICE_INFORMATION)]
@@ -260,6 +323,11 @@ const FLOW_WINDOW: Duration = Duration::from_secs(5);
 /// Packets in the controller from which a host's motion waits (on the ESP32), and how long at most.
 const MOTION_QUEUE: usize = 2;
 const MOTION_WAIT: Duration = Duration::from_millis(30);
+/// After a push of a Mac's cursor onto another display ([`BtMsg::Settle`]), the host's next report waits until the
+/// controller has delivered everything before it, this long at most, and then this long for macOS to take it in.
+const SETTLE: u8 = 0;
+const SETTLE_WAIT: Duration = Duration::from_millis(500);
+const SETTLE_REST: Duration = Duration::from_millis(12);
 const FLOW_PAUSE: Duration = Duration::from_millis(500);
 static FLOW: Mutex<CriticalSectionRawMutex, RefCell<[Flow; MAX_HOSTS]>> = Mutex::new(RefCell::new(
     [Flow { since: None, inputs: 0, last_input: None, input_gap: 0, sent: 0, last_sent: None, sent_gap: 0, queued: 0 };
@@ -745,7 +813,11 @@ impl Asking {
     }
 
     async fn ask(&mut self, stack: &St, conn: &Conn, selected: bool) {
-        self.last = params(selected, streams(self.slot));
+        self.request(stack, conn, params(selected, streams(self.slot))).await;
+    }
+
+    async fn request(&mut self, stack: &St, conn: &Conn, p: RequestedConnParams) {
+        self.last = p;
         let _ = if self.l2cap {
             conn.raw().request_connection_params_l2cap(stack, &self.last).await
         } else {
@@ -753,6 +825,19 @@ impl Asking {
         };
     }
 }
+
+/// A host that is to have the short interval and got another, or a latency, is asked again this many times (until it
+/// is selected anew), this long after the change and then twice as long each time. macOS sets its own parameters
+/// (15 ms, latency 22) when it starts the keyboard, up to a second after it took the module's, and a host on
+/// `StayFast` isn't asked on a switch: it stayed on them for good, and the keys and the pointer stuttered
+/// (2026-12-30).
+const ASK_AGAIN: u8 = 5;
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(1);
+/// A host that made 15 ms of the short interval's 7.5–15 ms is asked for exactly this, this many times: Apple's
+/// guidelines have 15 ms as the shortest, but for a keyboard or mouse 11.25 ms (0.1.92; the one Mac tried refused
+/// it, 2026-12-30). One that refuses keeps its 15 ms.
+const HID_INTERVAL: Duration = Duration::from_micros(11_250);
+const ASK_HID_INTERVAL: u8 = 2;
 
 /// A host's connection interval and latency: into the log and its state (`odkvmctl wireless list`).
 fn note_interval(host: u8, slot: usize, interval: Duration, latency: u16, how: &str) {
@@ -767,24 +852,24 @@ fn note_interval(host: u8, slot: usize, interval: Duration, latency: u16, how: &
     });
 }
 
-/// The CCCDs of the characteristics that notify, in the order of [`notify`]'s bits.
-fn cccds(server: &Server<'_>) -> [Option<u16>; 6] {
+/// The CCCDs of the characteristics that notify, each with its [`notify`] bit.
+fn cccds(server: &Server<'_>) -> [(u16, Option<u16>); 7] {
     [
-        server.hid.keyboard.cccd_handle,
-        server.hid.mouse.cccd_handle,
-        server.hid.consumer.cccd_handle,
-        server.hid.pointer.cccd_handle,
-        server.bas.level.cccd_handle,
-        server.hid.gamepad.cccd_handle,
+        (notify::KEYBOARD, server.hid.keyboard.cccd_handle),
+        (notify::MOUSE, server.hid.mouse.cccd_handle),
+        (notify::CONSUMER, server.hid.consumer.cccd_handle),
+        (notify::POINTER, server.hid.pointer.cccd_handle),
+        (notify::BATTERY, server.bas.level.cccd_handle),
+        (notify::GAMEPAD, server.hid.gamepad.cccd_handle),
+        (notify::OWN_POINTER, server.own.pointer.cccd_handle),
     ]
 }
 
 /// The notifications `conn`'s host has switched on ([`notify`] bits, with `KNOWN`).
-fn notifications(server: &Server<'_>, conn: &Conn) -> u8 {
+fn notifications(server: &Server<'_>, conn: &Conn) -> u16 {
     let Some(t) = server.get_client_att_table(conn.raw()) else { return 0 };
     let on = |h: Option<u16>| h.and_then(|h| t.get(h)).is_some_and(|v| v.first().is_some_and(|b| b & 1 != 0));
-    let bits =
-        cccds(server).iter().enumerate().fold(notify::KNOWN, |m, (bit, h)| if on(*h) { m | 1 << bit } else { m });
+    let bits = cccds(server).iter().fold(notify::KNOWN, |m, (bit, h)| if on(*h) { m | bit } else { m });
     #[cfg(feature = "le-audio")]
     let bits = if on(sound(server).session()) { bits | notify::SOUND } else { bits };
     bits
@@ -794,11 +879,11 @@ fn notifications(server: &Server<'_>, conn: &Conn) -> u8 {
 /// client, which doesn't write them again; trouble-host keeps them only in RAM, and only while the module runs. Until
 /// 0.1.21 a host back from sleep counted as not subscribed (the window showed it "connecting…" for good), and after a
 /// restart of the module it got no input at all: Windows writes them once, after pairing (first dongle, 2026-11-15).
-fn restore_notifications(server: &Server<'_>, conn: &Conn, bits: u8) {
+fn restore_notifications(server: &Server<'_>, conn: &Conn, bits: u16) {
     let Some(mut t) = server.get_client_att_table(conn.raw()) else { return };
-    for (bit, h) in cccds(server).iter().enumerate() {
+    for (bit, h) in cccds(server) {
         if let Some(h) = h {
-            let _ = t.write(*h, 0, if bits & (1 << bit) != 0 { &[1, 0] } else { &[0, 0] });
+            let _ = t.write(h, 0, if bits & bit != 0 { &[1, 0] } else { &[0, 0] });
         }
     }
     #[cfg(feature = "le-audio")]
@@ -836,7 +921,7 @@ const NOTIFY_SAVES: u8 = 16;
 
 /// Writes slot `slot`'s notification settings, if it holds a bond and they changed (`Bonds::set`). Past the run's
 /// [`NOTIFY_SAVES`] they are held in RAM instead, and the RP2354B is told (once per host).
-fn store_notifications(slot: usize, bits: u8) {
+fn store_notifications(slot: usize, bits: u16) {
     let first_held = with(|s| {
         let Some(b) = s.bonds.slots[slot] else { return false };
         let new = Slot { notify: bits, ..b };
@@ -859,7 +944,10 @@ fn store_notifications(slot: usize, bits: u8) {
     }
 }
 
-fn set_subscribed(slot: usize, bits: u8) {
+fn set_subscribed(slot: usize, bits: u16) {
+    if bits & notify::OWN_POINTER != 0 && with(|s| !s.hosts[slot].own_pointer()) {
+        log::line(format_args!("host {}: takes the pointer with buttons", slot + 1));
+    }
     set_flags(slot, |h| {
         // The RP2354B sees what the host took (its outputs view, the gamepad's fallback).
         h.reports = bits;
@@ -919,9 +1007,13 @@ async fn connection(
     end_control_session(server, &conn);
     let mut waiting_passkey = false;
     // Notification settings changed by the host, and when they go to flash.
-    let mut unsaved: Option<(u8, Instant)> = None;
+    let mut unsaved: Option<(u16, Instant)> = None;
     // The short interval for the host's software, until this long after its last request.
     let mut fast_until: Option<Instant> = None;
+    // When to look whether the host took the short interval, and how often it was asked again (`ASK_AGAIN`).
+    let mut look: Option<Instant> = Some(Instant::now() + ASK_AGAIN_AFTER);
+    let mut asked_again = 0;
+    let mut asked_hid = 0;
     loop {
         let passkey =
             async { if waiting_passkey { PASSKEY[slot].wait().await } else { core::future::pending().await } };
@@ -937,12 +1029,18 @@ async fn connection(
                 None => core::future::pending().await,
             }
         };
+        let look_at = async {
+            match look {
+                Some(at) => Timer::at(at).await,
+                None => core::future::pending().await,
+            }
+        };
         #[cfg(feature = "le-audio")]
         let sound_news = hostsound::news(slot);
         #[cfg(not(feature = "le-audio"))]
         let sound_news = core::future::pending::<()>();
         let input = select3(REPORTS[slot].receive(), MOTION_READY[slot].wait(), CONTROL_OUT[slot].receive());
-        let woke = select4(conn.next(), input, CTL[slot].wait(), select4(passkey, save, slow_down, sound_news)).await;
+        let woke = select4(conn.next(), input, CTL[slot].wait(), select4(passkey, save, select(slow_down, look_at), sound_news)).await;
         // Superseded by a newer connection of this slot: nothing of this one counts any more.
         if !current() {
             log::line(format_args!("host {host}: an older connection, superseded"));
@@ -957,6 +1055,7 @@ async fn connection(
                 }
                 GattConnectionEvent::ConnectionParamsUpdated { conn_interval, peripheral_latency, .. } => {
                     note_interval(host, slot, conn_interval, peripheral_latency, "");
+                    look = Some(Instant::now() + ASK_AGAIN_AFTER);
                 }
                 GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
                     log::line(format_args!("host {host}: PHY tx {tx_phy:?}, rx {rx_phy:?}"));
@@ -1064,7 +1163,7 @@ async fn connection(
                         let of_sound = sound(server).cccds().contains(&Some(w.handle()));
                         #[cfg(not(feature = "le-audio"))]
                         let of_sound = false;
-                        if of_sound || cccds(server).contains(&Some(w.handle())) {
+                        if of_sound || cccds(server).iter().any(|(_, h)| *h == Some(w.handle())) {
                             cccd = true;
                         } else if Some(w.handle()) == server.ctl.reply.cccd_handle {
                             session = true;
@@ -1123,6 +1222,21 @@ async fn connection(
                     let _ = crate::stall::watched(stack, host, server.ctl.reply.notify(&conn, &reply, false)).await;
                 }
             }
+            Either4::Second(Either3::First((SETTLE, ..))) => {
+                // What was notified before is with the controller within this.
+                Timer::after_millis(2).await;
+                let delivered = async {
+                    loop {
+                        let (free, all) = stack.link_credits();
+                        if free >= all {
+                            break;
+                        }
+                        let _ = embassy_time::with_timeout(Duration::from_millis(5), crate::stall::SENT.wait()).await;
+                    }
+                };
+                let _ = embassy_time::with_timeout(SETTLE_WAIT, delivered).await;
+                Timer::after(SETTLE_REST).await;
+            }
             Either4::Second(input) => {
                 // Queued reports first (motion before them was moved into the queue), then the motion so far: what
                 // comes while it goes out waits for the next one.
@@ -1135,6 +1249,13 @@ async fn connection(
                         crate::stall::SENT.reset();
                         let _ = embassy_time::with_timeout(MOTION_WAIT, crate::stall::SENT.wait()).await;
                     }
+                }
+                // Reports queued meanwhile go first: the motion there is now came after them. Until 0.1.90 it
+                // overtook them: a Mac got the push onto its other display before the position at the edge, or the
+                // position there before both, and its cursor wrapped around on a display (2026-12-30).
+                if matches!(input, Either3::Second(())) && !REPORTS[slot].is_empty() {
+                    MOTION_READY[slot].signal(());
+                    continue;
                 }
                 let Some((id, data, len)) = (match input {
                     Either3::First(r) => Some(r),
@@ -1176,10 +1297,11 @@ async fn connection(
                             v[..d.len().min(2)].copy_from_slice(&d[..d.len().min(2)]);
                             server.hid.consumer.notify(&conn, &v, false).await
                         }
-                        report::POINTER => {
+                        report::POINTER | report::OWN_POINTER => {
                             let mut v = [0u8; report::POINTER_LEN];
                             v[..d.len().min(8)].copy_from_slice(&d[..d.len().min(8)]);
-                            let r = server.hid.pointer.notify(&conn, &v, false).await;
+                            let pointer = if id == report::POINTER { &server.hid.pointer } else { &server.own.pointer };
+                            let r = pointer.notify(&conn, &v, false).await;
                             // Screen hop's absolute pointer is motion too (before 0.1.69 only the mouse's counted).
                             let (free, all) = stack.link_credits();
                             flow_sent(host, slot, all.saturating_sub(free));
@@ -1199,6 +1321,7 @@ async fn connection(
             }
             Either4::Third(Ctl::Disconnect) => conn.raw().disconnect(),
             Either4::Third(Ctl::Params) => {
+                (look, asked_again, asked_hid) = (Some(Instant::now() + ASK_AGAIN_AFTER), 0, 0);
                 let selected = with(|s| fast(s, slot));
                 asking.ask(stack, &conn, selected || fast_until.is_some()).await;
             }
@@ -1207,7 +1330,34 @@ async fn connection(
                     store_notifications(slot, bits);
                 }
             }
-            Either4::Fourth(Either4::Third(())) => {
+            Either4::Fourth(Either4::Third(Either::Second(()))) => {
+                look = None;
+                let p = conn.raw().params();
+                let slow = p.peripheral_latency > 0 || p.conn_interval > Duration::from_millis(15);
+                let wants_fast = fast_until.is_some() || with(|s| fast(s, slot));
+                if slow && wants_fast && asked_again < ASK_AGAIN {
+                    asked_again += 1;
+                    log::line(format_args!("host {host}: slow, asking again ({asked_again} of {ASK_AGAIN})"));
+                    asking.ask(stack, &conn, true).await;
+                    look = Some(Instant::now() + ASK_AGAIN_AFTER * (1 << asked_again));
+                } else if !slow
+                    && wants_fast
+                    && !streams(slot)
+                    && p.conn_interval == Duration::from_millis(15)
+                    && asked_hid < ASK_HID_INTERVAL
+                {
+                    asked_hid += 1;
+                    log::line(format_args!("host {host}: 15 ms, asking for 11.25 ms"));
+                    let exact = RequestedConnParams {
+                        min_connection_interval: HID_INTERVAL,
+                        max_connection_interval: HID_INTERVAL,
+                        supervision_timeout: Duration::from_secs(6),
+                        ..params(true, false)
+                    };
+                    asking.request(stack, &conn, exact).await;
+                }
+            }
+            Either4::Fourth(Either4::Third(Either::First(()))) => {
                 // The host's software went quiet: back to the interval its place says.
                 fast_until = None;
                 if !with(|s| fast(s, slot)) {
@@ -1281,6 +1431,15 @@ async fn control(stack: &'static St) {
                         }
                         let _ = REPORTS[i].try_send(queued(id, data));
                     }
+                }
+            }
+            BtMsg::Settle { host } => {
+                if let Some(i) = (host as usize).checked_sub(1).filter(|i| *i < MAX_HOSTS) {
+                    // After the push, which may still wait.
+                    while let Some(r) = take_motion(i) {
+                        let _ = REPORTS[i].try_send(r);
+                    }
+                    let _ = REPORTS[i].try_send(queued(SETTLE, &[]));
                 }
             }
             BtMsg::Select { host, pinned } => {

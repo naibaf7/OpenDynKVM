@@ -111,6 +111,7 @@ pub mod ty {
     pub const REQUEST_MAP: u8 = 0x6B;
     pub const DEVICE_OUTPUT: u8 = 0x6C;
     pub const ERASE_ALL: u8 = 0x6D;
+    pub const SETTLE: u8 = 0x6E;
     pub const OUTPUT: u8 = 0x70;
     pub const HOST: u8 = 0x71;
     pub const EVENT: u8 = 0x72;
@@ -177,13 +178,16 @@ pub mod report {
     pub const POINTER: u8 = 4;
     /// The virtual gamepad (hid_mapping.md §6.1), for a host that subscribes to it.
     pub const GAMEPAD: u8 = 5;
+    /// The absolute pointer with buttons, in an HID service of its own ([`OWN_MAP`]), for a Mac that subscribed to it.
+    pub const OWN_POINTER: u8 = 6;
     /// Keyboard: modifiers, reserved, 6 key usages (the boot layout; more than 6 keys → 6 × ErrorRollOver).
     pub const KEYBOARD_LEN: usize = 8;
     /// Mouse: buttons (16 bits), X, Y (16 bits, signed), wheel, pan (8 bits, signed).
     pub const MOUSE_LEN: usize = 8;
     /// Consumer: one 16-bit usage (0 = none).
     pub const CONSUMER_LEN: usize = 2;
-    /// Absolute pointer: buttons (16 bits), X, Y (0–32767), wheel, pan (8 bits, signed).
+    /// Absolute pointer: buttons (16 bits, always 0 in [`MAP`]'s), X, Y (0–32767), wheel, pan (8 bits, signed).
+    /// [`OWN_POINTER`] is the same with its buttons.
     pub const POINTER_LEN: usize = 8;
     /// Gamepad: 32 buttons, the hat (low nibble, 8 = centre), X, Y, Z, Rx, Ry, Rz (16 bits, signed; X/Y the left
     /// stick, Rx/Ry the right one, Z and Rz the triggers).
@@ -193,10 +197,20 @@ pub mod report {
     /// Keyboard output report (LEDs: Num, Caps, Scroll, Compose, Kana).
     pub const LEDS_LEN: usize = 1;
 
-    /// The HID report map (descriptor) of the Bluetooth keyboard and mouse, 305 bytes. The absolute pointer is a
+    /// The HID report map (descriptor) of the Bluetooth keyboard and mouse, 307 bytes. The absolute pointer is a
     /// top-level collection of its own, of usage Pointer rather than Mouse, as on the PCs' USB interface: a host makes
     /// it a device of its own, and one that takes no absolute pointer leaves it alone. The gamepad likewise: a host
     /// that takes none doesn't subscribe to its report, and the KVM sees that (`HostState::reports`).
+    ///
+    /// Buttons are the mouse's alone. macOS makes one pointing device of the whole map and takes each button from the
+    /// last collection that has it: with the pointer's 16 buttons after the mouse's, no click of the mouse came through
+    /// (0.1.86, 2026-12-30). The pointer keeps button 16 only, which is never pressed: udev on Linux calls an absolute
+    /// device without any button no mouse, and libinput would leave it alone.
+    ///
+    /// The pointer's inner (physical) collection is a Mouse, the outer one stays a Pointer. macOS takes X/Y for a
+    /// joystick's axes unless one of the collections around them is a Mouse (`IOHIDEventDriver::checkMultiAxisElement`,
+    /// `conformsTo` goes through all of them), and moved no cursor (0.1.87, 2026-12-30). Linux and Windows go by the
+    /// outer one: as a second Mouse, Linux would make one input device of it and the relative mouse.
     #[rustfmt::skip]
     pub const MAP: &[u8] = &[
         // Keyboard, report 1
@@ -217,9 +231,10 @@ pub mod report {
         0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, CONSUMER,
         0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x00,
         0xC0,
-        // Absolute pointer, report 4: 16 buttons, X/Y 0–32767, wheel, AC pan
-        0x05, 0x01, 0x09, 0x01, 0xA1, 0x01, 0x85, POINTER, 0x09, 0x01, 0xA1, 0x00,
-        0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+        // Absolute pointer, report 4: 15 bits unused and button 16, X/Y 0–32767, wheel, AC pan
+        0x05, 0x01, 0x09, 0x01, 0xA1, 0x01, 0x85, POINTER, 0x09, 0x02, 0xA1, 0x00,
+        0x75, 0x01, 0x95, 0x0F, 0x81, 0x01,
+        0x05, 0x09, 0x09, 0x10, 0x15, 0x00, 0x25, 0x01, 0x95, 0x01, 0x81, 0x02,
         0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
         0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
         0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06,
@@ -235,13 +250,30 @@ pub mod report {
         0xC0,
     ];
 
-    /// The input report IDs and their lengths, in the order of the report map.
-    pub const INPUTS: [(u8, usize); 5] = [
+    /// The report map of the second HID service (0.1.95): an absolute pointer with 16 buttons and nothing else, as
+    /// `abs-separate` puts on a USB interface of its own for a Mac. macOS gives every button of a device to its relative
+    /// mouse if it has one (`IOUserHIDEventDriver::parseRemainingElement`, macOS 27), so an absolute position on
+    /// [`MAP`]'s pointer says "no button"; but it makes a device of each HID service (`HIDService` in BTLEServer), and
+    /// this one has no relative mouse, so its buttons come with the position. Usage Mouse outside, as macOS wants.
+    /// Every host sees the service, and the KVM uses it for a Mac alone.
+    #[rustfmt::skip]
+    pub const OWN_MAP: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, OWN_POINTER, 0x09, 0x01, 0xA1, 0x00,
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+        0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+        0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06,
+        0xC0, 0xC0,
+    ];
+
+    /// The input report IDs and their lengths, in the order of the report maps.
+    pub const INPUTS: [(u8, usize); 6] = [
         (KEYBOARD, KEYBOARD_LEN),
         (MOUSE, MOUSE_LEN),
         (CONSUMER, CONSUMER_LEN),
         (POINTER, POINTER_LEN),
         (GAMEPAD, GAMEPAD_LEN),
+        (OWN_POINTER, POINTER_LEN),
     ];
 
     /// Length of input report `id`, if it is one.
@@ -413,27 +445,37 @@ pub struct HostState {
     pub addr: [u8; 7],
     /// Received signal strength in dBm (0 = unknown).
     pub rssi: i8,
-    /// The input reports the host subscribed to ([`reports`] bits).
-    pub reports: u8,
+    /// The input reports the host subscribed to ([`reports`] bits). A module before 0.1.93 sends the low byte alone.
+    pub reports: u16,
 }
 
 /// `HostState::reports` bits: the notifications a host switched on.
 pub mod reports {
-    pub const KEYBOARD: u8 = 1 << 0;
-    pub const MOUSE: u8 = 1 << 1;
-    pub const CONSUMER: u8 = 1 << 2;
-    pub const POINTER: u8 = 1 << 3;
-    // Bit 4: the battery level.
-    pub const GAMEPAD: u8 = 1 << 5;
+    pub const KEYBOARD: u16 = 1 << 0;
+    pub const MOUSE: u16 = 1 << 1;
+    pub const CONSUMER: u16 = 1 << 2;
+    pub const POINTER: u16 = 1 << 3;
+    // Bit 4: the battery level. Bit 6: sound (the ESP32-S31). Bit 8: free, but module 0.1.93 set it for a Mac.
+    pub const GAMEPAD: u16 = 1 << 5;
+    /// The absolute pointer with buttons ([`super::report::OWN_POINTER`]). Not in [`ALL`]: it counts only once the
+    /// host was seen to take it ([`super::HostState::own_pointer`]).
+    pub const OWN_POINTER: u16 = 1 << 9;
     /// The bits are the host's own: it was seen writing them. Until then every input report counts as on.
-    pub const KNOWN: u8 = 1 << 7;
-    pub const ALL: u8 = KEYBOARD | MOUSE | CONSUMER | POINTER | GAMEPAD;
+    pub const KNOWN: u16 = 1 << 7;
+    pub const ALL: u16 = KEYBOARD | MOUSE | CONSUMER | POINTER | GAMEPAD;
 }
 
 impl HostState {
     /// Whether the host took input report `bit` ([`reports`]): it subscribed, or hasn't said.
-    pub fn takes(&self, bit: u8) -> bool {
+    pub fn takes(&self, bit: u16) -> bool {
         self.reports & reports::KNOWN == 0 || self.reports & bit != 0
+    }
+
+    /// Whether the host subscribed to the absolute pointer with buttons ([`report::OWN_POINTER`]). One that hasn't said
+    /// doesn't: a host paired before 0.1.95 doesn't know of it.
+    pub fn own_pointer(&self) -> bool {
+        let need = reports::KNOWN | reports::OWN_POINTER;
+        self.reports & need == need
     }
 
     pub fn bonded(&self) -> bool {
@@ -471,6 +513,9 @@ pub enum BtMsg<'a> {
     Policy { host: u8, policy: Policy },
     /// RP → BT: send every slot's [`HostState`] now.
     RequestState,
+    /// RP → BT: the pointer of `host`, a Mac, was pushed onto another of its displays: its next report waits until all
+    /// before it has arrived there.
+    Settle { host: u8 },
     /// RP → BT: restart into the ROM bootloader (UART download), to be reprogrammed. The module's BOOT strap shares
     /// the RP2354B's TX line, so it can't be held low across a reset of a running module: it restarts into its ROM
     /// by itself (software.md §4.13).
@@ -560,6 +605,10 @@ impl<'a> BtMsg<'a> {
                 w.u8(policy as u8)?;
             }
             BtMsg::RequestState => w.u8(ty::REQUEST_STATE)?,
+            BtMsg::Settle { host } => {
+                w.u8(ty::SETTLE)?;
+                w.u8(host)?;
+            }
             BtMsg::EraseAll => w.u8(ty::ERASE_ALL)?,
             BtMsg::EnterRom => w.u8(ty::ENTER_ROM)?,
             BtMsg::Host(h) => {
@@ -570,7 +619,7 @@ impl<'a> BtMsg<'a> {
                 w.u16(h.latency)?;
                 w.bytes(&h.addr)?;
                 w.u8(h.rssi as u8)?;
-                w.u8(h.reports)?;
+                w.u16(h.reports)?;
             }
             BtMsg::Event { kind, host, value } => {
                 w.u8(ty::EVENT)?;
@@ -662,6 +711,7 @@ impl<'a> BtMsg<'a> {
             }
             ty::POLICY => BtMsg::Policy { host: r.u8()?, policy: r.u8()?.try_into()? },
             ty::REQUEST_STATE => BtMsg::RequestState,
+            ty::SETTLE => BtMsg::Settle { host: r.u8()? },
             ty::ERASE_ALL => BtMsg::EraseAll,
             ty::ENTER_ROM => BtMsg::EnterRom,
             ty::HOST => BtMsg::Host(HostState {
@@ -671,7 +721,7 @@ impl<'a> BtMsg<'a> {
                 latency: r.u16()?,
                 addr: r.array()?,
                 rssi: r.u8()? as i8,
-                reports: r.u8()?,
+                reports: r.u8()? as u16 | (r.u8().unwrap_or(0) as u16) << 8,
             }),
             ty::EVENT => BtMsg::Event { kind: r.u8()?.try_into()?, host: r.u8()?, value: r.u32()? },
             ty::SCAN => BtMsg::Scan { on: r.bool()?, seconds: r.u8()? },
@@ -713,7 +763,8 @@ impl<'a> BtMsg<'a> {
     /// Input reports go ahead of everything else, as on the AT32F405 links.
     pub fn prio(&self) -> super::Prio {
         match self {
-            BtMsg::Input { .. } | BtMsg::DeviceInput { .. } => super::Prio::High,
+            // `Settle` in line with the input it stands between.
+            BtMsg::Input { .. } | BtMsg::DeviceInput { .. } | BtMsg::Settle { .. } => super::Prio::High,
             _ => super::Prio::Low,
         }
     }
@@ -826,16 +877,21 @@ impl Motion {
 
     /// Whether report `id` is motion (the mouse, the absolute pointer).
     pub const fn is_motion(id: u8) -> bool {
-        id == report::MOUSE || id == report::POINTER
+        id == report::MOUSE || Self::is_place(id)
     }
 
-    /// Adds a motion report `data` (`id` [`report::MOUSE`] or [`report::POINTER`]) for `host`. Returns the report that
+    /// Whether report `id` is a position (either absolute pointer).
+    const fn is_place(id: u8) -> bool {
+        id == report::POINTER || id == report::OWN_POINTER
+    }
+
+    /// Adds a motion report `data` (`id` as [`Motion::is_motion`]) for `host`. Returns the report that
     /// has to go out before it, if one waited that can't take it in.
     pub fn add(&mut self, host: u8, id: u8, data: &[u8]) -> Option<Out> {
         let mut d = [0u8; 8];
         d[..data.len().min(8)].copy_from_slice(&data[..data.len().min(8)]);
         let buttons = u16::from_le_bytes([d[0], d[1]]);
-        let (x, y) = if id == report::POINTER {
+        let (x, y) = if Self::is_place(id) {
             (u16::from_le_bytes([d[2], d[3]]) as i32, u16::from_le_bytes([d[4], d[5]]) as i32)
         } else {
             (i16::from_le_bytes([d[2], d[3]]) as i32, i16::from_le_bytes([d[4], d[5]]) as i32)
@@ -844,7 +900,7 @@ impl Motion {
         if let Some(w) = self.waiting.as_mut()
             && (w.host, w.id, w.buttons) == (host, id, buttons)
         {
-            if id == report::POINTER {
+            if Self::is_place(id) {
                 (w.x, w.y) = (x, y);
             } else {
                 (w.x, w.y) = (w.x.saturating_add(x), w.y.saturating_add(y));
@@ -861,7 +917,7 @@ impl Motion {
     /// steps: what doesn't fit keeps waiting.
     pub fn take(&mut self) -> Option<Out> {
         let w = self.waiting.as_mut()?;
-        let out = if w.id == report::POINTER {
+        let out = if Self::is_place(w.id) {
             let r = pointer_report(w.buttons, w.x.clamp(0, 0x7FFF) as u16, w.y.clamp(0, 0x7FFF) as u16, w.wheel, w.pan);
             let (wheel, pan) = (w.wheel.clamp(-127, 127), w.pan.clamp(-127, 127));
             (w.wheel, w.pan) = (w.wheel - wheel, w.pan - pan);
@@ -874,7 +930,7 @@ impl Motion {
             (w.host, w.id, r)
         };
         // A position is sent once; a move keeps waiting while some of it is left.
-        if w.id == report::POINTER && w.wheel == 0 && w.pan == 0
+        if Self::is_place(w.id) && w.wheel == 0 && w.pan == 0
             || w.id == report::MOUSE && w.x == 0 && w.y == 0 && w.wheel == 0 && w.pan == 0
         {
             self.waiting = None;
@@ -949,6 +1005,11 @@ mod tests {
             Some((2, report::MOUSE, mouse_report(0, -50, 0, 0, 0)))
         );
         assert_eq!(m.take(), Some((2, report::POINTER, pointer_report(1, 32000, 500, 0, 0))));
+        // The one with buttons likewise.
+        m.add(2, report::OWN_POINTER, &pointer_report(1, 32000, 500, 0, 0));
+        assert_eq!(m.add(2, report::OWN_POINTER, &pointer_report(1, 7, 8, 0, 0)), None);
+        assert_eq!(m.take(), Some((2, report::OWN_POINTER, pointer_report(1, 7, 8, 0, 0))));
+        assert_eq!(m.take(), None);
     }
 
     fn roundtrip(m: BtMsg) {
@@ -1006,6 +1067,7 @@ mod tests {
         roundtrip(BtMsg::Policy { host: 4, policy: Policy::ConnectWhenSelected });
         roundtrip(BtMsg::Policy { host: 2, policy: Policy::StayFast });
         roundtrip(BtMsg::RequestState);
+        roundtrip(BtMsg::Settle { host: 3 });
         roundtrip(BtMsg::EnterRom);
         roundtrip(BtMsg::Host(HostState {
             host: 1,
@@ -1014,8 +1076,16 @@ mod tests {
             latency: 0,
             addr: [1, 2, 3, 4, 5, 6, 7],
             rssi: -60,
-            reports: reports::KNOWN | reports::KEYBOARD,
+            reports: reports::KNOWN | reports::KEYBOARD | reports::OWN_POINTER,
         }));
+        // A module before 0.1.93 leaves the last byte out, and 0.1.93 says 1 for a Mac: neither is the pointer.
+        let mut m = [0; MAX_MSG];
+        let h = HostState { host: 2, reports: reports::KNOWN | reports::ALL, ..Default::default() };
+        let n = BtMsg::Host(h).encode(&mut m).unwrap();
+        assert_eq!(BtMsg::decode(&m[..n - 1]), Ok(BtMsg::Host(h)));
+        m[n - 1] = 1;
+        let Ok(BtMsg::Host(old)) = BtMsg::decode(&m[..n]) else { panic!() };
+        assert!(!old.own_pointer() && old.takes(reports::POINTER) && !HostState::default().own_pointer());
         roundtrip(BtMsg::Event { kind: EventKind::PairFailed, host: 2, value: 5 });
         roundtrip(BtMsg::Event { kind: EventKind::SettingsHeld, host: 3, value: 0 });
         roundtrip(BtMsg::Event { kind: EventKind::DevicePasskey, host: 0, value: 123456 });
@@ -1089,7 +1159,7 @@ mod tests {
             &[report::KEYBOARD, report::MOUSE, report::CONSUMER, report::POINTER, report::GAMEPAD]
         );
         assert!(report::MAP.len() <= 512, "a GATT attribute holds at most 512 bytes");
-        assert_eq!(report::MAP.len(), 305, "the length software.md §4.13 gives");
+        assert_eq!(report::MAP.len(), 307, "the length software.md §4.13 gives");
     }
 
     #[test]

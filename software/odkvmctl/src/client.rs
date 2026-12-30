@@ -440,6 +440,11 @@ impl Snapshot {
         self.status.asking_pc()
     }
 
+    /// The host this computer is to the KVM, over USB (a PC) or over the module (a wireless host), if it says.
+    pub fn this_host(&self) -> Option<Host> {
+        self.status.asking
+    }
+
     /// The wireless host slot (1–4) this computer is to the KVM, when it reaches it over the module.
     pub fn this_host_slot(&self) -> Option<u8> {
         self.status.asking_bt()
