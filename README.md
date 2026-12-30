@@ -32,8 +32,8 @@ Keyboards without their own remapping can be remapped on the KVM with the Vial a
   but Aux 1, which has no passthrough, and an optional ESP32-MINI-1 Bluetooth module.
 - **Wireless** (with the module): up to four more hosts (laptops, tablets, phones) use the KVM's keyboard and mouse
   over Bluetooth, and up to four Bluetooth keyboards, mice and gamepads work like devices on the front ports.
-- **DAC Share**: the PCs share one USB sound card (DAC) on Aux 1. It plays the sound of all
-  four at once, and its microphone goes to one PC at a time.
+- **DAC Share**: the PCs share one USB sound card (DAC) on Aux 1. It plays the sound of all four at once, and its
+  microphone goes to one PC at a time. Only for PCs connected by USB: Bluetooth hosts can't use it.
 
 **Status (2026-12-26):** hardware 0.21.0, described here, was ordered on 2026-12-14; nothing of it has run on a board
 yet. The one board built so far is a 0.12.0 (two PCs, a PWR/SERVICE port, three front ports, no Bluetooth module). The
@@ -194,6 +194,10 @@ Windows needs no drivers.
   `odkvmctl config set mic-route active` gives it to the PC that has the keyboard, `pc1` to `pc4` to one PC for good; it
   takes one of the 3 endpoints above. Playing works, tried with two PCs; the microphone is not tried on hardware yet.
 
+  **Bluetooth hosts can't use DAC Share:** the KVM carries no sound over Bluetooth, neither from laptops, tablets and
+  phones paired with it nor to Bluetooth headphones. A paired host keeps playing on its own output; to share the DAC,
+  connect it to a rear port by USB.
+
   After swapping the device on a passthrough port, run `odkvmctl port <port> redetect`.
 - **Where a device's input goes** (`odkvmctl port <port> route follow|pc1-pc4|host1-host4`, also per profile): by
   default every device follows the active PC or Bluetooth host. Pinned, it types into its host whichever is active:
@@ -202,7 +206,8 @@ Windows needs no drivers.
   host's. A device in passthrough can be pinned to PC1 or PC2 only, and follows the active PC only between those two.
 - **Bluetooth hosts** (with the module): `odkvmctl wireless pair`, or the GUI's Wireless page, makes the KVM
   discoverable for 60 s; pair it on the laptop, tablet or phone. Up to four pair, and each is then switched to like a
-  PC. They get the KVM's own keyboard and mouse only: no mirrored devices and no passthrough.
+  PC. They get the KVM's own keyboard and mouse only: no mirrored devices, no passthrough, and no
+  sound (DAC Share is for the PCs on USB).
 - **Bluetooth devices** (with the module): up to four Bluetooth keyboards, mice and gamepads pair with the KVM
   (`odkvmctl device scan`, `odkvmctl device pair 1`, or the GUI's Wireless page: *Look for devices*, *Pair*; a
   keyboard that asks for it gets six digits to type on it). Each is then a device like a front port's, with its mode
