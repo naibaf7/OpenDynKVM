@@ -1691,7 +1691,7 @@ pub async fn restore(
 /// device's mode (mirrored or not), also through the active profile. A restore that went on over the old handle lost
 /// every setting after the first of these (2026-12-21: hotkeys, layouts, screen hop's resistance and corner).
 fn reenumerates(name: &str) -> bool {
-    matches!(name, "abs-pointer" | "gamepad" | "polling" | "vial" | "profile")
+    matches!(name, "abs-pointer" | "abs-separate" | "gamepad" | "polling" | "vial" | "profile")
         || name.starts_with("mode-")
         || name.strip_prefix("profile").is_some_and(|rest| rest.ends_with("-modes"))
 }
@@ -2156,7 +2156,7 @@ mod tests {
                     return Err("No such device (os error 19)".into());
                 }
                 if let Ok((_, Request::SetConfig(v))) = Request::decode(r) {
-                    self.going |= matches!(v, ConfigValue::Gamepad(_) | ConfigValue::AbsPointer(_));
+                    self.going |= matches!(v, ConfigValue::Gamepad(_) | ConfigValue::AbsPointer(_) | ConfigValue::AbsSeparate(_));
                 }
                 self.sim.write(r)
             }

@@ -92,9 +92,10 @@ tray-icon = "0.26"
 bluest = "0.6.9"
 futures-lite = "2.6"
 
-# macOS: IOHIDManager through hidapi's own C backend (built with the system's SDK on a Mac).
+# macOS: IOHIDManager through hidapi's own C backend (built with the system's SDK on a Mac). Shared: by default hidapi
+# seizes a device there, and the window, its cursor placer and `odkvmctl` each open the control interface.
 [target.'cfg(not(any(windows, target_os = "linux", target_arch = "wasm32")))'.dependencies]
-hidapi = "2.6.7"
+hidapi = { version = "2.6.7", features = ["macos-shared-device"] }
 
 [dev-dependencies]
 # Checks that every translation has the English file's messages, with the same arguments.

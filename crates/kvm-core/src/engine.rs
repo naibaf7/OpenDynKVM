@@ -369,6 +369,8 @@ struct PortSlot {
     reports: u32,
     rate_hz: u16,
     faults: u16,
+    /// Its device's endpoints without a slot of the USB host.
+    no_slot: u8,
 }
 
 kvm_proto::placed! {
@@ -383,6 +385,7 @@ kvm_proto::placed! {
         reports: 0,
         rate_hz: 0,
         faults: 0,
+        no_slot: 0,
     }
 }
 
@@ -872,6 +875,7 @@ impl Engine {
         };
         p.report_rate_hz = s.rate_hz;
         p.faults = s.faults;
+        p.no_slot = if s.state == PortState::Hosted { s.no_slot } else { 0 };
         if let Some(d) = &s.dev {
             p.vid = d.summary.vid;
             p.pid = d.summary.pid;
@@ -956,6 +960,7 @@ impl Engine {
             bt_module: self.bt_module,
             hop: self.hop_state(),
             pointer: self.hop.position_on(self.config.layout(), self.active_host()),
+            pointer_shared: self.pointer_shared(),
             bt_devices_bonded: if self.bt.present { self.wireless.mask(|w| w.state.bonded()) } else { 0 },
             bt_devices_ready: if self.bt.present { self.wireless.mask(|w| w.live()) } else { 0 },
             bt_scan: self.wireless.scan_seconds(self.now),
@@ -1487,7 +1492,20 @@ impl Engine {
             vial: self.config.vial == VialMode::On,
             sound: self.config.sound_card,
             mic: self.config.mic_route != MicRoute::Off,
+            pointer: self.config.abs_pointer
+                && self.config.abs_separate
+                && presentation::pointer_ep(
+                    self.config.vial == VialMode::On,
+                    self.config.gamepad == GamepadOut::XInput,
+                    self.config.mic_route != MicRoute::Off,
+                )
+                .is_some(),
         }
+    }
+
+    /// The absolute pointer should be on an interface of its own, but shares the mouse's: no endpoint was left.
+    fn pointer_shared(&self) -> bool {
+        self.config.abs_separate && self.presentation.mouse_abs && self.presentation.pointer.is_none()
     }
 
     /// Whether the mirrors take EP1–EP3 IN in place of the KVM's own keyboard, mouse and media interfaces.
@@ -1563,7 +1581,12 @@ impl Engine {
             VialMode::Off => false,
             VialMode::On => true,
             // Mirrors come first; Vial takes an IN endpoint only while one is spare.
-            VialMode::Auto => mirrors.len() < Budget::room(wide, self.extras()).free_in as usize,
+            VialMode::Auto => {
+                let extras = self.extras();
+                // The absolute pointer's own interface comes first too: what the XInput gamepad takes isn't spare.
+                let gamepad = extras.pointer && self.config.gamepad == GamepadOut::XInput;
+                mirrors.len() + (gamepad as usize) < Budget::room(wide, extras).free_in as usize
+            }
         };
         let with_magic = |out: &mut dyn core::fmt::Write, base: &str| {
             let _ = out.write_str(base);
@@ -1577,7 +1600,7 @@ impl Engine {
             with_magic(&mut id_serial, id.serial);
             id.serial = &id_serial;
         }
-        let params = Params {
+        let mut params = Params {
             polling: self.config.polling,
             serial: &kvm_serial,
             mirrors: &mirrors,
@@ -1585,13 +1608,26 @@ impl Engine {
             vial,
             normalized: !wide,
             mouse_abs: self.config.abs_pointer,
+            abs_separate: self.config.abs_separate,
             gamepad: self.config.gamepad,
             sound: self.config.sound_card,
             mic: self.config.mic_route != MicRoute::Off,
         };
-        // If the mirrors don't fit, the PC still gets the KVM's own interfaces.
+        // If the mirrors don't fit, the absolute pointer goes back onto the mouse interface; if they still don't, the PC
+        // gets the KVM's own interfaces.
+        let abs_separate = params.abs_separate;
         presentation::build(&params, buf)
-            .or_else(|_| presentation::build(&Params { mirrors: &[], identity: None, normalized: true, ..params }, buf))
+            .or_else(|e| {
+                if !abs_separate {
+                    return Err(e);
+                }
+                params.abs_separate = false;
+                presentation::build(&params, buf)
+            })
+            .or_else(|_| {
+                let own = Params { mirrors: &[], identity: None, normalized: true, abs_separate, ..params };
+                presentation::build(&own, buf)
+            })
             .ok()
     }
 
@@ -1982,6 +2018,15 @@ impl Engine {
         self.event(Event::PortChanged(port));
     }
 
+    /// `port`'s device is being read, but this many of its endpoints got no slot of the USB host.
+    pub fn port_slots(&mut self, port: Port, no_slot: u8) {
+        let s = &mut self.ports[port.index()];
+        if s.no_slot != no_slot {
+            s.no_slot = no_slot;
+            self.event(Event::PortChanged(port));
+        }
+    }
+
     /// Plugs `port` into Hub-0 anew, to probe its device again (re-detect, back from passthrough).
     fn reprobe(&mut self, port: Port) {
         let s = &mut self.ports[port.index()];
@@ -2002,6 +2047,7 @@ impl Engine {
         s.probe_until = None;
         s.reports = 0;
         s.rate_hz = 0;
+        s.no_slot = 0;
         if link_box {
             // A switch box on an A-to-C cable: the KVM masters its chain over its HID interface.
             s.state = PortState::LinkBox;
@@ -3811,7 +3857,14 @@ impl Engine {
             add(id::PHY_SWAP, Grade::Info, b.phy_swap as i32 | (b.phy_swap_found as i32) << 1);
             add(id::HUB0_ERRORS, Grade::Info, b.hub0_errors.min(i32::MAX as u32) as i32);
             add(id::ENUM_FAILS, Grade::Info, b.enum_fails.min(i32::MAX as u32) as i32);
+            let lacking = core::array::from_fn(|i| Port::from_index(i).map_or(0, |p| self.port_info(p).no_slot));
+            let grade = if lacking == [0; PORTS] { Grade::Info } else { Grade::Warn };
+            add(id::FRONT_SLOTS, grade, cdiag::slots(b.front_slots.0, b.front_slots.1, lacking));
         }
+        let (ins, outs) = self.presentation.endpoints_used();
+        let grade = if self.pointer_shared() { Grade::Warn } else { Grade::Info };
+        add(id::PC_IN, grade, cdiag::slots(ins, presentation::LAST_EP, [0; PORTS]));
+        add(id::PC_OUT, Grade::Info, cdiag::slots(outs, presentation::LAST_EP, [0; PORTS]));
         for p in Port::ALL.iter().filter(|p| self.has_port(**p)) {
             add(id::PORT_SPEED[p.index()], Grade::Info, self.port_info(*p).speed as i32);
         }
@@ -4231,10 +4284,13 @@ impl Engine {
         match v {
             ConfigValue::Hotkey(..) | ConfigValue::DoubleTapMs(_) => self.hotkeys.configure(&self.config),
             ConfigValue::BtPolicy(i, policy) => self.emit(Output::Bt(BtOut::Policy { host: i + 1, policy })),
-            // The mouse interface changes: the PCs enumerate the KVM again.
-            ConfigValue::PcPolling(_) | ConfigValue::AbsPointer(_) => self.rebuild_presentation(),
+            ConfigValue::PcPolling(_) => self.rebuild_presentation(),
             // (Another PC for the microphone changes nothing here.)
-            ConfigValue::Vial(_) | ConfigValue::SoundCard(_) | ConfigValue::MicRoute(_) => {
+            ConfigValue::Vial(_)
+            | ConfigValue::SoundCard(_)
+            | ConfigValue::MicRoute(_)
+            | ConfigValue::AbsPointer(_)
+            | ConfigValue::AbsSeparate(_) => {
                 // The endpoint budget changed: every port is decided again, then the interfaces are rebuilt.
                 self.redecide([false; PORTS]);
                 self.rebuild_presentation();
@@ -7361,6 +7417,63 @@ mod tests {
         assert_eq!(out.len(), i + 2, "the crossing is the last motion's reports");
         e.device_report(Port::Mouse, 1, &[0x00, 0, 0], T0 + 20);
         assert_eq!(reports(&drain(&mut e)), [(Pc::Pc1, 0x82, abs(0, [32101, 16399]))]);
+    }
+
+    #[test]
+    fn with_a_separate_absolute_pointer_a_mac_without_screens_gets_plain_clicks() {
+        let mut e = hopping();
+        e.set_config(ConfigValue::AbsSeparate(true), Origin::Software).unwrap();
+        assert!(drain(&mut e).contains(&Output::DescriptorSetChanged));
+        assert_eq!(e.presentation().pointer.map(|f| f.ep_in), Some(0x87));
+        // PC1's cursor is placed on the pointer's own endpoint, its clicks with it.
+        e.device_report(Port::Mouse, 1, &[0x01, 100, 0], T0 + 1);
+        assert_eq!(reports(&drain(&mut e)), [(Pc::Pc1, 0x87, abs(1, [18100, 16399]))]);
+        e.device_report(Port::Mouse, 1, &[0x00, 0, 0], T0 + 2);
+        assert_eq!(reports(&drain(&mut e)), [(Pc::Pc1, 0x87, abs(0, [18100, 16399]))]);
+        // Without an arrangement: the mouse interface's plain reports, no report ID, and nothing on the other.
+        e.set_config(ConfigValue::ProfileArrangement(0, None), Origin::Software).unwrap();
+        drain(&mut e);
+        e.device_report(Port::Mouse, 1, &[0x01, 5, 0], T0 + 3);
+        let m = MouseInput { buttons: 1, x: 5, ..Default::default() };
+        assert_eq!(reports(&drain(&mut e)), [(Pc::Pc1, 0x82, normalized::mouse_report(&m, false, false).to_vec())]);
+        // Vial in Auto takes the next endpoint, and gives way when the gamepad and the microphone have the rest.
+        e.set_config(ConfigValue::Vial(VialMode::Auto), Origin::Software).unwrap();
+        let eps = |e: &Engine| (e.presentation().vial.map(|f| f.ep_in), e.presentation().pointer.map(|f| f.ep_in));
+        assert_eq!(eps(&e), (Some(0x87), Some(0x86)));
+        e.set_config(ConfigValue::Gamepad(GamepadOut::XInput), Origin::Software).unwrap();
+        e.set_config(ConfigValue::MicRoute(MicRoute::Active), Origin::Software).unwrap();
+        assert_eq!(eps(&e), (None, Some(0x87)));
+        // Vial on: none is left, and the pointer is back on the mouse interface.
+        e.set_config(ConfigValue::Vial(VialMode::On), Origin::Software).unwrap();
+        assert_eq!(eps(&e), (Some(0x87), None));
+        assert!(e.presentation().mouse_abs);
+        // The hosts and the diagnostics say so, until one is free again.
+        let pc_in = |e: &mut Engine| diag(e).0.into_iter().find(|i| i.id == id::PC_IN).unwrap();
+        assert!(e.status(None).pointer_shared);
+        assert_eq!(pc_in(&mut e), Item::new(id::PC_IN, Grade::Warn, cdiag::slots(7, 7, [0; PORTS])));
+        e.set_config(ConfigValue::MicRoute(MicRoute::Off), Origin::Software).unwrap();
+        assert!(!e.status(None).pointer_shared);
+        assert_eq!(pc_in(&mut e).grade, Grade::Info);
+    }
+
+    #[test]
+    fn a_device_without_slots_shows_on_its_port_and_in_the_diagnostics() {
+        let mut e = engine();
+        e.set_board_diag(BoardDiag { front_slots: (15, 15), ..BoardDiag::TYPICAL });
+        e.port_attached(Port::Mouse, &keyboard_and_mouse());
+        drain(&mut e);
+        let front = |e: &mut Engine| diag(e).0.into_iter().find(|i| i.id == id::FRONT_SLOTS).unwrap();
+        e.port_slots(Port::Mouse, 0);
+        assert!(events_to(&drain(&mut e), Pc::Pc1).is_empty(), "nothing changed");
+        assert_eq!(front(&mut e).grade, Grade::Info);
+        e.port_slots(Port::Mouse, 1);
+        assert!(events_to(&drain(&mut e), Pc::Pc1).contains(&Event::PortChanged(Port::Mouse)));
+        assert_eq!(e.port_info(Port::Mouse).no_slot, 1);
+        assert_eq!(front(&mut e), Item::new(id::FRONT_SLOTS, Grade::Warn, cdiag::slots(15, 15, [0, 1, 0, 0])));
+        // Gone with the device.
+        e.port_detached(Port::Mouse);
+        assert_eq!(e.port_info(Port::Mouse).no_slot, 0);
+        assert_eq!(front(&mut e).grade, Grade::Info);
     }
 
     #[test]

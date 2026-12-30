@@ -780,6 +780,8 @@ fn info_plist() -> String {
          \t<key>LSMinimumSystemVersion</key>\n\t<string>11.0</string>\n\
          \t<key>LSApplicationCategoryType</key>\n\t<string>public.app-category.utilities</string>\n\
          \t<key>NSHighResolutionCapable</key>\n\t<true/>\n\
+         \t<key>NSBluetoothAlwaysUsageDescription</key>\n\
+         \t<string>OpenDynKVM uses Bluetooth to reach a KVM that this Mac is connected to wirelessly.</string>\n\
          </dict>\n</plist>\n"
     )
 }
@@ -814,6 +816,8 @@ mod tests {
             "<key>CFBundleIconFile</key>\n\t<string>AppIcon</string>",
             &format!("<key>CFBundleIdentifier</key>\n\t<string>{}</string>", odkvmctl::autostart::BUNDLE_ID),
             &format!("<key>CFBundleShortVersionString</key>\n\t<string>{VERSION}</string>"),
+            // Without it macOS ends the app at its first use of CoreBluetooth (`odkvmctl::ble`).
+            "<key>NSBluetoothAlwaysUsageDescription</key>\n\t<string>OpenDynKVM uses Bluetooth",
         ] {
             assert!(p.contains(want), "{want} in {p}");
         }

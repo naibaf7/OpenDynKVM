@@ -580,6 +580,11 @@ impl<'d> UsbHostAllocator<'d> for Alloc {
     }
 }
 
+/// Interrupt slots in use, and how many there are (the diagnostics).
+pub fn slots() -> (u8, u8) {
+    (SLOTS_USED.load(Ordering::Relaxed).count_ones() as u8, SLOTS as u8)
+}
+
 fn alloc_slot() -> Option<usize> {
     critical_section::with(|_| {
         let used = SLOTS_USED.load(Ordering::Relaxed);

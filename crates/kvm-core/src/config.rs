@@ -92,6 +92,8 @@ pub struct Config {
     pub bt_control: [bool; BT_HOSTS],
     /// The KVM's mouse interface also has an absolute pointer (screen hop needs it).
     pub abs_pointer: bool,
+    /// It is on a USB interface of its own (for Macs).
+    pub abs_separate: bool,
     pub sound_card: bool,
     pub sound_master: SoundVolume,
     pub sound_volumes: [SoundVolume; PCS],
@@ -237,6 +239,7 @@ impl Config {
         bt_control: [false; BT_HOSTS],
         // Opt-in: it changes the KVM's mouse interface, so both PCs reconnect it once.
         abs_pointer: false,
+        abs_separate: false,
         sound_card: false,
         sound_master: SoundVolume::HALF,
         sound_volumes: [SoundVolume::FULL; PCS],
@@ -387,6 +390,7 @@ impl Config {
                 ConfigValue::BtControl(i as u8, self.bt_control[i as usize])
             }
             key::ABS_POINTER => ConfigValue::AbsPointer(self.abs_pointer),
+            key::ABS_SEPARATE => ConfigValue::AbsSeparate(self.abs_separate),
             key::SOUND_CARD => ConfigValue::SoundCard(self.sound_card),
             key::SOUND_MASTER => ConfigValue::SoundMaster(self.sound_master),
             key::MIC_ROUTE => ConfigValue::MicRoute(self.mic_route),
@@ -573,6 +577,7 @@ impl Config {
             ConfigValue::BtPolicy(i, p) => self.bt_policies[i as usize] = p,
             ConfigValue::BtControl(i, on) => self.bt_control[i as usize] = on,
             ConfigValue::AbsPointer(b) => self.abs_pointer = b,
+            ConfigValue::AbsSeparate(b) => self.abs_separate = b,
             ConfigValue::SoundCard(b) => self.sound_card = b,
             ConfigValue::SoundMaster(v) => self.sound_master = v,
             ConfigValue::MicRoute(r) => self.mic_route = r,
@@ -753,6 +758,7 @@ mod tests {
         }
         // Screen hop, with every host's settings changed and every screen slot of every arrangement used.
         c.set(ConfigValue::AbsPointer(true), Origin::Software).unwrap();
+        c.set(ConfigValue::AbsSeparate(true), Origin::Software).unwrap();
         c.set(ConfigValue::SoundCard(true), Origin::Software).unwrap();
         c.set(ConfigValue::MicRoute(MicRoute::Active), Origin::Software).unwrap();
         c.set(ConfigValue::MicVolume(SoundVolume::HALF), Origin::Software).unwrap();

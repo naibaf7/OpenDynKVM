@@ -41,6 +41,8 @@ pub struct BoardDiag {
     pub hub0_errors: u32,
     /// Front-port enumerations or probes that failed, since start.
     pub enum_fails: u32,
+    /// Interrupt slots (channels) of the USB host in use, and how many there are.
+    pub front_slots: (u8, u8),
     /// The module as a board on a front port, since start (all 0 until one was seen).
     pub board: BoardModule,
 }
@@ -111,6 +113,7 @@ impl BoardDiag {
         fw_updates: FwUpdates::PartitionA as i32,
         hub0_errors: 0,
         enum_fails: 0,
+        front_slots: (6, 15),
         board: BoardModule {
             sessions: 0,
             steps: 0,

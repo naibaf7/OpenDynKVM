@@ -239,6 +239,9 @@ diag-pc-resets = { $pc } bus resets
 diag-link-errors = AT32F405 #{ $n } SPI errors
 diag-hub0-errors = Hub-0 changes not handled
 diag-enum-fails = Front-port enumerations failed
+diag-pc-endpoints = PC-side endpoints in use, { $dir }
+diag-front-slots = Front-side USB slots in use
+diag-slots-lacking = { $port }: { $count } missing
 diag-vbus = { $port } VBUS
 diag-cc = { $port } CC
 diag-at-3v3 = 3.3 V at AT32F405 #{ $n }
@@ -298,6 +301,8 @@ diag-help-pc-link = Red when the PC-side chip doesn't answer; orange while the P
 diag-help-link-errors = Failed exchanges with the PC-side chip since start, once it has answered for the first time.
 diag-help-hub0-errors = Port changes Hub-0 reported that the KVM's USB host doesn't handle, cleared so they don't hide the other ports. A few at most; more is worth a bug report.
 diag-help-enum-fails = Devices on the front ports the KVM couldn't read, each tried again a few times by switching the port off and on. Unplugging a device while it is read counts too.
+diag-help-pc-endpoints = What every PC sees of the KVM, at most 7 each way. Its own keyboard, mouse, media and control interfaces take 4 IN and 1 OUT; mirrored devices, Vial, the XInput gamepad, sound and a separate absolute pointer share the rest. Orange: the absolute pointer found none free and shares the mouse interface.
+diag-help-front-slots = The KVM polls each input of the front devices in a slot of its own, and its internal hub in one. Orange: a device got too few, so part of it doesn't work.
 diag-help-vbus = Good 4.75–5.50 V; orange 4.40–4.75 V (sagging) or up to 5.70 V; red beyond. No colour under 0.8 V: nothing supplies it.
 diag-help-cc = Red above 2.3 V (5 V on CC: cable or contact). Orange below 0.2 V with 5 V there: a cable without Rp.
 diag-help-3v3 = Good 3.135–3.465 V (±5 %), against a ±3.3 % reference; orange to 3.0 / 3.6 V.
@@ -591,6 +596,7 @@ over-current-faults = { $count ->
     [one] { $count } over-current fault
    *[other] { $count } over-current faults
 }
+port-no-slot = { $count } of its USB endpoints got no slot on the KVM: part of the device doesn't work
 profiles = Profiles
 profiles-note = Each profile sets every device's mode and where its input goes: to the active host, or pinned to one whichever is active. E.g. emulated devices for work and passthrough for games. A long press on the KVM's key selects the next one (Keyboard page); the active one is in bold.
 make-active = Make active
@@ -1316,6 +1322,9 @@ hop-in-profiles = Arrangement in each profile
 hop-profile-active = { $name } (active)
 hop-absolute-pointer = Absolute pointer on the KVM's mouse
 hop-absolute-pointer-note = { -hop } needs it. Turning it on or off makes both PCs reconnect the KVM's devices once.
+hop-absolute-separate = Absolute pointer as a separate mouse (for Macs)
+hop-absolute-separate-note = Turn it on if a Mac ignores clicks. It applies to every PC and takes one USB endpoint from mirrored devices and Vial. Changing it makes both PCs reconnect the KVM's devices once.
+hop-absolute-shared = No USB endpoint is free, so the absolute pointer shares the mouse interface and a Mac may ignore clicks. Free one: Vial, the XInput gamepad, the microphone or a mirrored device.
 hop-arrangement = Arrangement
 hop-arrangement-note = Drag the screens to where they stand. The pointer passes where two screens meet and jumps a gap between them; an edge with nothing beside it holds the pointer.
 hop-overlap = Some screens overlap: the pointer can't cross between them. A monitor cabled to both PCs: turn it off for { -hop(case: "lower") } on the PC that doesn't show it, and lay it on the other PC's screen.

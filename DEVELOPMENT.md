@@ -174,8 +174,8 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 |---|---|---|
 | Hardware | **0.21.0** ordered 2026-12-14 (the second prototype run, with Type B on one panel). **0.12.0** is the one board built so far (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports, or `HARDWARE_VERSION_1` / `HARDWARE_VERSION_2` for the boards to come |
 | Extension boxes (Type A and Type B) | **0.2.0**: Type B ordered 2026-12-14 on the KVM's panel, Type A not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
-| Firmware, the main chip and both AT32F405s alike | **0.1.84** | `kvm_proto::FIRMWARE_VERSION` |
-| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.84** | `version` in the root `Cargo.toml` |
+| Firmware, the main chip and both AT32F405s alike | **0.1.85** | `kvm_proto::FIRMWARE_VERSION` |
+| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.85** | `version` in the root `Cargo.toml` |
 
 - **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, made from
   0.21.0, and 2.0.0 a new design.
@@ -249,6 +249,8 @@ firmware 0.1.17 at its last check. Faults of the board itself, with their workar
 - DAC Share (0.1.84, 2026-12-30): a Sound Blaster G8 (its USB-2 port) on Aux 2, played by two PCs at once, clean while
   the mouse moves. When the G8 plays nothing although the KVM sends, its own state may be stuck: it also takes power
   from its other USB port, so only unplugging both for some seconds resets it.
+- A Mac as a PC (0.1.85, 2026-12-30, macOS on Apple silicon): the software finds the KVM and updates it; moving, clicking
+  and dragging work with the absolute pointer on an interface of its own (`abs-separate`).
 - DDC/CI reading two monitors on Linux, one over DisplayPort and one over HDMI.
 
 **Still to check:**

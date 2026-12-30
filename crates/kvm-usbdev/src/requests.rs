@@ -526,6 +526,7 @@ mod tests {
             vial: false,
             normalized: true,
             mouse_abs: false,
+            abs_separate: false,
             gamepad: kvm_proto::ctrl::GamepadOut::Off,
             sound,
             mic: sound,

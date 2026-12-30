@@ -1,5 +1,5 @@
 //! Per-PC report generation for the normalized interfaces: which endpoint, which format (boot or report protocol),
-//! wheel scaling, and which of the mouse interface's two pointers (relative, absolute) a button is held on.
+//! wheel scaling, and which of the KVM's two pointers (relative, absolute) a button is held on.
 
 use heapless::Vec;
 use kvm_hid::translate::ConsumerState;
@@ -36,7 +36,7 @@ pub struct PcOutput {
     pub rel_sent: u16,
 }
 
-/// The pointers of the mouse interface, as `PcOutput::held` indexes them.
+/// The two pointers, as `PcOutput::held` indexes them.
 const REL: usize = 0;
 const ABS: usize = 1;
 
@@ -69,7 +69,7 @@ impl PcOutput {
     pub fn mouse(&self, m: &MouseInput, p: &Presentation) -> (u8, Report) {
         let data = if self.boot_mouse {
             report(&normalized::boot_mouse_report(m))
-        } else if p.mouse_abs {
+        } else if p.mouse_abs && p.pointer.is_none() {
             report(&normalized::mouse_rel_report(m, self.wheel_hires, self.pan_hires))
         } else {
             report(&normalized::mouse_report(m, self.wheel_hires, self.pan_hires))
@@ -79,7 +79,8 @@ impl PcOutput {
 
     fn abs_mouse(&mut self, buttons: u16, at: [u16; 2], wheel: i32, pan: i32, p: &Presentation) -> (u8, Report) {
         self.abs_at = Some(at);
-        (p.mouse.ep_in, report(&normalized::mouse_abs_report(buttons, at, wheel, pan)))
+        let f = p.pointer.unwrap_or(p.mouse);
+        (f.ep_in, report(&normalized::mouse_abs_report(buttons, at, wheel, pan)))
     }
 
     /// The pointer reports for `motion` with `buttons` held, wheel and pan: on the absolute pointer for an absolute
@@ -247,6 +248,25 @@ mod tests {
         o.boot_mouse = true;
         let r = o.pointer(hop::Report::Abs([5, 5]), 4, 0, 0, false, &p);
         assert_eq!(r.as_slice(), &[(0x82, report(&[4, 0, 0]))]);
+    }
+
+    #[test]
+    fn an_absolute_pointer_on_its_own_interface_leaves_the_relative_reports_plain() {
+        let pointer = Some(Function { iface: 4, ep_in: 0x87, ep_out: 0 });
+        let p = Presentation { mouse_abs: true, pointer, ..pres() };
+        let mut o = PcOutput::default();
+        // A click without a position (no screens in the arrangement): the mouse as without an absolute pointer.
+        let r = o.pointer(hop::Report::Rel([3, 0]), 1, 0, 0, false, &p);
+        assert_eq!(r.as_slice(), &[(0x82, report(&[1, 0, 3, 0, 0, 0, 0, 0, 0, 0]))]);
+        let r = o.pointer(hop::Report::Rel([0, 0]), 0, 0, 0, false, &p);
+        assert_eq!(r.as_slice(), &[(0x82, report(&[0; normalized::MOUSE_LEN]))]);
+        // With a position, on the other interface, button included.
+        let r = o.pointer(hop::Report::Abs([100, 200]), 1, 0, 0, false, &p);
+        assert_eq!(r.as_slice(), &[(0x87, report(&[2, 1, 0, 100, 0, 200, 0, 0, 0, 0, 0]))]);
+        // Leaving the PC lets go on both.
+        let all = o.release_all(&p);
+        assert_eq!(all[2], (0x82, report(&[0; normalized::MOUSE_LEN])));
+        assert_eq!(all[3], (0x87, report(&[2, 0, 0, 100, 0, 200, 0, 0, 0, 0, 0])));
     }
 
     #[test]

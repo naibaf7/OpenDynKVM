@@ -213,6 +213,9 @@ diag-pc-resets = Bus-Resets { $pc }
 diag-link-errors = SPI-Fehler AT32F405 #{ $n }
 diag-hub0-errors = Nicht behandelte Hub-0-Änderungen
 diag-enum-fails = Fehlgeschlagene Enumerationen an den vorderen Anschlüssen
+diag-pc-endpoints = Belegte Endpunkte auf der PC-Seite, { $dir }
+diag-front-slots = Belegte USB-Plätze auf der Vorderseite
+diag-slots-lacking = { $port }: { $count } zu wenig
 diag-vbus = VBUS { $port }
 diag-cc = CC { $port }
 diag-at-3v3 = 3,3 V am AT32F405 #{ $n }
@@ -272,6 +275,8 @@ diag-help-pc-link = Rot, wenn der PC-seitige Chip nicht antwortet; orange, solan
 diag-help-link-errors = Fehlgeschlagene Austausche mit dem PC-seitigen Chip seit dem Start, sobald er zum ersten Mal geantwortet hat.
 diag-help-hub0-errors = Portänderungen, die Hub-0 meldet und der USB-Host des KVM nicht behandelt; sie werden gelöscht, damit sie die anderen Ports nicht verdecken. Höchstens ein paar; mehr ist eine Fehlermeldung wert.
 diag-help-enum-fails = Geräte an den vorderen Anschlüssen, die der KVM nicht lesen konnte, jedes einige Male neu versucht, indem der Anschluss aus- und eingeschaltet wird. Ein Gerät, das beim Lesen abgezogen wird, zählt auch.
+diag-help-pc-endpoints = Was jeder PC vom KVM sieht, höchstens 7 je Richtung. Die eigenen Schnittstellen für Tastatur, Maus, Medien und Steuerung belegen 4 IN und 1 OUT; gespiegelte Geräte, Vial, das XInput-Gamepad, Ton und ein eigener absoluter Zeiger teilen sich den Rest. Orange: Für den absoluten Zeiger war keiner frei, er teilt sich die Schnittstelle der Maus.
+diag-help-front-slots = Der KVM fragt jeden Eingang der vorderen Geräte über einen eigenen Platz ab, seinen internen Hub über einen weiteren. Orange: Ein Gerät hat zu wenige bekommen, ein Teil davon funktioniert nicht.
 diag-help-vbus = Gut 4,75–5,50 V; orange 4,40–4,75 V (zu niedrig) oder bis 5,70 V; darüber rot. Keine Farbe unter 0,8 V: nichts speist ihn.
 diag-help-cc = Rot über 2,3 V (5 V auf CC: Kabel oder Kontakt). Orange unter 0,2 V bei anliegenden 5 V: ein Kabel ohne Rp.
 diag-help-3v3 = Gut 3,135–3,465 V (±5 %), gegen eine Referenz mit ±3,3 %; orange bis 3,0 / 3,6 V.
@@ -564,6 +569,7 @@ over-current-faults = { $count ->
     [one] { $count } Überstromfehler
    *[other] { $count } Überstromfehler
 }
+port-no-slot = Für { $count } seiner USB-Endpunkte war am KVM kein Platz frei: Ein Teil des Geräts funktioniert nicht
 profiles = Profile
 profiles-note = Jedes Profil legt für jedes Gerät den Modus fest und wohin seine Eingaben gehen: zum aktiven Host oder fest an einen, welcher auch aktiv ist. Z. B. emulierte Geräte für die Arbeit und Durchreichen für Spiele. Ein langer Druck auf die Taste am KVM wählt das nächste (Seite Tastatur); das aktive ist fett.
 name = Name
@@ -1154,6 +1160,9 @@ hop-in-profiles = Anordnung in jedem Profil
 hop-profile-active = { $name } (aktiv)
 hop-absolute-pointer = Absoluter Zeiger an der Maus des KVM
 hop-absolute-pointer-note = Der { -hop } braucht ihn. Ein- oder Ausschalten lässt beide PCs die Geräte des KVM einmal neu erkennen.
+hop-absolute-separate = Absoluter Zeiger als eigene Maus (für Macs)
+hop-absolute-separate-note = Einschalten, wenn ein Mac Klicks ignoriert. Gilt für alle PCs und nimmt gespiegelten Geräten und Vial einen USB-Endpunkt. Eine Änderung lässt beide PCs die Geräte des KVM einmal neu erkennen.
+hop-absolute-shared = Kein USB-Endpunkt ist frei, deshalb teilt sich der absolute Zeiger die Schnittstelle der Maus, und ein Mac ignoriert womöglich Klicks. Einen freigeben: Vial, das XInput-Gamepad, das Mikrofon oder ein gespiegeltes Gerät.
 hop-arrangement = Anordnung
 hop-arrangement-note = Die Bildschirme dorthin ziehen, wo sie stehen. Der Zeiger wechselt, wo zwei Bildschirme aneinanderstoßen, und springt über eine Lücke dazwischen; ein Rand ohne Nachbarn hält ihn auf.
 hop-overlap = Einige Bildschirme überlappen sich: zwischen ihnen kann der Zeiger nicht wechseln. Ein Monitor an beiden PCs: auf dem PC, der ihn nicht zeigt, den { -hop } für ihn ausschalten und ihn auf den Bildschirm des anderen PCs legen.

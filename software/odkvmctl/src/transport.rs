@@ -165,14 +165,16 @@ pub fn open(f: &Found) -> Result<Box<dyn Transport>, String> {
     })
 }
 
-/// The first KVM found: over USB if this computer has one there, else over Bluetooth.
+/// The first KVM found: over USB if this computer has one there, else over Bluetooth. With neither, the error is USB's:
+/// that there is no KVM, or why the one there did not open.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_first() -> Result<Box<dyn Transport>, String> {
-    if let Ok(t) = HidTransport::open_first() {
-        return Ok(Box::new(t));
-    }
+    let usb = match HidTransport::open_first() {
+        Ok(t) => return Ok(Box::new(t)),
+        Err(e) => e,
+    };
     let found = crate::ble::find();
-    let f = found.first().ok_or_else(|| crate::fl!("no-kvm-found"))?;
+    let f = found.first().ok_or(usb)?;
     Ok(Box::new(crate::ble::BleTransport::open(f)?))
 }
 

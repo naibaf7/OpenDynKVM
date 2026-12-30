@@ -240,6 +240,8 @@ pub struct ProfileView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HopView {
     pub abs_pointer: bool,
+    /// The absolute pointer on a USB interface of its own.
+    pub abs_separate: bool,
     pub accel: Accel,
     pub speed: i8,
     pub resistance: u16,
@@ -398,6 +400,7 @@ impl Snapshot {
         let empty = ArrangementView { name: String::new(), screens: [Screen::NONE; MAX_SCREENS] };
         let mut v = HopView {
             abs_pointer: false,
+            abs_separate: false,
             accel: Accel::Precision,
             speed: 0,
             resistance: 0,
@@ -412,6 +415,7 @@ impl Snapshot {
         for c in &self.config {
             match *c {
                 ConfigValue::AbsPointer(b) => v.abs_pointer = b,
+                ConfigValue::AbsSeparate(b) => v.abs_separate = b,
                 ConfigValue::HopAccel(a) => v.accel = a,
                 ConfigValue::HopSpeed(s) => v.speed = s,
                 ConfigValue::HopResistance(r) => v.resistance = r,

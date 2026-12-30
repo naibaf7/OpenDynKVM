@@ -98,6 +98,26 @@ pub const MOUSE_ABS_DESC: &[u8] = &[
     0xC0,
     0xC0,
 ];
+/// The absolute pointer on an interface of its own (`abs-separate`, for Macs), interface 1 then being the plain
+/// [`MOUSE_DESC`]: the same reports as ID 2 of [`MOUSE_ABS_DESC`], ID included. macOS takes a button from every
+/// collection of an interface with relative motion, so beside the relative mouse the absolute pointer's "released"
+/// undid its clicks; and it moved no cursor with a Pointer collection listed first, so this one is a Mouse.
+#[rustfmt::skip]
+pub const POINTER_DESC: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,             // Generic Desktop / Mouse, Application
+    0x85, MOUSE_ABS_ID,
+    0x09, 0x01, 0xA1, 0x00,                         //   Pointer, Physical
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x10,             //     buttons 1–16
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x10, 0x75, 0x01, 0x81, 0x02,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31,             //     X, Y: 0–32767 absolute
+    0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+    0x09, 0x38,                                     //     wheel: int16 relative, in detents
+    0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x01, 0x81, 0x06,
+    0x05, 0x0C, 0x0A, 0x38, 0x02,                   //     AC Pan
+    0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x01, 0x81, 0x06,
+    0xC0,
+    0xC0,
+];
 /// Hi-res wheel units per detent when the PC has enabled the resolution multiplier.
 pub const WHEEL_MULTIPLIER: i32 = 8;
 
@@ -334,6 +354,10 @@ mod tests {
         assert!(abs.uses_report_ids);
         assert_eq!(abs.report_len(ReportType::Input, MOUSE_REL_ID), MOUSE_LEN);
         assert_eq!(abs.report_len(ReportType::Input, MOUSE_ABS_ID), MOUSE_ABS_LEN - 1);
+        // On an interface of its own it is the same report, and the only one.
+        let own = Layout::parse(POINTER_DESC).unwrap();
+        assert_eq!(own.report_len(ReportType::Input, MOUSE_ABS_ID), MOUSE_ABS_LEN - 1);
+        assert_eq!(own.report_len(ReportType::Input, MOUSE_REL_ID), 0);
         assert_eq!(abs.report_len(ReportType::Feature, MOUSE_REL_ID), 1);
         assert_eq!(
             abs.applications.as_slice(),

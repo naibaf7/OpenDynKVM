@@ -61,6 +61,11 @@ fn channels<R>(f: impl FnOnce(&mut Channels) -> R) -> R {
     })
 }
 
+/// Channels in use by devices and a sound card, and how many there are for them (the diagnostics).
+pub fn slots() -> (u8, u8) {
+    channels(|c| c.held())
+}
+
 /// A sound card's channels, back on drop: after its pipes are closed ([`iso_close`]).
 pub struct SoundChannels(u8);
 

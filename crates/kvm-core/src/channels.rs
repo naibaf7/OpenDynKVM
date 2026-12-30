@@ -29,6 +29,11 @@ impl Channels {
         self.total - 1 - self.interrupt - self.sound
     }
 
+    /// Channels held for good (interrupt endpoints and sound streams), and how many there are for that.
+    pub fn held(&self) -> (u8, u8) {
+        (self.interrupt + self.sound, self.total - 1)
+    }
+
     /// A channel for an interrupt endpoint.
     #[must_use]
     pub fn take_interrupt(&mut self) -> bool {
@@ -104,7 +109,9 @@ mod tests {
         let mut c = Channels::new(16);
         assert!(c.take_sound(3));
         assert_eq!((0..20).filter(|_| c.take_interrupt()).count(), 12);
+        assert_eq!(c.held(), (15, 15));
         c.give_sound(3);
+        assert_eq!(c.held(), (12, 15));
         assert_eq!((0..20).filter(|_| c.take_interrupt()).count(), 3);
         // One device's endpoint goes: room for playback, not for a microphone as well.
         c.give_interrupt();

@@ -498,6 +498,9 @@ impl App {
                 if p.faults > 0 {
                     lines.push((fl!("over-current-faults", count = p.faults), Tone::Ink(BAD)));
                 }
+                if p.no_slot > 0 {
+                    lines.push((fl!("port-no-slot", count = p.no_slot), Tone::Ink(WARN)));
+                }
             }
             (None, Some(n)) => {
                 let Some(i) = s.device(n) else { return lines };

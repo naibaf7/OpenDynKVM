@@ -19,11 +19,17 @@ pub const MSOS_VENDOR_CODE: u8 = 0x20;
 /// (OUT always, but for EP3, which is the sound card's ([`AUDIO_EP`]); IN only without the normalized interfaces,
 /// `Params::normalized`).
 const MIRROR_EPS: [u8; 6] = [5, 6, 7, 1, 2, 3];
-const LAST_EP: u8 = 7;
+pub const LAST_EP: u8 = 7;
 /// The Vial interface's IN endpoint when present (it has no OUT endpoint: its requests come as SET_REPORT).
 const VIAL_EP: u8 = LAST_EP;
 /// The virtual gamepad's XInput interface, when the config asks for one (hid_mapping.md §6.1): IN and OUT.
 const XINPUT_EP: u8 = 6;
+
+/// The IN endpoint of the absolute pointer's own interface (`Params::abs_separate`): the last one that Vial, the XInput
+/// gamepad and the microphone leave free. None: they have all three, and the pointer stays on the mouse interface.
+pub fn pointer_ep(vial: bool, xinput: bool, mic: bool) -> Option<u8> {
+    [(VIAL_EP, vial), (XINPUT_EP, xinput), (MIC_EP, mic)].into_iter().find(|&(_, taken)| !taken).map(|(ep, _)| ep)
+}
 
 pub mod strings {
     pub const MANUFACTURER: u8 = 1;
@@ -70,8 +76,11 @@ pub struct Presentation {
     pub control: Function,
     /// The Vial raw HID interface (software.md §4.11), when the config shows it.
     pub vial: Option<Function>,
-    /// The mouse interface has the absolute pointer ([`normalized::MOUSE_ABS_DESC`]): its reports carry report IDs.
+    /// There is an absolute pointer: on the mouse interface, whose reports then carry report IDs
+    /// ([`normalized::MOUSE_ABS_DESC`]), or on [`Presentation::pointer`].
     pub mouse_abs: bool,
+    /// The absolute pointer's own interface ([`normalized::POINTER_DESC`]); the mouse interface is the plain one then.
+    pub pointer: Option<Function>,
     /// The virtual gamepad: on the NKRO interface (`Hid`), an interface of its own (`XInput`, [`Presentation::xinput`]),
     /// or none.
     pub gamepad: GamepadOut,
@@ -93,6 +102,7 @@ pub enum Role {
     Control,
     Vial,
     XInput,
+    Pointer,
     Mirror(MirrorMap),
 }
 
@@ -106,6 +116,7 @@ impl Presentation {
             control: none,
             vial: None,
             mouse_abs: false,
+            pointer: None,
             gamepad: GamepadOut::Off,
             xinput: None,
             sound: None,
@@ -127,7 +138,20 @@ impl Presentation {
         .map(|(_, r)| r)
         .or_else(|| self.vial.filter(|v| v.iface == iface).map(|_| Role::Vial))
         .or_else(|| self.xinput.filter(|x| x.iface == iface).map(|_| Role::XInput))
+        .or_else(|| self.pointer.filter(|f| f.iface == iface).map(|_| Role::Pointer))
         .or_else(|| self.mirrors.iter().find(|m| m.f.iface == iface).map(|m| Role::Mirror(*m)))
+    }
+
+    /// How many IN and OUT endpoints are in use, of the [`LAST_EP`] there are each way.
+    pub fn endpoints_used(&self) -> (u8, u8) {
+        let own = [self.boot_keyboard, self.mouse, self.nkro, self.control];
+        let more = [self.vial, self.xinput, self.pointer].into_iter().flatten();
+        let (mut ins, mut outs) = (self.mic.is_some() as u8, self.sound.is_some() as u8);
+        for f in own.into_iter().chain(more).chain(self.mirrors.iter().map(|m| m.f)) {
+            ins += (f.ep_in != 0) as u8;
+            outs += (f.ep_out != 0) as u8;
+        }
+        (ins, outs)
     }
 
     pub fn mirror_by_out_ep(&self, ep: u8) -> Option<&MirrorMap> {
@@ -166,6 +190,9 @@ pub struct Params<'a> {
     pub normalized: bool,
     /// The mouse interface with the absolute pointer (screen hop, software.md §4.14).
     pub mouse_abs: bool,
+    /// With `mouse_abs`: the absolute pointer on an interface of its own, where an endpoint is left ([`pointer_ep`]);
+    /// mirrors then get one IN endpoint less.
+    pub abs_separate: bool,
     /// The virtual gamepad (`Hid` only with the normalized interfaces); `XInput` takes a mirror's endpoints.
     pub gamepad: GamepadOut,
     /// Add a sound card: what the PC plays on it goes to the KVM's sound output.
@@ -294,8 +321,14 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<(usize, Presentation), BuildE
     let mut pres = Presentation { identity: p.identity.as_ref().map(|i| i.port), ..Presentation::default() };
     let mut next_iface = 0u8;
     let xinput = p.gamepad == GamepadOut::XInput;
+    let own_pointer =
+        if p.mouse_abs && p.normalized && p.abs_separate { pointer_ep(p.vial, xinput, p.mic) } else { None };
     let mut ins = MIRROR_EPS.into_iter().filter(|&e| {
-        !(p.normalized && e <= 3 || p.vial && e == VIAL_EP || xinput && e == XINPUT_EP || p.mic && e == MIC_EP)
+        !(p.normalized && e <= 3
+            || p.vial && e == VIAL_EP
+            || xinput && e == XINPUT_EP
+            || p.mic && e == MIC_EP
+            || own_pointer == Some(e))
     });
     let mut outs = MIRROR_EPS.into_iter().filter(|&e| !(p.sound && e == AUDIO_EP || xinput && e == XINPUT_EP));
     let mut xinput_ifaces: Vec<u8, MAX_MIRRORS> = Vec::new();
@@ -380,7 +413,7 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<(usize, Presentation), BuildE
         }
     }
 
-    let (mouse_desc, mouse_len) = if p.mouse_abs {
+    let (mouse_desc, mouse_len) = if p.mouse_abs && own_pointer.is_none() {
         (normalized::MOUSE_ABS_DESC, normalized::MOUSE_ABS_LEN)
     } else {
         (normalized::MOUSE_DESC, normalized::MOUSE_LEN)
@@ -444,6 +477,14 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<(usize, Presentation), BuildE
         cfg.put(&endpoint(ep_out, 32, interval))?;
         pres.xinput = Some(Function { iface: n, ep_in, ep_out });
         let _ = xinput_ifaces.push(n);
+    }
+    if let Some(ep) = own_pointer {
+        let n = next_iface;
+        next_iface += 1;
+        cfg.put(&interface(n, 1, 3, 0, 0, 0))?;
+        cfg.put(&hid(normalized::POINTER_DESC.len()))?;
+        cfg.put(&endpoint(0x80 | ep, normalized::MOUSE_ABS_LEN as u16, interval))?;
+        pres.pointer = Some(Function { iface: n, ep_in: 0x80 | ep, ep_out: 0 });
     }
 
     for m in p.mirrors.iter().filter(|m| p.identity.as_ref().is_none_or(|id| id.port != m.port)) {
@@ -532,6 +573,10 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<(usize, Presentation), BuildE
         w.record(tag::HID_REPORT, v.iface, kvm_map::REPORT_DESC)?;
         w.record(tag::IFACE, v.iface, &[ifl::LOCAL_HID])?;
     }
+    if let Some(f) = pres.pointer {
+        w.record(tag::HID_REPORT, f.iface, normalized::POINTER_DESC)?;
+        w.record(tag::IFACE, f.iface, &[ifl::LOCAL_HID])?;
+    }
     if let Some(n) = pres.sound {
         w.record(tag::IFACE, n, &[ifl::AUDIO])?;
     }
@@ -592,6 +637,7 @@ mod tests {
                 vial: false,
                 normalized: true,
                 mouse_abs: false,
+                abs_separate: false,
                 gamepad: GamepadOut::Off,
                 sound: false,
                 mic: false,
@@ -640,6 +686,7 @@ mod tests {
             vial: false,
             normalized: true,
             mouse_abs: false,
+            abs_separate: false,
             gamepad: GamepadOut::Off,
             sound: false,
             mic: false,
@@ -680,6 +727,7 @@ mod tests {
             vial: true,
             normalized: true,
             mouse_abs: false,
+            abs_separate: false,
             gamepad: GamepadOut::Off,
             sound: false,
             mic: false,
@@ -717,6 +765,7 @@ mod tests {
             vial,
             normalized: false,
             mouse_abs: true,
+            abs_separate: false,
             gamepad: GamepadOut::Off,
             sound: false,
             mic: false,
@@ -752,6 +801,7 @@ mod tests {
             vial: false,
             normalized: true,
             mouse_abs,
+            abs_separate: false,
             gamepad: GamepadOut::Off,
             sound: false,
             mic: false,
@@ -771,6 +821,59 @@ mod tests {
     }
 
     #[test]
+    fn the_absolute_pointer_on_an_interface_of_its_own_leaves_the_mouse_plain() {
+        let dev = parse_config(GAMING_MOUSE_CONFIG).unwrap();
+        let m = |i| MirrorSource { port: Port::Aux1, iface: &dev.interfaces[i], report_desc: RD };
+        let two = [m(0), m(1)];
+        let params = |mirrors, vial, gamepad, mic| Params {
+            polling: Polling::Us125,
+            serial: "KVM0001",
+            mirrors,
+            identity: None,
+            vial,
+            normalized: true,
+            mouse_abs: true,
+            abs_separate: true,
+            gamepad,
+            sound: false,
+            mic,
+        };
+        let mut out = [0u8; 4096];
+        let (n, pres) = build(&params(&two, false, GamepadOut::Off, false), &mut out).unwrap();
+        let f = Function { iface: 4, ep_in: 0x87, ep_out: 0 };
+        assert!(pres.mouse_abs);
+        assert_eq!(pres.pointer, Some(f));
+        assert_eq!(pres.role_of_iface(4), Some(Role::Pointer));
+        let set = DescSet::parse(&out[..n]).unwrap();
+        // Interface 1 is the mouse the KVM has without an absolute pointer.
+        assert_eq!(set.find(tag::HID_REPORT, 1), Some(normalized::MOUSE_DESC));
+        assert_eq!(set.iface_flags(1), ifl::LOCAL_HID | ifl::BOOT_MOUSE);
+        assert_eq!(set.find(tag::HID_REPORT, 4), Some(normalized::POINTER_DESC));
+        assert_eq!(set.iface_flags(4), ifl::LOCAL_HID);
+        let cfg = parse_config(set.config().unwrap()).unwrap();
+        assert_eq!(cfg.interfaces[1].in_ep().unwrap().max_packet as usize, normalized::MOUSE_LEN);
+        let ep = cfg.interfaces[4].in_ep().unwrap();
+        assert_eq!((ep.address, ep.max_packet as usize), (0x87, normalized::MOUSE_ABS_LEN));
+        // The mirrors get the other two.
+        let eps: std::vec::Vec<_> = pres.mirrors.iter().map(|m| m.f.ep_in).collect();
+        assert_eq!(eps, [0x85, 0x86]);
+        assert_eq!(pres.endpoints_used(), (7, 2));
+        // It takes the last endpoint the others leave, and shares the mouse interface when they leave none.
+        let ep = |vial, gamepad, mic| {
+            let (_, p) = build(&params(&[], vial, gamepad, mic), &mut [0u8; 4096]).unwrap();
+            assert!(p.mouse_abs);
+            p.pointer.map(|f| f.ep_in)
+        };
+        assert_eq!(ep(true, GamepadOut::Off, false), Some(0x86));
+        assert_eq!(ep(true, GamepadOut::XInput, false), Some(0x85));
+        assert_eq!(ep(false, GamepadOut::XInput, true), Some(0x87));
+        assert_eq!(ep(true, GamepadOut::XInput, true), None);
+        // No absolute pointer, no interface for it.
+        let off = Params { mouse_abs: false, ..params(&[], false, GamepadOut::Off, false) };
+        assert_eq!(build(&off, &mut [0u8; 4096]).unwrap().1.pointer, None);
+    }
+
+    #[test]
     fn the_sound_card_comes_after_the_rest_and_changes_nothing_else() {
         let mouse = parse_config(GAMING_MOUSE_CONFIG).unwrap();
         let mirrors = [MirrorSource { port: Port::Mouse, iface: &mouse.interfaces[1], report_desc: RD }];
@@ -782,6 +885,7 @@ mod tests {
             vial: true,
             normalized: true,
             mouse_abs: false,
+            abs_separate: false,
             gamepad: GamepadOut::Off,
             sound,
             mic: false,
@@ -824,6 +928,7 @@ mod tests {
                 vial: false,
                 normalized: false,
                 mouse_abs: false,
+                abs_separate: false,
                 gamepad: GamepadOut::Off,
                 sound,
                 mic,
@@ -871,6 +976,7 @@ mod tests {
                 vial: false,
                 normalized: true,
                 mouse_abs: false,
+                abs_separate: false,
                 gamepad: GamepadOut::Off,
                 sound: false,
                 mic: false,

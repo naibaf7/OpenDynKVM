@@ -584,6 +584,9 @@ fn print_port(s: &Snapshot, p: Port) {
             print!(", {}", fl!("over-current-faults", count = i.faults));
         }
         println!();
+        if i.no_slot > 0 {
+            println!("            {}", fl!("port-no-slot", count = i.no_slot));
+        }
     }
 }
 
@@ -652,6 +655,9 @@ fn print_status(c: &Client, s: &Snapshot) {
     }
     println!("{}", fl!("cli-power", power = power));
     println!("{}", fl!("hop-line", state = names::hop_state(st.hop)));
+    if st.pointer_shared {
+        println!("{}", fl!("hop-absolute-shared"));
+    }
     println!("{}", fl!("cli-selftest", result = names::selftest(st.selftest)));
     if st.selftest & (selftest::AT32_GAVE_UP1 | selftest::AT32_GAVE_UP2) != 0 {
         println!("  {}", fl!("cli-try-again", command = "odkvmctl reboot at32-retry"));
@@ -704,6 +710,9 @@ fn find_arrangement(which: &str, hop: &HopView) -> Result<u8> {
 fn print_screens(s: &Snapshot, only: Option<u8>) {
     let hop = s.hop();
     println!("{}", fl!("hop-line", state = names::hop_state(s.status.hop)));
+    if s.status.pointer_shared {
+        println!("{}", fl!("hop-absolute-shared"));
+    }
     let profiles: Vec<ProfileView> =
         s.profiles().map(|(_, count, list)| list.into_iter().take(count as usize).collect()).unwrap_or_default();
     for (a, arr) in hop.arrangements.iter().enumerate() {

@@ -10,7 +10,7 @@ use embassy_time::Timer;
 use kvm_core::diag::BoardDiag;
 use kvm_proto::ctrl::Speed;
 
-use crate::{bt, chip, host, kvm, module, power, update};
+use crate::{bt, chip, host, kvm, module, power, update, usbh};
 
 /// Tenths of a °C; `i16::MIN` until the first reading.
 pub static TEMP_DC: AtomicI16 = AtomicI16::new(i16::MIN);
@@ -42,6 +42,7 @@ pub async fn run() -> ! {
             fw_updates: update::FOUND.load(Ordering::Relaxed),
             hub0_errors: host::HUB0_ERRORS.load(Ordering::Relaxed),
             enum_fails: host::ENUM_FAILS.load(Ordering::Relaxed),
+            front_slots: usbh::slots(),
             board: module::diag(),
         };
         kvm::with(|e| {

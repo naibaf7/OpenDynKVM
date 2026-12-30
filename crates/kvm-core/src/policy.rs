@@ -190,6 +190,9 @@ pub struct Extras {
     pub sound: bool,
     /// The microphone: EP5 IN.
     pub mic: bool,
+    /// The absolute pointer's own interface: the last IN endpoint the others leave (`presentation::pointer_ep`). Only
+    /// beside the KVM's own mouse, so not when `wide`.
+    pub pointer: bool,
 }
 
 impl Budget {
@@ -198,7 +201,7 @@ impl Budget {
     /// the `extras` take.
     pub const fn room(wide: bool, extras: Extras) -> Budget {
         Budget {
-            free_in: if wide { 6 } else { 3 } - extras.vial as u8 - extras.mic as u8,
+            free_in: if wide { 6 } else { 3 - extras.pointer as u8 } - extras.vial as u8 - extras.mic as u8,
             free_out: 6 - extras.sound as u8,
             identity_free: true,
         }
@@ -333,7 +336,7 @@ mod tests {
 
     const FITS_MOUSE: Verdict = Verdict { caps: caps::MOUSE, misfit: 0 };
     const KB_VENDOR: Verdict = Verdict { caps: caps::KEYBOARD | caps::VENDOR_INPUT, misfit: misfit::VENDOR_INPUT };
-    const NONE: Extras = Extras { vial: false, sound: false, mic: false };
+    const NONE: Extras = Extras { vial: false, sound: false, mic: false, pointer: false };
     /// EP5–EP7, no Vial.
     const ROOM: Budget = Budget::room(false, NONE);
 
@@ -456,6 +459,11 @@ mod tests {
         let mic = Extras { vial: true, mic: true, ..NONE };
         assert_eq!(decide_all(&both, false, mic), [mirrored, mirrored, None, None]);
         assert_ne!(decide_all(&with_pad, false, mic), all);
+        // The absolute pointer's own interface takes one beside the KVM's mouse, and none where that is left out.
+        let pointer = Extras { pointer: true, ..NONE };
+        assert_eq!((Budget::room(false, pointer).free_in, Budget::room(true, pointer).free_in), (2, 6));
+        assert_eq!(Budget::room(false, Extras { pointer: true, ..mic }).free_in, 0);
+        assert_eq!(decide_all(&both, false, pointer), [mirrored, mirrored, None, None]);
         // A port running Normalized needs the KVM's interfaces: the port served last loses its mirror.
         let other = c(Port::Aux2, PortMode::Normalized);
         let normalized = Some((PortMode::Normalized, AutoReason::NotAuto));

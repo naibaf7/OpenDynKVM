@@ -595,6 +595,9 @@ pub fn diag_name(id: u8) -> String {
         LINK2_ERRORS => fl!("diag-link-errors", n = 2),
         HUB0_ERRORS => fl!("diag-hub0-errors"),
         ENUM_FAILS => fl!("diag-enum-fails"),
+        PC_IN => fl!("diag-pc-endpoints", dir = "IN"),
+        PC_OUT => fl!("diag-pc-endpoints", dir = "OUT"),
+        FRONT_SLOTS => fl!("diag-front-slots"),
         PWR_VBUS => fl!("diag-vbus", port = "PWR"),
         PWR_CC => fl!("diag-cc", port = "PWR"),
         PC1_VBUS => fl!("diag-vbus", port = "PC1"),
@@ -685,6 +688,14 @@ pub fn diag_value(i: &diag::Item) -> String {
             None => v.to_string(),
         },
         Unit::Middle => MiddleState::from_u8(v as u8).map_or_else(|| v.to_string(), middle_state),
+        Unit::Slots => {
+            let (used, total, lacking) = diag::slots_of(v);
+            let mut s = format!("{used} / {total}");
+            for (p, n) in Port::ALL.iter().zip(lacking).filter(|(_, n)| *n > 0) {
+                s += &format!(" · {}", fl!("diag-slots-lacking", port = port_title(*p), count = n));
+            }
+            s
+        }
     }
 }
 
@@ -709,6 +720,8 @@ pub fn diag_help(id: u8) -> String {
         LINK1_ERRORS | LINK2_ERRORS => fl!("diag-help-link-errors"),
         HUB0_ERRORS => fl!("diag-help-hub0-errors"),
         ENUM_FAILS => fl!("diag-help-enum-fails"),
+        PC_IN | PC_OUT => fl!("diag-help-pc-endpoints"),
+        FRONT_SLOTS => fl!("diag-help-front-slots"),
         PWR_VBUS | PC1_VBUS | PC2_VBUS => fl!("diag-help-vbus"),
         PWR_CC | PC1_CC | PC2_CC => fl!("diag-help-cc"),
         AT1_3V3 | AT2_3V3 => fl!("diag-help-3v3"),
@@ -904,6 +917,7 @@ pub const CONFIG_NAMES: &[(&str, u16)] = &[
     ("layout-host3", key::LAYOUT_BASE + 6),
     ("layout-host4", key::LAYOUT_BASE + 7),
     ("abs-pointer", key::ABS_POINTER),
+    ("abs-separate", key::ABS_SEPARATE),
     ("sound-card", key::SOUND_CARD),
     ("sound-master", key::SOUND_MASTER),
     ("mic-route", key::MIC_ROUTE),
@@ -1120,6 +1134,7 @@ pub fn format_value(v: &ConfigValue) -> String {
         | ConfigValue::StandbyGlow(b)
         | ConfigValue::RememberProfile(b)
         | ConfigValue::AbsPointer(b)
+        | ConfigValue::AbsSeparate(b)
         | ConfigValue::SoundCard(b) => on_off(*b),
         ConfigValue::MicRoute(r) => MIC_ROUTES.iter().find(|(m, _)| m == r).map_or("?", |(_, n)| n).into(),
         ConfigValue::SoundMaster(v)
@@ -1238,6 +1253,7 @@ pub fn parse_value(k: u16, s: &str) -> Result<ConfigValue, String> {
             ConfigValue::ProfileName((k - key::PROFILE_NAME_BASE) as u8, parse_profile_name(s)?)
         }
         key::ABS_POINTER => ConfigValue::AbsPointer(parse_bool(s)?),
+        key::ABS_SEPARATE => ConfigValue::AbsSeparate(parse_bool(s)?),
         key::SOUND_CARD => ConfigValue::SoundCard(parse_bool(s)?),
         key::SOUND_MASTER => ConfigValue::SoundMaster(parse_volume(s)?),
         key::MIC_ROUTE => {

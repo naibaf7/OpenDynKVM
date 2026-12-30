@@ -216,6 +216,9 @@ diag-pc-resets = Réinitialisations du bus de { $pc }
 diag-link-errors = Erreurs SPI de l'AT32F405 nᵒ { $n }
 diag-hub0-errors = Changements du Hub-0 non traités
 diag-enum-fails = Énumérations ratées sur les ports avant
+diag-pc-endpoints = Points de terminaison utilisés côté PC, { $dir }
+diag-front-slots = Emplacements USB utilisés côté façade
+diag-slots-lacking = { $port } : { $count } en moins
 diag-vbus = VBUS { $port }
 diag-cc = CC { $port }
 diag-at-3v3 = 3,3 V à l'AT32F405 nᵒ { $n }
@@ -275,6 +278,8 @@ diag-help-pc-link = Rouge quand la puce côté PC ne répond pas ; orange tant q
 diag-help-link-errors = Échanges ratés avec la puce côté PC depuis le démarrage, une fois qu'elle a répondu pour la première fois.
 diag-help-hub0-errors = Changements de port signalés par le Hub-0 que l'hôte USB du KVM ne traite pas, effacés pour qu'ils ne masquent pas les autres ports. Quelques-uns au plus ; davantage mérite un signalement.
 diag-help-enum-fails = Appareils des ports avant que le KVM n'a pas pu lire, chacun réessayé quelques fois en coupant et rétablissant le port. Débrancher un appareil pendant sa lecture compte aussi.
+diag-help-pc-endpoints = Ce que chaque PC voit du KVM, 7 au plus dans chaque sens. Ses propres interfaces clavier, souris, multimédia et contrôle en prennent 4 IN et 1 OUT ; les appareils en miroir, Vial, la manette XInput, le son et un pointeur absolu séparé se partagent le reste. Orange : le pointeur absolu n'en a trouvé aucun de libre et partage l'interface de la souris.
+diag-help-front-slots = Le KVM interroge chaque entrée des appareils en façade dans un emplacement à elle, et son hub interne dans un autre. Orange : un appareil en a reçu trop peu, une partie ne fonctionne pas.
 diag-help-vbus = Bon de 4,75 à 5,50 V ; orange de 4,40 à 4,75 V (trop bas) ou jusqu'à 5,70 V ; rouge au-delà. Pas de couleur sous 0,8 V : rien ne l'alimente.
 diag-help-cc = Rouge au-dessus de 2,3 V (5 V sur CC : câble ou contact). Orange sous 0,2 V avec 5 V présents : un câble sans Rp.
 diag-help-3v3 = Bon de 3,135 à 3,465 V (±5 %), contre une référence à ±3,3 % ; orange jusqu'à 3,0 / 3,6 V.
@@ -567,6 +572,7 @@ over-current-faults = { $count ->
     [one] { $count } défaut de surintensité
    *[other] { $count } défauts de surintensité
 }
+port-no-slot = Emplacements manquants sur le KVM pour ses points de terminaison USB : { $count }. Une partie de l'appareil ne fonctionne pas
 profiles = Profils
 profiles-note = Chaque profil règle le mode de chaque appareil et où vont ses entrées : vers l'hôte actif, ou fixées sur un hôte quel que soit l'actif. P. ex. des appareils émulés pour le travail et la transmission directe pour les jeux. Un appui long sur la touche du KVM choisit le suivant (page Clavier) ; l'actif est en gras.
 name = Nom
@@ -1160,6 +1166,9 @@ hop-in-profiles = Disposition de chaque profil
 hop-profile-active = { $name } (actif)
 hop-absolute-pointer = Pointeur absolu sur la souris du KVM
 hop-absolute-pointer-note = Le { -hop(case: "lower") } en a besoin. L'activer ou le désactiver fait reconnecter une fois les appareils du KVM sur les deux PC.
+hop-absolute-separate = Pointeur absolu comme souris séparée (pour les Mac)
+hop-absolute-separate-note = À activer si un Mac ignore les clics. S'applique à tous les PC et prend un point de terminaison USB aux appareils en miroir et à Vial. Un changement fait reconnecter une fois les appareils du KVM sur les deux PC.
+hop-absolute-shared = Aucun point de terminaison USB n'est libre : le pointeur absolu partage l'interface de la souris et un Mac peut ignorer les clics. Libérez-en un : Vial, la manette XInput, le microphone ou un appareil en miroir.
 hop-arrangement = Disposition
 hop-arrangement-note = Faites glisser les écrans à leur place. Le pointeur passe là où deux écrans se touchent et saute l'espace entre eux ; un bord sans rien à côté retient le pointeur.
 hop-overlap = Certains écrans se chevauchent : le pointeur ne peut pas passer de l'un à l'autre. Un moniteur relié aux deux PC : excluez-le du { -hop(case: "lower") } sur le PC qui ne l'affiche pas, et posez-le sur l'écran de l'autre PC.

@@ -389,6 +389,8 @@ async fn run_device(index: usize, handle: &Handle, info: &EnumerationInfo) {
     let Some(parsed) = parse_config(&config) else { return };
     let mut ins: Vec<(u8, InPipe), 4> = Vec::new();
     let mut outs: Vec<(u8, OutPipe), 4> = Vec::new();
+    // Endpoints that got no slot of the USB host: that part of the device doesn't work, and the hosts show it.
+    let mut no_slot = 0u8;
     let opening = usbh::opening().await;
     // HID, wired XInput, and a wireless receiver's first pad (`ConfigInfo::polled`).
     for iface in parsed.polled() {
@@ -405,25 +407,26 @@ async fn run_device(index: usize, handle: &Handle, info: &EnumerationInfo) {
                 info.split(),
             ) {
                 Ok(p) => {
-                    let _ = ins.push((iface.number, p));
+                    no_slot += ins.push((iface.number, p)).is_err() as u8;
                 }
                 Err(_) => {
+                    no_slot += 1;
                     warn!("port {}: no interrupt slot left for interface {}", index, iface.number);
                     uart_log!("port {}: no USB channel left for interface {}", index, iface.number);
                 }
             }
         }
-        if let Some(e) = iface.out_ep()
-            && let Ok(p) = handle.alloc_pipe::<pipe::Interrupt, pipe::Out>(
+        if let Some(e) = iface.out_ep() {
+            let p = handle.alloc_pipe::<pipe::Interrupt, pipe::Out>(
                 info.device_address,
                 &ep_info(e, Direction::Out),
                 info.split(),
-            )
-        {
-            let _ = outs.push((iface.number, p));
+            );
+            no_slot += p.map_or(true, |p| outs.push((iface.number, p)).is_err()) as u8;
         }
     }
     drop(opening);
+    kvm::with(|e| e.port_slots(port, no_slot));
 
     // A sound card: played to while the engine has the port as the sound output (its mode can change meanwhile).
     let card = kvm_audio::uac1::find(&config).ok();

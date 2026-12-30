@@ -221,6 +221,9 @@ diag-pc-resets = Bussnullstillinger { $pc }
 diag-link-errors = SPI-feil AT32F405 nr. { $n }
 diag-hub0-errors = Hub-0-endringer som ikke ble håndtert
 diag-enum-fails = Mislykkede enumereringer på frontportene
+diag-pc-endpoints = Endepunkter i bruk på PC-siden, { $dir }
+diag-front-slots = USB-plasser i bruk på forsiden
+diag-slots-lacking = { $port }: { $count } mangler
 diag-vbus = VBUS { $port }
 diag-cc = CC { $port }
 diag-at-3v3 = 3,3 V ved AT32F405 nr. { $n }
@@ -280,6 +283,8 @@ diag-help-pc-link = Rød når brikken på PC-siden ikke svarer; oransje så leng
 diag-help-link-errors = Mislykkede utvekslinger med brikken på PC-siden siden oppstart, etter at den har svart første gang.
 diag-help-hub0-errors = Portendringer Hub-0 meldte som KVM-ens USB-vert ikke håndterer, nullstilt så de ikke skjuler de andre portene. Høyst noen få; flere er verdt en feilrapport.
 diag-help-enum-fails = Enheter på frontportene KVM-en ikke kunne lese, hver prøvd igjen noen ganger ved å slå porten av og på. En enhet som trekkes ut mens den leses, teller også.
+diag-help-pc-endpoints = Det hver PC ser av KVM-en, høyst 7 hver vei. Dens egne grensesnitt for tastatur, mus, medier og styring tar 4 IN og 1 OUT; speilede enheter, Vial, XInput-kontrolleren, lyd og en egen absolutt peker deler resten. Oransje: den absolutte pekeren fant ingen ledig og deler musens grensesnitt.
+diag-help-front-slots = KVM-en leser hver inngang på enhetene foran i sin egen plass, og den interne huben i en annen. Oransje: en enhet fikk for få, så en del av den virker ikke.
 diag-help-vbus = Bra 4,75–5,50 V; oransje 4,40–4,75 V (for lav) eller opp til 5,70 V; rød utover det. Ingen farge under 0,8 V: ingenting forsyner den.
 diag-help-cc = Rød over 2,3 V (5 V på CC: kabel eller kontakt). Oransje under 0,2 V med 5 V til stede: en kabel uten Rp.
 diag-help-3v3 = Bra 3,135–3,465 V (±5 %), mot en referanse på ±3,3 %; oransje opp til 3,0 / 3,6 V.
@@ -572,6 +577,7 @@ over-current-faults = { $count ->
     [one] { $count } overstrømsfeil
    *[other] { $count } overstrømsfeil
 }
+port-no-slot = { $count } av USB-endepunktene fikk ingen plass på KVM-en: en del av enheten virker ikke
 profiles = Profiler
 profiles-note = Hver profil bestemmer modusen til hver enhet og hvor det den sender går: til den aktive verten, eller låst til én uansett hvilken som er aktiv. F.eks. emulerte enheter for arbeid og gjennomkobling for spill. Et langt trykk på KVM-ens knapp velger den neste (siden Tastatur); den aktive står i fet skrift.
 name = Navn
@@ -1162,6 +1168,9 @@ hop-in-profiles = Oppsett i hver profil
 hop-profile-active = { $name } (aktiv)
 hop-absolute-pointer = Absolutt peker på KVM-ens mus
 hop-absolute-pointer-note = { -hop } trenger den. Å slå den på eller av får begge PC-ene til å koble til KVM-ens enheter på nytt én gang.
+hop-absolute-separate = Absolutt peker som egen mus (for Mac)
+hop-absolute-separate-note = Slå på hvis en Mac ignorerer klikk. Gjelder alle PC-er og tar ett USB-endepunkt fra speilede enheter og Vial. En endring får begge PC-ene til å koble til KVM-ens enheter på nytt én gang.
+hop-absolute-shared = Ingen USB-endepunkter er ledige, så den absolutte pekeren deler musens grensesnitt, og en Mac kan ignorere klikk. Frigjør ett: Vial, XInput-kontrolleren, mikrofonen eller en speilet enhet.
 hop-arrangement = Oppsett
 hop-arrangement-note = Dra skjermene dit de står. Pekeren går over der to skjermer møtes, og hopper over et mellomrom mellom dem; en kant uten noe ved siden av holder pekeren tilbake.
 hop-overlap = Noen skjermer overlapper: pekeren kan ikke gå mellom dem. En skjerm koblet til begge PC-ene: slå av { -hop(case: "lower") } for den på PC-en som ikke viser den, og legg den oppå skjermen til den andre PC-en.

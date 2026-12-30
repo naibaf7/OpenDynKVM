@@ -1307,6 +1307,16 @@ the hosts get an absolute pointer (a Bluetooth host set so: relative motion, bel
   machine's tablet), and Windows a second mouse. Changing the setting re-enumerates every PC once; a profile change
   never does, so a profile without hop (gaming) gets the relative mouse at once. In boot protocol everything is
   relative.
+- **A separate absolute pointer, for Macs:** `abs-separate` (off by default, 0.1.85, protocol 24) puts the absolute
+  pointer on a USB interface of its own (`normalized::POINTER_DESC`, usage Mouse, the same reports as ID 2), and
+  interface 1 is the plain mouse, without report IDs. macOS builds one pointing device of an interface and, on each
+  relative report, takes the buttons from all its collections (Apple's `IOHIDEventDriver::handleRelativeReport`), so
+  the absolute one's "released" undid every click: on the first Mac the cursor moved and nothing clicked (2026-12), and
+  with `abs-pointer` off it clicked. With the absolute collection listed first the cursor didn't move either. The PCs
+  share one descriptor set, so the setting is for all of them. The interface takes the last IN endpoint of EP7, EP6, EP5
+  that Vial (`on`), the XInput gamepad and the microphone leave; mirrors get one less, and Vial in `auto` gives way.
+  With none left the pointer stays on interface 1, and `Status.pointer_shared` (bit 7 of `hop`'s byte), the *Screen hop*
+  page and the diagnostics say so. Tried on the first Mac (2026-12-30): moving, clicking and dragging work.
 - **Arrangement:** 8 screen slots (`arrangementN-screen0`–`7`), each a host's (PC1, PC2, or a Bluetooth host slot:
   its `Host` value, in the slot's host byte): resolution, display scaling (100–400 %), its top-left in that
   host's own display arrangement (`desk`, in its units, below), and its top-left in the arrangement (`at`, logical
@@ -1731,12 +1741,13 @@ most. One PC's sound is 3 frames per ms, about 12 % of a link *(calculated)*.
 | Interface | Kind | Endpoint | Present |
 |---|---|---|---|
 | 0 | Boot keyboard (6KRO, boot subclass) | EP1 IN, 8 bytes | unless left out for mirrors (below) |
-| 1 | Mouse (boot subclass): 16 buttons, 16-bit X/Y, wheel + pan with resolution multiplier; with `abs-pointer`, report ID 1 and an absolute pointer as ID 2 (§4.14) | EP2 IN | unless left out |
+| 1 | Mouse (boot subclass): 16 buttons, 16-bit X/Y, wheel + pan with resolution multiplier; with `abs-pointer` and without `abs-separate`, report ID 1 and an absolute pointer as ID 2 (§4.14) | EP2 IN | unless left out |
 | 2 | NKRO keyboard (ID 1), consumer control (ID 2), system control (ID 3); with `gamepad hid` the virtual gamepad (ID 4: 32 buttons, a hat, 8 axes; §4.11) | EP3 IN | unless left out |
 | 3 | KVM control (vendor page 0xFF4B, 64-byte in/out) | EP4 IN + EP4 OUT | always |
 | 4 | Vial (raw HID, page 0xFF60, 32-byte reports; requests as SET_REPORT) | EP7 IN | `vial` on, or auto while an IN endpoint is spare (§4.11) |
 | 4/5… | The virtual gamepad as an XInput controller (class 0xFF/0x5D/0x01, compatible ID `XUSB10`, §4.11) | EP6 IN + EP6 OUT | `gamepad xinput` |
-| 4/5… | Mirrored interfaces of the front-port devices | EP5–EP7 IN (less Vial's EP7, XInput's EP6 and the microphone's EP5), then EP1–EP3 IN while 0–2 are left out; EP5–EP7 (less XInput's EP6), then EP1–EP3 OUT (less the sound card's EP3) | Mirrored / identity |
+| 4/5… | The absolute pointer (§4.14) | EP7, EP6 or EP5 IN, 11 bytes: the first of them free | `abs-pointer` and `abs-separate` on, unless 0–2 are left out |
+| 4/5… | Mirrored interfaces of the front-port devices | EP5–EP7 IN (less Vial's EP7, XInput's EP6, the microphone's EP5 and the absolute pointer's), then EP1–EP3 IN while 0–2 are left out; EP5–EP7 (less XInput's EP6), then EP1–EP3 OUT (less the sound card's EP3) | Mirrored / identity |
 | next two | Sound card: USB Audio Class 1, 48 kHz, 16-bit stereo output with volume and mute | EP3 OUT, 196 bytes every ms | `sound-card` on |
 | last two | Microphone: USB Audio Class 1, 48 kHz, 16-bit mono, asynchronous | EP5 IN, up to 98 bytes every ms | `mic-route` not `off` |
 
@@ -1907,6 +1918,7 @@ yet); events use request id 0.
 | 0x00A2 | pointer speed, −10–10 (default 0) |
 | 0x00A3 | edge resistance: how far the pointer is pushed against an edge to the other PC before it hops, 0–2000 logical pixels (default 100) |
 | 0x00A4 | corners: how far from each end of such an edge it never hops, 0–500 (default 20) |
+| 0x00A5 | the absolute pointer on a USB interface of its own, for Macs (default off; a change re-enumerates every PC, §4.14) |
 | 0x00A6–0x00A9 | how PC1–PC4 maps the absolute pointer: across all its screens (default) or onto its main screen only |
 | 0x00AC–0x00AF | what PC1's–PC4's desktop coordinates count: physical pixels (default) or logical |
 | 0x00B0–0x00CF | arrangement a's screen slot s at 0x00B0 + 8a + s: host (0 = free, 1–4 PC1–PC4, 0x11–0x14 Bluetooth host 1–4; bit 7 off for hop, bit 6 fixed place), width, height, scaling %, `desk` x, y, `at` x, y (15 bytes). Arrangement 0's slots are protocol 8's one arrangement. In the arrangement's own item (§4.8), not the config item |
@@ -1945,7 +1957,7 @@ and, with its middle ports running, one item per middle port (0x81 PC3, 0x82 PC4
 |---|---|---|
 | System | uptime, why the RP2354B last reset (power-on, brown-out, supply glitch, watchdog, software …), its die temperature, the self-test (§4.10), engine outputs dropped, whether firmware updates over USB are on (the partition it runs from), or which check of the partition table turned them off and what it read | POWMAN `CHIP_RESET` at boot, ADC temperature sensor, engine, `update.rs` at boot (boot ROM `get_partition_table_info`, `flash_runtime_to_storage_addr`, `get_sys_info`) |
 | Clocks | crystal, system and USB PLLs, `clk_sys`, `clk_usb`, `clk_peri`, `clk_adc`, ring oscillator; each AT32F405's clock (crystal or internal) | the RP2354B's frequency counter against its crystal, every 2 s (1 ms each, 2 kHz resolution); `Hello` |
-| USB | Hub-0 on the root port (speed, enumerated), the D+/D− swap of errata E1 and whether it was found at run time, Hub-0 status changes the hub class couldn't handle (cleared by `host.rs`), front-port enumerations or probes that failed (retried twice: replugged on the data lines, then with VBUS off for 1 s), each front port's device speed; per PC: USB speed, link state, bus resets, SPI link errors (counted once the AT32F405 has answered) | `usbh.rs`, `host.rs`, engine, AT32F405 `Status` |
+| USB | Hub-0 on the root port (speed, enumerated), the D+/D− swap of errata E1 and whether it was found at run time, Hub-0 status changes the hub class couldn't handle (cleared by `host.rs`), front-port enumerations or probes that failed (retried twice: replugged on the data lines, then with VBUS off for 1 s), each front port's device speed; the endpoints the PCs see, IN and OUT, of 7 each (0x71, 0x72), and the USB host's interrupt slots in use, of 15, with how many each front port's device lacks (0x73); per PC: USB speed, link state, bus resets, SPI link errors (counted once the AT32F405 has answered) | `usbh.rs`, `host.rs`, engine, AT32F405 `Status` |
 | Power | the +5V rail (0.12.0: PWR VBUS and CC), each PC's VBUS and CC, the 3.3 V at each AT32F405, the front-port budget (an estimate), each port's power-switch faults, the lowest 5 V in the last minute (graded as the supply, §4.7), 5 V dips under 4.4 V, each PC's 5 V dropouts | ADCs of both chips |
 | PC-side chips | each AT32F405's die temperature and firmware version | AT32F405 `Status`, `Hello` |
 | Bluetooth | only with the module fitted (§4.13): its state (starting, up, being programmed, failed this boot, gave up), its firmware version, the UART exchanges that failed, the hosts connected, and the hosts whose settings it holds in RAM (its wear guard, only while there are any) | `bt.rs`, the module's `Hello`, engine |
@@ -1961,6 +1973,8 @@ The main limits:
 - **3.3 V:** good within ±5 %, against a reference that is itself ±3.3 %.
 - **PC USB speed:** orange at full speed, since 125 µs polling needs high speed.
 - **Hub-0:** red as low speed (errata E1), or when missing outside deep standby.
+- **Endpoints and slots:** orange when the absolute pointer has to share the mouse interface (§4.14), and when a front
+  device's endpoints got no slot (`PortInfo.no_slot`; its card and `odkvmctl status` say so too). Full isn't a fault.
 - **Bluetooth module:** orange while it is programmed, and while it needs an update (as the self-test's `BT_FW`).
 - **Board:** red when unidentified: a 0.21.0 strap whose TUSB320s don't answer (degraded, §4.3), or a floating GPIO0.
   The *Overview* page and `odkvmctl status` say so too.
@@ -2064,7 +2078,7 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
     PC2, whichever the KVM says this computer is: those already there keep their place and on/off, new ones go beside
     their neighbours, gone ones go) and sets its mapping and units (§4.14). `odkvmctl profile <which> arrangement
     <n|name|none>` picks a profile's arrangement, and `odkvmctl profile` lists them. The settings themselves are
-    `config set abs-pointer`, `hop-accel`, `hop-speed`, `hop-resistance`, `hop-corner`, `hop-mapping-pc1/2`,
+    `config set abs-pointer`, `abs-separate`, `hop-accel`, `hop-speed`, `hop-resistance`, `hop-corner`, `hop-mapping-pc1/2`,
     `hop-mapping-host1`–`4`, `hop-units-pc1/2`, `hop-units-host1`–`4`, `host1`–`4-pointer` (`absolute`, `relative`),
     `profileN-arrangement` (`none`, 0–3; N 0–7), `arrangementN-name`, and `arrangementN-screenS` as
     `pc1 2560x1440 150% at 1920,0 desk 0,0` (`pc1`, `pc2` or `host1`–`host4`; scaling and positions may be left out;

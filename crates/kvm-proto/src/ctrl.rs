@@ -13,7 +13,7 @@ pub const PAYLOAD_LEN: usize = REPORT_LEN - 2;
 /// The protocol's version. A host and the firmware talk only when theirs are the same: otherwise the host offers the
 /// firmware it came with, and nothing else (`GetInfo` and the `Fw*` requests are all it uses then). Raised with every
 /// change of a message, a config key or a value.
-pub const PROTOCOL_VERSION: u8 = 23;
+pub const PROTOCOL_VERSION: u8 = 24;
 
 /// Vendor usage page and usage of the control interface; hosts discover it by these, not by VID/PID.
 pub const USAGE_PAGE: u16 = 0xFF4B;
@@ -1631,6 +1631,12 @@ pub mod diag {
         /// The Aux 1 port (boards from 0.19.0): its device's speed in the USB group, its faults in the Power group,
         /// whose ranges are full.
         pub const A1_SPEED: u8 = 0x70;
+        /// The endpoints the KVM shows every PC, IN and OUT ([`Unit::Slots`](super::Unit::Slots)). IN warns while the
+        /// absolute pointer had to go back onto the mouse interface (`Status::pointer_shared`).
+        pub const PC_IN: u8 = 0x71;
+        pub const PC_OUT: u8 = 0x72;
+        /// The USB host's slots the front devices and Hub-0 hold; warns while a device lacks one (`PortInfo::no_slot`).
+        pub const FRONT_SLOTS: u8 = 0x73;
         pub const A1_FAULTS: u8 = 0x80;
         /// What is on the middle rear ports (boards from 0.21.0; `ctrl::MiddleState`).
         pub const PC3_PORT: u8 = 0x81;
@@ -1757,6 +1763,24 @@ pub mod diag {
         Board,
         /// `ctrl::MiddleState`.
         Middle,
+        /// [`slots`].
+        Slots,
+    }
+
+    /// A [`Unit::Slots`] value: how many are in use, of how many, and for each front port how many its device lacks
+    /// (at most 7 shown).
+    pub fn slots(used: u8, total: u8, lacking: [u8; super::PORTS]) -> i32 {
+        let mut v = used as u32 | (total as u32) << 8;
+        for (i, n) in lacking.into_iter().enumerate() {
+            v |= (n.min(7) as u32) << (16 + 4 * i);
+        }
+        v as i32
+    }
+
+    /// [`slots`]' numbers back.
+    pub fn slots_of(value: i32) -> (u8, u8, [u8; super::PORTS]) {
+        let v = value as u32;
+        (v as u8, (v >> 8) as u8, core::array::from_fn(|i| (v >> (16 + 4 * i)) as u8 & 0x0F))
     }
 
     wire_enum! {
@@ -1821,6 +1845,9 @@ pub mod diag {
             id::LINK2_ERRORS => m("AT32F405 #2 SPI errors", Count),
             id::HUB0_ERRORS => m("Hub-0 changes not handled", Count),
             id::ENUM_FAILS => m("Front-port enumerations failed", Count),
+            id::PC_IN => m("PC-side endpoints in use, IN", Slots),
+            id::PC_OUT => m("PC-side endpoints in use, OUT", Slots),
+            id::FRONT_SLOTS => m("Front-side USB slots in use", Slots),
             id::PWR_VBUS => m("PWR VBUS", MilliVolt),
             id::PWR_CC => m("PWR CC", MilliVolt),
             id::PC1_VBUS => m("PC1 VBUS", MilliVolt),
@@ -2131,6 +2158,8 @@ pub struct Status {
     /// arrangement (logical pixels).
     pub hop: HopState,
     pub pointer: [i16; 2],
+    /// `ConfigValue::AbsSeparate` is on, but no endpoint is left: the absolute pointer is on the mouse interface.
+    pub pointer_shared: bool,
     /// The passkey typed so far on the KVM's keyboard for the host in `bt_passkey`: how many digits, and
     /// their value, so that the window can show them while they are typed.
     pub bt_passkey_digits: u8,
@@ -2193,6 +2222,8 @@ pub struct PortInfo {
     pub report_rate_hz: u16,
     pub max_power_ma: u16,
     pub faults: u16,
+    /// Endpoints of the device that got no slot on the KVM's USB host: that part of it doesn't work.
+    pub no_slot: u8,
 }
 
 impl PortInfo {
@@ -2212,6 +2243,7 @@ impl PortInfo {
             report_rate_hz: 0,
             max_power_ma: 0,
             faults: 0,
+            no_slot: 0,
         }
     }
 }
@@ -2469,6 +2501,8 @@ pub mod key {
     pub const HOP_SPEED: u16 = 0x00A2;
     pub const HOP_RESISTANCE: u16 = 0x00A3;
     pub const HOP_CORNER: u16 = 0x00A4;
+    /// The absolute pointer on a USB interface of its own.
+    pub const ABS_SEPARATE: u16 = 0x00A5;
     pub const HOP_MAPPING_BASE: u16 = 0x00A6;
     /// PC1–PC4's [`Units`](super::Units) for screen hop.
     pub const HOP_UNITS_BASE: u16 = 0x00AC;
@@ -2613,6 +2647,7 @@ pub mod key {
         BT_CONTROL_BASE + 2,
         BT_CONTROL_BASE + 3,
         ABS_POINTER,
+        ABS_SEPARATE,
         HOP_ACCEL,
         HOP_SPEED,
         HOP_RESISTANCE,
@@ -2771,6 +2806,9 @@ pub enum ConfigValue {
     BtControl(u8, bool),
     /// The KVM's mouse also has an absolute pointer (screen hop needs it). Changing it reconnects the PCs' KVM devices.
     AbsPointer(bool),
+    /// That absolute pointer is on a USB interface of its own instead of the mouse's: macOS loses clicks when they share
+    /// one. It takes an endpoint from the mirrors. Changing it reconnects the PCs' KVM devices.
+    AbsSeparate(bool),
     HopAccel(Accel),
     /// Pointer speed, −10–10 (0 = the acceleration's own default).
     HopSpeed(i8),
@@ -2847,6 +2885,7 @@ impl ConfigValue {
             ConfigValue::BtPolicy(i, _) => key::BT_POLICY_BASE + *i as u16,
             ConfigValue::BtControl(i, _) => key::BT_CONTROL_BASE + *i as u16,
             ConfigValue::AbsPointer(_) => key::ABS_POINTER,
+            ConfigValue::AbsSeparate(_) => key::ABS_SEPARATE,
             ConfigValue::HopAccel(_) => key::HOP_ACCEL,
             ConfigValue::HopSpeed(_) => key::HOP_SPEED,
             ConfigValue::HopResistance(_) => key::HOP_RESISTANCE,
@@ -2937,6 +2976,7 @@ impl ConfigValue {
             | ConfigValue::StandbyGlow(b)
             | ConfigValue::RememberProfile(b)
             | ConfigValue::AbsPointer(b)
+            | ConfigValue::AbsSeparate(b)
             | ConfigValue::SoundCard(b) => w.bool(b),
             ConfigValue::MicRoute(r) => w.u8(r as u8),
             ConfigValue::SoundMaster(v)
@@ -3051,6 +3091,7 @@ impl ConfigValue {
                 ConfigValue::SoundVolume(i, SoundVolume::from_u8(r.u8()?).ok_or(WireError::Invalid)?)
             }
             key::ABS_POINTER => ConfigValue::AbsPointer(r.bool()?),
+            key::ABS_SEPARATE => ConfigValue::AbsSeparate(r.bool()?),
             key::HOP_ACCEL => ConfigValue::HopAccel(r.u8()?.try_into()?),
             key::HOP_SPEED => ConfigValue::HopSpeed(r.u8()? as i8),
             key::HOP_RESISTANCE => ConfigValue::HopResistance(r.u16()?),
@@ -4020,7 +4061,8 @@ impl Response {
                 // The chip in the high nibble: the report has no byte left.
                 w.u8(s.bt_module as u8 | (s.bt_chip as u8) << 4)?;
                 w.u16((s.selftest >> 16) as u16)?;
-                w.u8(s.hop as u8)?;
+                // No byte left here either: bit 7 says whether the absolute pointer shares the mouse interface.
+                w.u8(s.hop as u8 | (s.pointer_shared as u8) << 7)?;
                 w.u16(s.pointer[0] as u16)?;
                 w.u16(s.pointer[1] as u16)?;
                 w.u8(s.bt_passkey_digits)?;
@@ -4052,6 +4094,7 @@ impl Response {
                 w.u16(p.report_rate_hz)?;
                 w.u16(p.max_power_ma)?;
                 w.u16(p.faults)?;
+                w.u8(p.no_slot)?;
             }
             Response::PortString(p, k, s) => {
                 w.u8(*p as u8)?;
@@ -4409,6 +4452,7 @@ impl DeviceMsg {
                     },
                     hop: HopState::Off,
                     pointer: [0, 0],
+                    pointer_shared: false,
                     bt_passkey_digits: 0,
                     bt_passkey_typed: 0,
                     supply: Supply::Unknown,
@@ -4426,7 +4470,9 @@ impl DeviceMsg {
                 };
                 // The self-test's bits 16–31, then screen hop, the passkey typed and the supply.
                 st.selftest |= (r.u16()? as u32) << 16;
-                st.hop = HopState::from_u8(r.u8()?).ok_or(WireError::Invalid)?;
+                let hop = r.u8()?;
+                st.hop = HopState::from_u8(hop & 0x7F).ok_or(WireError::Invalid)?;
+                st.pointer_shared = hop & 0x80 != 0;
                 st.pointer = [r.u16()? as i16, r.u16()? as i16];
                 st.bt_passkey_digits = r.u8()?;
                 st.bt_passkey_typed = r.u32()?;
@@ -4461,6 +4507,7 @@ impl DeviceMsg {
                 report_rate_hz: r.u16()?,
                 max_power_ma: r.u16()?,
                 faults: r.u16()?,
+                no_slot: r.u8()?,
             }),
             req::GET_PC => {
                 let (pc, link, speed, adv) =
@@ -4785,6 +4832,7 @@ mod tests {
             Request::PlaceCursor(Placement::Others),
             Request::PlaceCursor(Placement::Off),
             Request::SetConfig(ConfigValue::AbsPointer(true)),
+            Request::SetConfig(ConfigValue::AbsSeparate(true)),
             Request::SetConfig(ConfigValue::SoundCard(true)),
             Request::SetConfig(ConfigValue::SoundMaster(SoundVolume { percent: 0, muted: true })),
             Request::SetConfig(ConfigValue::SoundVolume(3, SoundVolume::FULL)),
@@ -4912,6 +4960,7 @@ mod tests {
             bt_passkey_digits: 4,
             bt_passkey_typed: 4242,
             supply: Supply::Sags,
+            pointer_shared: true,
             supply_mv: 4480,
             supply_lowest_mv: 4310,
             declared_ma: 700,
@@ -4941,6 +4990,7 @@ mod tests {
             report_rate_hz: 1000,
             max_power_ma: 98,
             faults: 0,
+            no_slot: 2,
         };
         let cases = [
             (
@@ -5224,6 +5274,14 @@ mod tests {
     }
 
     #[test]
+    fn a_slots_reading_carries_each_ports_missing_ones() {
+        for lacking in [[0; PORTS], [1, 0, 2, 7]] {
+            assert_eq!(diag::slots_of(diag::slots(15, 15, lacking)), (15, 15, lacking));
+        }
+        assert_eq!(diag::slots_of(diag::slots(3, 7, [0, 9, 0, 0])), (3, 7, [0, 7, 0, 0]));
+    }
+
+    #[test]
     fn every_diag_id_has_a_name_and_a_group() {
         use diag::id;
         let mut ids = std::vec![
@@ -5246,6 +5304,9 @@ mod tests {
             id::PHY_SWAP,
             id::HUB0_ERRORS,
             id::ENUM_FAILS,
+            id::PC_IN,
+            id::PC_OUT,
+            id::FRONT_SLOTS,
             id::PWR_VBUS,
             id::PWR_CC,
             id::BUDGET,

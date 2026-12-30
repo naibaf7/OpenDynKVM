@@ -443,6 +443,16 @@ impl App {
                 self.set(ConfigValue::AbsPointer(abs));
             }
             note(ui, fl!("hop-absolute-pointer-note"));
+            ui.add_enabled_ui(hop.abs_pointer, |ui| {
+                let mut separate = hop.abs_separate;
+                if ui.checkbox(&mut separate, fl!("hop-absolute-separate")).changed() {
+                    self.set(ConfigValue::AbsSeparate(separate));
+                }
+                note(ui, fl!("hop-absolute-separate-note"));
+                if s.status.pointer_shared {
+                    ui.label(RichText::new(fl!("hop-absolute-shared")).color(ink(ui, WARN)));
+                }
+            });
         });
     }
 
