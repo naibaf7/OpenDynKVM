@@ -833,6 +833,10 @@ impl Asking {
 /// (2026-12-30).
 const ASK_AGAIN: u8 = 5;
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(1);
+/// What every other of those asks for over L2CAP, the first included: a Mac leaves the usual 7.5–15 ms unanswered there
+/// (on the ESP32-C3, which asks that way only, it stayed on 45 ms, 2026-12-31; over the ESP32's link layer it makes 15 ms
+/// of them). Apple's guidelines want at least 15 ms, and a range of 15 ms unless it is exactly this.
+const PLAIN_INTERVAL: Duration = Duration::from_millis(15);
 /// A host that made 15 ms of the short interval's 7.5–15 ms is asked for exactly this, this many times: Apple's
 /// guidelines have 15 ms as the shortest, but for a keyboard or mouse 11.25 ms (0.1.92; the one Mac tried refused
 /// it, 2026-12-30). One that refuses keeps its 15 ms.
@@ -1338,7 +1342,16 @@ async fn connection(
                 if slow && wants_fast && asked_again < ASK_AGAIN {
                     asked_again += 1;
                     log::line(format_args!("host {host}: slow, asking again ({asked_again} of {ASK_AGAIN})"));
-                    asking.ask(stack, &conn, true).await;
+                    if asking.l2cap && asked_again % 2 == 1 && !streams(slot) {
+                        let exact = RequestedConnParams {
+                            min_connection_interval: PLAIN_INTERVAL,
+                            max_connection_interval: PLAIN_INTERVAL,
+                            ..params(true, false)
+                        };
+                        asking.request(stack, &conn, exact).await;
+                    } else {
+                        asking.ask(stack, &conn, true).await;
+                    }
                     look = Some(Instant::now() + ASK_AGAIN_AFTER * (1 << asked_again));
                 } else if !slow
                     && wants_fast

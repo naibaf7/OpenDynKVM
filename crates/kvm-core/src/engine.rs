@@ -197,7 +197,7 @@ pub enum FwOp {
     Confirm,
 }
 
-/// The volumes of the KVM's sound mix, and the microphone's volume and its listener.
+/// The volumes of the KVM's sound mix, and the microphone's volume and its listeners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SoundLevels {
@@ -205,7 +205,8 @@ pub struct SoundLevels {
     pub pcs: [SoundVolume; PCS],
     pub phone: SoundVolume,
     pub mic: SoundVolume,
-    pub listener: Option<Host>,
+    /// [`ctrl::SoundInfo::listeners`].
+    pub listeners: u8,
     /// The hosts are to have the KVM's sound card, and its microphone: Bluetooth hosts are offered the same.
     pub card: bool,
     pub microphone: bool,
@@ -3833,7 +3834,7 @@ impl Engine {
             pcs: self.config.sound_volumes,
             phone: self.config.phone_volume,
             mic: self.config.mic_volume,
-            listener: self.config.mic_route.listener(self.hearing_host()),
+            listeners: self.config.mic_route.listeners(self.hearing_host()),
             card: self.config.sound_card,
             microphone: self.config.mic_route != MicRoute::Off,
         }
@@ -3889,8 +3890,8 @@ impl Engine {
     /// [`set_sound`](Self::set_sound)'s; without a card in use, why a hosted one can't be.
     fn sound(&self) -> ctrl::SoundInfo {
         use kvm_audio::uac1::{Unusable, find};
-        let listener = if self.sound.microphone { self.sound_levels().listener } else { None };
-        let sound = ctrl::SoundInfo { listener, ..self.sound };
+        let listeners = if self.sound.microphone { self.sound_levels().listeners } else { 0 };
+        let sound = ctrl::SoundInfo { listeners, ..self.sound };
         if sound.port.is_some() {
             return sound;
         }
@@ -5771,30 +5772,41 @@ mod tests {
         assert!(e.set_config(ConfigValue::SoundMaster(loud), Origin::Software).is_err());
     }
 
+    /// [`SoundLevels::listeners`] of one host.
+    fn only(h: Host) -> u8 {
+        1 << h.index()
+    }
+
     #[test]
     fn the_microphone_follows_its_route() {
         let mut e = engine();
         let without = e.descriptor_crc();
-        assert_eq!((e.presentation.mic, e.sound_levels().listener), (None, None), "off until asked for");
+        assert_eq!((e.presentation.mic, e.sound_levels().listeners), (None, 0), "off until asked for");
         drain(&mut e);
         e.set_config(ConfigValue::MicRoute(MicRoute::Active), Origin::Software).unwrap();
         let with = e.descriptor_crc();
         assert!(e.presentation.mic.is_some() && with != without);
         assert!(drain(&mut e).contains(&Output::SoundLevels(e.sound_levels())));
-        assert_eq!(e.sound_levels().listener, Some(Host::Pc1));
+        assert_eq!(e.sound_levels().listeners, only(Host::Pc1));
         // It goes along with the keyboard, however that is switched, and the PCs' devices stay as they are.
         for pc in [Pc::Pc2, Pc::Pc1] {
             e.switch(if pc == Pc::Pc2 { Target::Pc2 } else { Target::Pc1 }, SwitchSource::Software);
             let out = drain(&mut e);
-            let told = out.iter().filter_map(|o| if let Output::SoundLevels(l) = o { Some(l.listener) } else { None });
-            assert_eq!(told.collect::<std::vec::Vec<_>>(), [Some(Host::pc(pc))]);
+            let told = out.iter().filter_map(|o| if let Output::SoundLevels(l) = o { Some(l.listeners) } else { None });
+            assert_eq!(told.collect::<std::vec::Vec<_>>(), [only(Host::pc(pc))]);
             assert!(!out.contains(&Output::DescriptorSetChanged));
         }
         // Or stays with one PC.
         e.set_config(ConfigValue::MicRoute(MicRoute::Pc2), Origin::Software).unwrap();
-        assert_eq!((e.sound_levels().listener, e.descriptor_crc()), (Some(Host::Pc2), with));
+        assert_eq!((e.sound_levels().listeners, e.descriptor_crc()), (only(Host::Pc2), with));
+        // Or every PC may hear it, whichever has the keyboard; for that the PCs' devices stay as they are, too.
+        e.set_config(ConfigValue::MicRoute(MicRoute::Every), Origin::Software).unwrap();
+        assert_eq!((e.sound_levels().listeners, e.descriptor_crc()), (0b1111, with));
+        drain(&mut e);
+        e.switch(Target::Pc2, SwitchSource::Software);
+        assert!(!drain(&mut e).iter().any(|o| matches!(o, Output::SoundLevels(_) | Output::DescriptorSetChanged)));
         e.set_config(ConfigValue::MicRoute(MicRoute::Off), Origin::Software).unwrap();
-        assert_eq!((e.sound_levels().listener, e.descriptor_crc()), (None, without));
+        assert_eq!((e.sound_levels().listeners, e.descriptor_crc()), (0, without));
     }
 
     #[test]
@@ -5807,13 +5819,13 @@ mod tests {
         e.switch(Target::Bt2, SwitchSource::Software);
         assert_eq!(e.bt_active(), Some(2));
         // Without LE Audio nobody does: the PC before least of all.
-        assert_eq!(e.sound_levels().listener, None);
+        assert_eq!(e.sound_levels().listeners, 0);
         drain(&mut e);
         e.bt_host(bt_host(2, BT_READY | kvm_proto::link::bt::host_flags::SOUND));
-        assert_eq!(e.sound_levels().listener, Some(Host::Bt2));
+        assert_eq!(e.sound_levels().listeners, only(Host::Bt2));
         assert!(drain(&mut e).contains(&Output::SoundLevels(e.sound_levels())));
         e.switch(Target::Pc2, SwitchSource::Software);
-        assert_eq!(e.sound_levels().listener, Some(Host::Pc2));
+        assert_eq!(e.sound_levels().listeners, only(Host::Pc2));
     }
 
     #[test]
@@ -5917,7 +5929,7 @@ mod tests {
         e.port_detached(Port::Aux1);
         e.set_config(ConfigValue::MicRoute(ctrl::MicRoute::Pc2), Origin::Device).unwrap();
         let Response::Sound(s) = ask(&mut e, Request::GetSound) else { panic!() };
-        assert_eq!((s.state, s.port, s.listener), (ctrl::SoundState::NoCard, None, Some(Host::Pc2)));
+        assert_eq!((s.state, s.port, s.listener()), (ctrl::SoundState::NoCard, None, Some(Host::Pc2)));
     }
 
     #[test]

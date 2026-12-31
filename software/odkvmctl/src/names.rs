@@ -1152,8 +1152,9 @@ pub fn format_value(v: &ConfigValue) -> String {
     }
 }
 
-const MIC_ROUTES: [(MicRoute, &str); 6] = [
+const MIC_ROUTES: [(MicRoute, &str); 7] = [
     (MicRoute::Off, "off"),
+    (MicRoute::Every, "every"),
     (MicRoute::Active, "active"),
     (MicRoute::Pc1, "pc1"),
     (MicRoute::Pc2, "pc2"),

@@ -13,7 +13,7 @@ pub const PAYLOAD_LEN: usize = REPORT_LEN - 2;
 /// The protocol's version. A host and the firmware talk only when theirs are the same: otherwise the host offers the
 /// firmware it came with, and nothing else (`GetInfo` and the `Fw*` requests are all it uses then). Raised with every
 /// change of a message, a config key or a value.
-pub const PROTOCOL_VERSION: u8 = 24;
+pub const PROTOCOL_VERSION: u8 = 25;
 
 /// Vendor usage page and usage of the control interface; hosts discover it by these, not by VID/PID.
 pub const USAGE_PAGE: u16 = 0xFF4B;
@@ -855,7 +855,7 @@ impl SoundVolume {
 }
 
 wire_enum! {
-    /// Which host hears the sound card's microphone: never more than one, so that nobody is in two calls without knowing.
+    /// Which host hears the sound card's microphone.
     pub enum MicRoute {
         /// None: the PCs have no microphone at all.
         Off = 0,
@@ -865,20 +865,25 @@ wire_enum! {
         Pc2 = 3,
         Pc3 = 4,
         Pc4 = 5,
+        /// Every PC that records, several at once too. Not the Bluetooth hosts.
+        Every = 6,
     }
 }
 
 impl MicRoute {
-    /// Who hears it while `active` has the keyboard and mouse (`None`: a Bluetooth host that has no sound from the KVM).
-    pub fn listener(self, active: Option<Host>) -> Option<Host> {
-        match self {
+    /// Who hears it while `active` has the keyboard and mouse (`None`: a Bluetooth host that has no sound from the
+    /// KVM), as [`SoundInfo::listeners`].
+    pub fn listeners(self, active: Option<Host>) -> u8 {
+        let one = match self {
             MicRoute::Off => None,
             MicRoute::Active => active,
             MicRoute::Pc1 => Some(Host::Pc1),
             MicRoute::Pc2 => Some(Host::Pc2),
             MicRoute::Pc3 => Some(Host::Pc3),
             MicRoute::Pc4 => Some(Host::Pc4),
-        }
+            MicRoute::Every => return SoundInfo::EVERY_PC,
+        };
+        one.map_or(0, |h| 1 << h.index())
     }
 }
 
@@ -915,13 +920,21 @@ pub struct SoundInfo {
     /// Times a PC's sound stopped or broke off since then (every pause counts once), and pieces of it lost in the KVM.
     pub stops: u32,
     pub lost: u32,
-    /// Who hears the microphone now.
-    pub listener: Option<Host>,
+    /// The hosts that hear the microphone now, if they record: a bit each ([`Host::index`]).
+    pub listeners: u8,
     /// [`wireless_sound`].
     pub wireless: u8,
 }
 
 impl SoundInfo {
+    /// `listeners`: all PCs, whether the board has them or not.
+    pub const EVERY_PC: u8 = (1 << PCS) - 1;
+
+    /// Who hears the microphone, if it is one host.
+    pub fn listener(&self) -> Option<Host> {
+        if self.listeners.count_ones() == 1 { Host::from_index(self.listeners.trailing_zeros() as usize) } else { None }
+    }
+
     pub const NONE: SoundInfo = SoundInfo {
         state: SoundState::NoCard,
         port: None,
@@ -933,7 +946,7 @@ impl SoundInfo {
         playing: 0,
         stops: 0,
         lost: 0,
-        listener: None,
+        listeners: 0,
         wireless: 0,
     };
 }
@@ -4176,7 +4189,7 @@ impl Response {
                 w.u8(s.playing)?;
                 w.u32(s.stops)?;
                 w.u32(s.lost)?;
-                w.u8(s.listener.map_or(0xFF, |p| p as u8))?;
+                w.u8(s.listeners)?;
                 w.u8(s.wireless)?;
             }
             Response::Outputs { host, offered, taken } => {
@@ -4623,10 +4636,7 @@ impl DeviceMsg {
                 playing: r.u8()?,
                 stops: r.u32()?,
                 lost: r.u32()?,
-                listener: match r.u8()? {
-                    0xFF => None,
-                    p => Some(p.try_into()?),
-                },
+                listeners: r.u8()?,
                 wireless: r.u8()?,
             }),
             req::GET_OUTPUTS => Response::Outputs { host: r.u8()?.try_into()?, offered: r.u8()?, taken: r.u8()? },
@@ -4837,6 +4847,7 @@ mod tests {
             Request::SetConfig(ConfigValue::SoundMaster(SoundVolume { percent: 0, muted: true })),
             Request::SetConfig(ConfigValue::SoundVolume(3, SoundVolume::FULL)),
             Request::SetConfig(ConfigValue::MicRoute(MicRoute::Pc4)),
+            Request::SetConfig(ConfigValue::MicRoute(MicRoute::Every)),
             Request::SetConfig(ConfigValue::MicVolume(SoundVolume::HALF)),
             Request::SetConfig(ConfigValue::PhoneVolume(SoundVolume { percent: 30, muted: true })),
             Request::SetConfig(ConfigValue::HopAccel(Accel::Adaptive)),
@@ -5124,7 +5135,7 @@ mod tests {
                     playing: 0b11,
                     stops: 7,
                     lost: 2,
-                    listener: Some(Host::Bt2),
+                    listeners: 1 << Host::Bt2.index(),
                     wireless: wireless_sound::PHONE | wireless_sound::HEADSET_PLAYS,
                 }),
             ),

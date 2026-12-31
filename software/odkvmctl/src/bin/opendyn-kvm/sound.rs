@@ -1,4 +1,4 @@
-//! The Audio page: the USB sound card (DAC) on a front port that every PC plays to, the mix, and which PC hears the
+//! The Audio page: the USB sound card (DAC) on a front port that every PC plays to, the mix, and which PCs hear the
 //! card's microphone. On the ESP32-S31 port also a Bluetooth headset, which gets the same mix, and a phone or the
 //! Bluetooth hosts, which play into it. Shown while there is such a device, or while the PCs have the KVM's sound card
 //! or microphone.
@@ -33,6 +33,7 @@ fn route(s: &Snapshot) -> MicRoute {
 fn route_name(r: MicRoute) -> String {
     match r {
         MicRoute::Off => fl!("sound-mic-off"),
+        MicRoute::Every => fl!("sound-mic-every"),
         MicRoute::Active => fl!("sound-mic-active"),
         MicRoute::Pc1 => "PC1".into(),
         MicRoute::Pc2 => "PC2".into(),
@@ -41,9 +42,12 @@ fn route_name(r: MicRoute) -> String {
     }
 }
 
-/// The PC a route is fixed to.
-fn fixed(r: MicRoute) -> Option<Pc> {
-    r.listener(None).and_then(Host::as_pc)
+/// The routes there are for the PCs the KVM has, every PC first.
+fn routes(s: &Snapshot) -> impl Iterator<Item = MicRoute> {
+    let missing =
+        |r: MicRoute| Pc::PANEL.into_iter().any(|pc| !s.has_pc(pc) && r.listeners(None) == 1 << Host::pc(pc).index());
+    let others = MicRoute::ALL.iter().copied().filter(|r| *r != MicRoute::Every);
+    core::iter::once(MicRoute::Every).chain(others).filter(move |r| !missing(*r))
 }
 
 fn listener_name(s: &Snapshot, h: Host) -> String {
@@ -143,8 +147,9 @@ impl App {
 
     fn microphone(&mut self, ui: &mut Ui, s: &Snapshot) {
         card(ui, &fl!("sound-mic"), |ui| {
-            let (text, color) = match (s.sound.microphone, s.sound.listener) {
+            let (text, color) = match (s.sound.microphone, s.sound.listener()) {
                 (false, _) => (fl!("cli-sound-no-mic"), WARN),
+                (true, None) if s.sound.listeners != 0 => (fl!("cli-sound-mic-every"), GOOD),
                 (true, None) => (fl!("cli-sound-mic-nobody"), WARN),
                 (true, Some(h)) => (fl!("cli-sound-mic", pc = listener_name(s, h)), GOOD),
             };
@@ -153,7 +158,7 @@ impl App {
             egui::Grid::new("sound-mic").num_columns(4).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label(fl!("sound-mic-route"));
                 egui::ComboBox::from_id_salt("sound-mic-route").selected_text(route_name(now)).show_ui(ui, |ui| {
-                    for &r in MicRoute::ALL.iter().filter(|r| fixed(**r).is_none_or(|pc| s.has_pc(pc))) {
+                    for r in routes(s) {
                         if ui.selectable_label(r == now, route_name(r)).clicked() && r != now {
                             self.set(ConfigValue::MicRoute(r));
                         }

@@ -995,7 +995,8 @@ dropped. Each connection has a task of its own and holds its slot from the momen
   but for a `stay-fast` host the short interval all the time (`fast`). A host that is to have the short interval and
   sets another, or a latency, is asked again, up to 5 times, 1 s after the change and then ever later (`ASK_AGAIN`,
   0.1.90): macOS sets latency 22 when it starts the keyboard, which left a `stay-fast` Mac with stuttering keys and
-  pointer until it reconnected.
+  pointer until it reconnected. Over L2CAP every other of these asks for exactly 15 ms (`PLAIN_INTERVAL`, 0.1.97): a Mac
+  doesn't take 7.5–15 ms that way, and stayed on 45 ms on the ESP32-C3, which asks over L2CAP only (2026-12-31).
   A host that made 15 ms of the 7.5–15 ms is then asked for exactly 11.25 ms, at most twice (`HID_INTERVAL`, 0.1.92:
   Apple's guidelines are said to allow a keyboard or mouse that); one that refuses keeps 15 ms, as the one Mac tried did
   ("Unacceptable Connection Parameters", 2026-12-30). And the app's refresh
@@ -1586,7 +1587,7 @@ from source.
     the mix (`firmware/common/src/audio.rs`) share: three rings, and who is there and wants what.
   - **Data:** a phone's packets are up to 1,021 bytes, more than bt-hci's buffer, so `split.rs` takes Classic's data out
     below it (`Tap`). Voice packets end there too: each one that comes is answered with one.
-  - **The microphone** is asked for only while the PC that hears it records (`LinkMsg::Volume`, §6), as it stops the
+  - **The microphone** is asked for only while a PC that hears it records (`LinkMsg::Volume`, §6), as it stops the
     music: suspend the stream, agree on the codec, open the voice link; back 2 s after the recording ends.
   - **Driver:** `firmware/esp32s31/esp-radio` is esp-radio 1.0.0-rc.0 with one voice link (its changes marked
     "OpenDynKVM:"); upstream has none on this chip.
@@ -1936,7 +1937,7 @@ yet); events use request id 0.
 | 0x37 `GetBox` | entry n of the LINK devices on the KVM's chains (a middle port, a front port): where (port, hop), UID, kind, firmware, hardware revision, whether it speaks this protocol, and a video switch's input, inputs with HPD, monitor and EDID; none past the last |
 | 0x38 `BoxSelect` / 0x39 `BoxIdentify` | a box by its entry: put its video switch on input n now, or on none, retraining as its settings say, until the next switch (`Locked` where switching from software isn't allowed); blink its LED for n seconds |
 | 0x3A `GetBaseLayer` / 0x3B `SetBaseLayer` | a device and its base layer (0: none, 1–7); kept with the device's identity (§4.11), `NoDevice` while nothing is there, `Set` is a configuration change |
-| 0x3C `GetSound` | the sound output: state (no card, starting, playing, failed, Class 2 only, no 48 kHz / 16-bit stereo), port, has a microphone, the card's clock against the KVM's (ppm), packets sent, missed, failed, the PCs playing (bits), pauses and breaks of their sound, pieces of it lost, the host that hears the microphone (0xFF: none); then Bluetooth's part (bits: a phone connected, playing; a headset connected, playing, its microphone in use) |
+| 0x3C `GetSound` | the sound output: state (no card, starting, playing, failed, Class 2 only, no 48 kHz / 16-bit stereo), port, has a microphone, the card's clock against the KVM's (ppm), packets sent, missed, failed, the PCs playing (bits), pauses and breaks of their sound, pieces of it lost, the hosts that hear the microphone if they record (bits: PC1–PC4, then the Bluetooth host slots); then Bluetooth's part (bits: a phone connected, playing; a headset connected, playing, its microphone in use) |
 | 0x3D `SoundTest` | play a 1 kHz tone at −20 dB on the sound card for n seconds (0 stops); `NoDevice` without a card |
 | 0x28 `GetCalibration` / 0x29 `SetCalibration` | a device and its gamepad axis 0–9: minimum, centre, maximum (i16) and deadzone (256ths); kept with the device's identity, `Set` is a configuration change |
 
@@ -2008,7 +2009,7 @@ yet); events use request id 0.
 | 0x0120–0x0127 | switch box settings slot 0–7, for a box on the KVM's chains: its UID (12 bytes; all zero = free), the host of video input A, B, C (0 none, as the screen slots' hosts), retrain the link on a switch; a box without a slot gets A = PC1, B = PC2, C = PC3, retrain on (link-protocol.md §12) |
 | 0x0130 | sound-card: the PCs get a sound card that plays on the KVM's sound output (default off; a change reconnects the KVM to the PCs) |
 | 0x0131 | sound-master: the volume of everything (u8: 0–100 %, bit 7 muted; default 50) |
-| 0x0132 | mic-route: who hears the DAC's microphone: 0 off (default, the PCs have none), 1 the active PC, 2–5 PC1–PC4 (a change from or to off reconnects the KVM to the PCs) |
+| 0x0132 | mic-route: who hears the DAC's microphone: 0 off (default, the PCs have none), 1 the active PC, 2–5 PC1–PC4, 6 every PC (0.1.98, protocol 25; not the Bluetooth hosts); it is sent only to those that record (a change from or to off reconnects the KVM to the PCs) |
 | 0x0133 | mic-volume: its volume, as sound-master (default 100) |
 | 0x0134–0x0137 | sound-volume-pc1 … pc4: each PC's volume in the mix, the same way (default 100) |
 | 0x0138 | sound-volume-phone: a Bluetooth phone's, the same way (the ESP32-S31 port only, §4.15) |
@@ -2127,7 +2128,7 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   - `odkvmctl diag`: the diagnostics, graded (§8.4);
   - `odkvmctl sound`, `odkvmctl sound test [<seconds>]`: DAC Share, that is the USB sound card on
     a front port and the PCs playing on it, and a test tone; the mix is `odkvmctl config set sound-card on`,
-    `sound-master 50`, `sound-volume-pc1 "80 muted"`, `sound-volume-phone`, `mic-route off|active|pc1|pc2|pc3|pc4`, `mic-volume 80`;
+    `sound-master 50`, `sound-volume-pc1 "80 muted"`, `sound-volume-phone`, `mic-route off|every|active|pc1|pc2|pc3|pc4`, `mic-volume 80`;
   - `odkvmctl identify [<seconds>]`, `odkvmctl update [<file or folder>] [--module]` (default: the firmware shipped
     with the program; over a PC port to the KVM that answers there, the RP2354B's and then, once the KVM is back and
     its module asks for it, the module's; otherwise onto a board in its bootloader on the recovery port, §4.9 "Recovery

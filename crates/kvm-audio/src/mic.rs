@@ -18,7 +18,7 @@ const MOST: usize = 3 * TARGET;
 pub const MAX_BYTES: usize = MAX_FRAMES * 2;
 
 /// A USB packet of `channels` 16-bit channels as mono frames at `gain` ([`crate::mix::Volume::gain`]).
-pub fn mono(packet: &[u8], channels: u8, gain: i32) -> impl Iterator<Item = Frame> + '_ {
+pub fn mono(packet: &[u8], channels: u8, gain: i32) -> impl Iterator<Item = Frame> + Clone + '_ {
     let n = channels.max(1) as usize;
     packet.chunks_exact(2 * n).map(move |c| {
         let sum: i32 = c.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]]) as i32).sum();

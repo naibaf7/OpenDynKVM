@@ -909,6 +909,66 @@ mod tests {
         assert_eq!(buttons_at(&run(&mut app, vec![]), pages::REMOVE).len(), 1);
     }
 
+    /// The Audio page's microphone: "every PC" is the first choice of its list, and picking it sets it on the KVM.
+    #[test]
+    fn every_pc_is_the_first_choice_for_the_microphone() {
+        use kvm_proto::ctrl::MicRoute;
+        let (ctx, mut app, shared) = simulated();
+        ctx.enable_accesskit();
+        let route = || {
+            let s = shared.lock().unwrap();
+            config(s.snap.as_ref()?, |v| if let ConfigValue::MicRoute(r) = v { Some(*r) } else { None })
+        };
+        let wait = |want: MicRoute| {
+            let deadline = odkvmctl::time::Instant::now() + odkvmctl::time::Duration::from_secs(6);
+            while route() != Some(want) {
+                assert!(odkvmctl::time::Instant::now() < deadline, "never: {want:?}");
+                std::thread::sleep(odkvmctl::time::Duration::from_millis(20));
+            }
+        };
+        app.send(UiCmd::Config(ConfigValue::MicRoute(MicRoute::Active)));
+        wait(MicRoute::Active);
+        app.page = Page::Sound;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        let mut run = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            app.logic(&ctx, &mut frame);
+            let mut out = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out
+        };
+        let mut click = |app: &mut App, at: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            run(app, vec![egui::Event::PointerMoved(at), button(true)]);
+            run(app, vec![button(false)]);
+            run(app, vec![]);
+            run(app, vec![])
+        };
+        let out = click(&mut app, egui::Pos2::ZERO);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let list = nodes.iter().find(|(_, n)| {
+            n.role() == egui::accesskit::Role::ComboBox && n.value() == Some(fl!("sound-mic-active").as_str())
+        });
+        let r = list.and_then(|(_, n)| n.bounds()).expect("no list of who hears it");
+        let out = click(&mut app, egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32));
+        let every = buttons_at(&out, &fl!("sound-mic-every"))[0];
+        assert!(every.y < buttons_at(&out, &fl!("sound-mic-off"))[0].y);
+        click(&mut app, every);
+        wait(MicRoute::Every);
+    }
+
     /// A KVM whose firmware speaks another protocol: the window reads nothing but its identity, every page says so and
     /// leads to the Firmware page, which offers the update.
     #[test]
@@ -933,7 +993,7 @@ mod tests {
         {
             let s = shared.lock().unwrap();
             assert!(s.snap.is_none());
-            assert!(s.error.as_deref().is_some_and(|e| e.contains("0.1.")), "{:?}", s.error);
+            assert!(s.error.as_deref().is_some_and(|e| e.contains(env!("CARGO_PKG_VERSION"))), "{:?}", s.error);
         }
         let mut frame = eframe::Frame::_new_kittest();
         let mut run = |app: &mut App, events: Vec<egui::Event>| {
@@ -1514,6 +1574,11 @@ mod tests {
             // The Ports page down to the Aux 2 port (OPENDYN_SIM_BT=dongle: the wireless module on it).
             app.page = Page::Ports;
             shot(&mut app, format!("{theme_name}-ports-full.ppm"), 1300);
+            // The Audio page down to the microphone (OPENDYN_SIM_BT=sound: a sound card that has one).
+            app.set(ConfigValue::MicRoute(kvm_proto::ctrl::MicRoute::Every));
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            app.page = Page::Sound;
+            shot(&mut app, format!("{theme_name}-sound-full.ppm"), 1300);
             // The Settings page down to the backup card.
             app.page = Page::Settings;
             shot(&mut app, format!("{theme_name}-settings-full.ppm"), 1300);

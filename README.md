@@ -33,11 +33,12 @@ Keyboards without their own remapping can be remapped on the KVM with the Vial a
 - **Wireless** (with the module): up to four more hosts (laptops, tablets, phones) use the KVM's keyboard and mouse
   over Bluetooth, and up to four Bluetooth keyboards, mice and gamepads work like devices on the front ports.
 - **DAC Share**: the PCs share one USB sound card (DAC) on Aux 1. It plays the sound of all four at once, and its
-  microphone goes to one PC at a time. Only for PCs connected by USB: Bluetooth hosts can't use it.
+  microphone goes to one PC or to all of them. Only for PCs connected by USB: Bluetooth hosts can't use it.
 
-**Status (2026-12-26):** hardware 0.21.0, described here, was ordered on 2026-12-14; nothing of it has run on a board
-yet. The one board built so far is a 0.12.0 (two PCs, a PWR/SERVICE port, three front ports, no Bluetooth module). The
-same firmware serves both.
+**Status (2026-12-31):** firmware and host software 0.2.0 are the first production-ready release, for macOS, Linux and
+Windows alike. The hardware is still at the prototype stage: 0.21.0, described here, was ordered on 2026-12-14, and
+nothing of it has run on a board yet. The one board built so far is a 0.12.0 (two PCs, a PWR/SERVICE port, three front
+ports, no Bluetooth module). The same firmware serves both.
 What has been verified on a board and what has not: [DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status).
 
 **Video switch boxes:** two 3:1 boxes switch the monitor along with the KVM, one for Type A and one for Type B video
@@ -60,7 +61,7 @@ not ordered yet.
 | [`DEVELOPMENT.md`](DEVELOPMENT.md) | Building the firmware and the host software, changing the board, bring-up status |
 | [`hardware/jlcpcb.md`](hardware/jlcpcb.md) | Ordering the board from JLCPCB |
 | [`hardware/errata.md`](hardware/errata.md) | Faults of boards already ordered, their workarounds and fixes |
-| [`qualified_hardware.md`](qualified_hardware.md) | Mice, keyboards, gamepads and hosts that have been tried, by hardware type |
+| [`qualified_hardware.md`](qualified_hardware.md) | Mice, keyboards, gamepads, sound cards and computers that have been tried, by hardware type |
 
 ## Getting a board
 
@@ -191,8 +192,9 @@ Windows needs no drivers.
   **DAC Share:** a USB sound card (DAC) belongs on Aux 1: the KVM takes it over there without a setting (on another
   port, set it to `normalized`). `odkvmctl config set sound-card on`, or the app's Audio page, then gives every PC a
   sound card that plays there, all PCs at once, each with its own volume. If the DAC has a microphone,
-  `odkvmctl config set mic-route active` gives it to the PC that has the keyboard, `pc1` to `pc4` to one PC for good; it
-  takes one of the 3 endpoints above. Tried on hardware: playing with two PCs, the microphone with one.
+  `odkvmctl config set mic-route every` gives it to every PC that records, `active` to the PC that has the keyboard,
+  `pc1` to `pc4` to one PC for good; it takes one of the 3 endpoints above. Tried on hardware: playing with two PCs, the
+  microphone with one.
 
   **Bluetooth hosts can't use DAC Share:** the KVM carries no sound over Bluetooth, neither from laptops, tablets and
   phones paired with it nor to Bluetooth headphones. A paired host keeps playing on its own output; to share the DAC,
@@ -366,7 +368,7 @@ fixed in the 0.21.0 design:
 Bluetooth works on the 0.12.0 board with an ESP32-C3 board on a front port (pairing, switching, screen hop onto a
 wireless host), and the PS5 controller with an ESP32 one. Not yet tried on a board: anything of 0.21.0 (PC3 / PC4, Aux 1,
 the power muxes, the Bluetooth module on the board, the switch boxes), standby with
-remote wakeup, switching monitor inputs over DDC/CI, and the AT32F405 recovery paths; the full list is in
+remote wakeup, and the AT32F405 recovery paths; the full list is in
 [DEVELOPMENT.md](DEVELOPMENT.md#bring-up-status). The Windows installer and the Linux packages are not signed yet.
 
 ## Licensing

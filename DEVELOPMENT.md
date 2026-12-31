@@ -177,8 +177,8 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 |---|---|---|
 | Hardware | **0.21.0** ordered 2026-12-14 (the second prototype run, with Type B on one panel). **0.12.0** is the one board built so far (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports, or `HARDWARE_VERSION_1` / `HARDWARE_VERSION_2` for the boards to come |
 | Extension boxes (Type A and Type B) | **0.2.0**: Type B ordered 2026-12-14 on the KVM's panel, Type A not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
-| Firmware, the main chip and both AT32F405s alike | **0.1.96** | `kvm_proto::FIRMWARE_VERSION` |
-| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.1.96** | `version` in the root `Cargo.toml` |
+| Firmware, the main chip and both AT32F405s alike | **0.2.0** | `kvm_proto::FIRMWARE_VERSION` |
+| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.2.0** | `version` in the root `Cargo.toml` |
 
 - **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, made from
   0.21.0, and 2.0.0 a new design.
@@ -237,7 +237,7 @@ Always route with `--live` and run the checks after every routing run; the route
 ## Bring-up status
 
 The one board built so far is a 0.12.0 (two PCs, a PWR/SERVICE port, three front ports, no Bluetooth module); it ran
-firmware 0.1.17 at its last check. Faults of the board itself, with their workarounds, are in
+firmware 0.1.98 at its last check (2026-12-31). Faults of the board itself, with their workarounds, are in
 [hardware/errata.md](hardware/errata.md). Nothing of 0.21.0 has run on hardware yet.
 
 **Verified on that board:**
@@ -252,10 +252,15 @@ firmware 0.1.17 at its last check. Faults of the board itself, with their workar
 - DAC Share (0.1.84, 2026-12-30): a Sound Blaster G8 (its USB-2 port) on Aux 2, played by two PCs at once, clean while
   the mouse moves. When the G8 plays nothing although the KVM sends, its own state may be stuck: it also takes power
   from its other USB port, so only unplugging both for some seconds resets it.
+- DAC Share with the MacBook Neo, the Lenovo laptop (Windows 11) and the Linux PC, on the same G8.
 - DAC Share's microphone (0.1.86, 2026-12-30): the G8's, heard by PC1 on Linux, also after the G8 was detected again.
 - A Mac as a PC (0.1.85, 2026-12-30, macOS on Apple silicon): the software finds the KVM and updates it; moving, clicking
   and dragging work with the absolute pointer on an interface of its own (`abs-separate`).
-- DDC/CI reading two monitors on Linux, one over DisplayPort and one over HDMI.
+- A Mac over Bluetooth and its other functions (0.1.98, 2026-12-31, a MacBook Neo): Bluetooth as good as USB in use
+  (0.1.96 on the ESP32, 0.1.97 on an ESP32-C3), screen hop also between its two displays, DDC/CI, and the app.
+- DDC/CI on Linux (two monitors, one over DisplayPort and one over HDMI) and on the MacBook Neo: reading the monitors and
+  switching their input.
+- Windows 11 on a Lenovo P-series laptop: USB, Bluetooth, screen hop, DDC/CI and the app.
 
 **Still to check:**
 - **DAC Share's microphone** on a PC other than PC1 (PC3 and PC4 run at full speed), a card with clock feedback, and
@@ -271,23 +276,17 @@ firmware 0.1.17 at its last check. Faults of the board itself, with their workar
   - whether the AT32F405's resume signal passes the PC's USB2514B hub to a sleeping PC;
   - what each PC reports while shut down with standby power (auto-select waits 30 s for a PC with 5 V but no host);
   - the current actually saved.
-- **DDC/CI** switching inputs, and the Windows path.
 - **Screen hop with the cursor placed by the app** (0.1.27, protocol 10): exact on Windows' screens other than the main
   one, with the app running; tested in the engine and against a scripted KVM only.
 - **The supply judged from the measured 5 V** (0.1.28): the thresholds against a real weak port or long cable, the
   millisecond minimum of the PC-side chips, and how often a reboot shows as a dropout.
-- **macOS** (host software 0.1.27): compile-checked from Linux only. Still to run on a Mac: the app bundle, the KVM
-  found over hidapi, the screens detected, the cursor placed (after Accessibility is allowed), the tray in the menu
-  bar, start at login, and screen hop's `cursor-screen` mapping without the app (0.1.81; software.md §4.14
-  "Mapping"): two displays, the app quit; the pointer across onto the other display and back, quickly and slowly
-  (over Bluetooth, 2026-12-30: the push of 50 counts gets across, and a position in one go with it lands on the display
-  left), a drag of a window across, and the cursor taken to the other display with the trackpad, then the pointer moved.
-  Over Bluetooth with 0.1.96, a Mac paired anew works as well as over USB in use (2026-12-30; the pointer with buttons,
-  software.md §4.13). Still to try there: connecting again after the Mac's Bluetooth was off, and Windows, Linux and a
-  phone with that firmware, paired before and anew.
-  - DDC/CI (0.1.28): the monitors found and named, their input read and set, the capability string, on Apple silicon
-    (over USB-C/DisplayPort and over the HDMI port, which on some models takes chip address 0xB7) and on an Intel Mac
-    (the `IOI2CRequest` layout, and AMD's reply wait).
+- **macOS**, what the MacBook Neo hasn't shown: start at login; screen hop's `cursor-screen` mapping with the app quit
+  (software.md §4.14 "Mapping") and with the cursor taken to the other display by the trackpad; a paired Mac that
+  connects again after its own Bluetooth was off; and an Intel Mac at all, DDC/CI included (the `IOI2CRequest` layout,
+  and AMD's reply wait).
+- **Windows, Linux and phones over Bluetooth with 0.1.96 or later**, paired before and anew: the hosts see a second HID
+  service since 0.1.95, and both want an encrypted link since 0.1.96 (software.md §4.13).
+- **The microphone for every PC** (`mic-route every`, 0.1.98): two PCs recording at once while both play.
 - **Board 0.21.0** (firmware 0.1.68 on): ordered 2026-12-14, no board here yet. To check on the first one:
   - the board found as 0.21.0 (the app shows hardware 0.21.0 and four PCs), and a board with the TUSB320s silent shown
     as degraded;

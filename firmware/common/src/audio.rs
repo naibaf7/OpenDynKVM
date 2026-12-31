@@ -9,8 +9,8 @@
 //! `Source` reads at the card's speed; their mix is what the card gets. The test tone (`odkvmctl sound test`) plays
 //! instead of it.
 //!
-//! The card's microphone goes the other way ([`microphone`]), to the one PC that hears it; while there is none, it isn't
-//! even read.
+//! The card's microphone goes the other way ([`microphone`]), to the PCs that may hear it and record, each through a ring
+//! of its own; while nobody may hear it, it isn't even read.
 //!
 //! On a board with Bluetooth sound (`chip::wireless`, the ESP32-S31 port) a phone or a Bluetooth host is one more
 //! source of the mix, and a headset gets the mix as well, next to the card or instead of it. Its microphone is used
@@ -76,18 +76,20 @@ static RECORDING: AtomicU8 = AtomicU8::new(0);
 static STOPS: AtomicU32 = AtomicU32::new(0);
 static LOST: AtomicU32 = AtomicU32::new(0);
 
-/// The microphone, on its way to the link of the PC that hears it.
-static MIC: Ring<512> = Ring::new();
+/// The microphone, on its way to the links of the PCs that hear it.
+static MIC: [Ring<512>; PCS] = [const { Ring::new() }; PCS];
 static MIC_GAIN: AtomicI32 = AtomicI32::new(0);
-/// `Host` as a number (0: nobody).
-static LISTENER: AtomicU8 = AtomicU8::new(0);
+/// Who may hear it ([`SoundInfo::listeners`]).
+static LISTENERS: AtomicU8 = AtomicU8::new(0);
 /// There is a message's worth for a PC on AT32F405 n.
 pub static MIC_READY: [Signal<CriticalSectionRawMutex, ()>; 2] = [const { Signal::new() }; 2];
 /// Samples in a link message.
 const MIC_CHUNK: usize = AUDIO_CHUNK / 2;
 
-fn listener() -> Option<Host> {
-    Host::try_from(LISTENER.load(Ordering::Relaxed)).ok()
+/// Those who hear the microphone: they may, and they record.
+fn hearing() -> impl Iterator<Item = Host> {
+    let may = LISTENERS.load(Ordering::Relaxed);
+    Host::ALL.iter().copied().filter(move |h| may & 1 << h.index() != 0 && recording(*h))
 }
 
 /// Whether `h` records.
@@ -99,40 +101,43 @@ fn recording(h: Host) -> bool {
     }
 }
 
-/// A piece of the microphone, its volume applied, to the one who hears it.
-fn hear(h: Host, samples: impl IntoIterator<Item = Frame>) {
-    match (h.as_pc(), chip::wireless()) {
-        (Some(pc), _) => {
-            MIC.push(samples);
-            if MIC.len() >= MIC_CHUNK {
+/// A piece of the microphone, its volume applied, to everyone who hears it. (Without a reader it would only grow old.)
+fn hear(samples: impl Iterator<Item = Frame> + Clone) {
+    for h in hearing() {
+        if let Some(pc) = h.as_pc() {
+            let ring = &MIC[pc.index()];
+            ring.push(samples.clone());
+            if ring.len() >= MIC_CHUNK {
                 MIC_READY[crate::link::at(pc).0].signal(());
             }
+        } else if let Some(w) = chip::wireless() {
+            // Never more than one of those: they share the ring.
+            w.host_microphone.push(samples.clone());
         }
-        // Without a reader it would only grow old.
-        (None, Some(w)) if recording(h) => {
-            w.host_microphone.push(samples);
-        }
-        _ => {}
     }
 }
 
 /// The next piece of the microphone for a PC on AT32F405 `k`, as 16-bit mono (core 1).
 pub fn microphone(k: usize, buf: &mut [u8; AUDIO_CHUNK]) -> Option<Dev> {
-    let (link, dev) = crate::link::at(listener()?.as_pc()?);
-    if link != k {
-        return None;
+    for pc in Pc::PANEL {
+        let (link, dev) = crate::link::at(pc);
+        if link != k {
+            continue;
+        }
+        let ring = &MIC[pc.index()];
+        // What waited while the link was down is old.
+        if ring.len() > 6 * MIC_CHUNK {
+            ring.skip_to(MIC_CHUNK);
+        }
+        if ring.len() < MIC_CHUNK {
+            continue;
+        }
+        for b in buf.as_chunks_mut::<2>().0 {
+            *b = ring.pop()?[0].to_le_bytes();
+        }
+        return Some(dev);
     }
-    // What waited while the link was down is old.
-    if MIC.len() > 6 * MIC_CHUNK {
-        MIC.skip_to(MIC_CHUNK);
-    }
-    if MIC.len() < MIC_CHUNK {
-        return None;
-    }
-    for b in buf.as_chunks_mut::<2>().0 {
-        *b = MIC.pop()?[0].to_le_bytes();
-    }
-    Some(dev)
+    None
 }
 
 /// Sound from `pc` (core 1).
@@ -168,7 +173,7 @@ pub fn set_levels(l: SoundLevels) {
     MASTER.store(gain(l.master), Ordering::Relaxed);
     PHONE_GAIN.store(gain(l.phone), Ordering::Relaxed);
     MIC_GAIN.store(gain(l.mic), Ordering::Relaxed);
-    LISTENER.store(l.listener.map_or(0, |h| h as u8), Ordering::Relaxed);
+    LISTENERS.store(l.listeners, Ordering::Relaxed);
     if let Some(w) = chip::wireless() {
         w.offer(l.card, l.microphone);
     }
@@ -277,7 +282,7 @@ pub fn info() -> SoundInfo {
         stops: STOPS.load(Ordering::Relaxed),
         lost: LOST.load(Ordering::Relaxed),
         // The engine knows.
-        listener: None,
+        listeners: 0,
     }
 }
 
@@ -369,7 +374,7 @@ impl Sound {
             // The card's microphone comes first; and a headset's costs it the music's quality, so only while
             // somebody records.
             let card = PORT.load(Ordering::Relaxed) != 0 && MICROPHONE.load(Ordering::Relaxed);
-            w.ask(sounding, listener().is_some_and(recording) && !card);
+            w.ask(sounding, hearing().next().is_some() && !card);
             if w.headset.connected() {
                 // What doesn't fit is lost: the radio is behind.
                 w.output.push(frames.iter().copied());
@@ -377,14 +382,16 @@ impl Sound {
         }
     }
 
-    /// The headset's microphone, as long as `frames`, to the one who hears it.
+    /// The headset's microphone, as long as `frames`, to everyone who hears it.
     fn wireless_microphone(&mut self, w: &Wireless, frames: &mut [Frame]) {
         // Read even while nobody hears it, so that it is never old.
         self.speech.set_rate(SPEECH_HZ);
         let speaks = self.speech.read(&w.microphone, frames);
-        let Some(h) = listener().filter(|_| speaks) else { return };
+        if !speaks {
+            return;
+        }
         let gain = MIC_GAIN.load(Ordering::Relaxed);
-        hear(h, frames.iter().map(|[s, _]| [((*s as i32 * gain) >> 15) as i16; 2]));
+        hear(frames.iter().map(|[s, _]| [((*s as i32 * gain) >> 15) as i16; 2]));
     }
 }
 
@@ -464,12 +471,12 @@ async fn play(plan: &Plan) -> Option<Plan> {
                 }
             }
         }
-        if let (Some(c), Some(h)) = (plan.capture, listener()) {
+        if let Some(c) = plan.capture.filter(|_| LISTENERS.load(Ordering::Relaxed) != 0) {
             let mut b = [0u8; MAX_PACKET];
             let room = (c.max_packet as usize).min(MAX_PACKET);
             match usbh::iso_in(plan.addr, c.ep, &mut b[..room]).await {
                 Ok(n) => {
-                    hear(h, mono(&b[..n], c.channels, MIC_GAIN.load(Ordering::Relaxed)));
+                    hear(mono(&b[..n], c.channels, MIC_GAIN.load(Ordering::Relaxed)));
                 }
                 Err(_) => {
                     ERRORS.fetch_add(1, Ordering::Relaxed);

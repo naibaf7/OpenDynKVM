@@ -1765,8 +1765,9 @@ fn sound(c: &mut Client) -> Result<()> {
         }
     }
     if s.state == S::Playing || headset.is_some() {
-        match (s.microphone, s.listener) {
+        match (s.microphone, s.listener()) {
             (false, _) => println!("{}", fl!("cli-sound-no-mic")),
+            (true, None) if s.listeners != 0 => println!("{}", fl!("cli-sound-mic-every")),
             (true, None) => println!("{}", fl!("cli-sound-mic-nobody")),
             (true, Some(h)) => {
                 let name = if h.bt_slot().is_some() { names::host_name(h) } else { h.name().to_uppercase() };
