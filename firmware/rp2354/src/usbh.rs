@@ -3,7 +3,8 @@
 //!
 //! - **EPX** (the one software-scheduled endpoint) carries every control transfer, one packet per transaction:
 //!   SETUP, each data packet, then the status packet. Control pipes share it through [`EPX_LOCK`], a transaction at a
-//!   time, so that a sound card's isochronous packet ([`iso_out`]) gets its turn every frame.
+//!   time, so that a sound card's isochronous packet ([`iso_out`]) gets its turn every frame. While one plays,
+//!   [`control_turns`] does those transactions, at the audio task's priority.
 //! - **Interrupt pipes** each own one of the 15 hardware-polled slots (`ADDR_ENDP1..15`, `INT_EP_CTRL`).
 //! - **The Bluetooth module on a front port** (software.md §4.13): its bulk endpoints are polled by interrupt slots too,
 //!   every millisecond (a device answers IN and OUT tokens the same whatever the host's schedule), so that EPX carries
@@ -23,6 +24,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering, compiler_fence};
 use core::task::Poll;
 
+use embassy_futures::select::{Either, select};
 use embassy_rp::pac;
 use embassy_rp::pac::usb::regs::{AddrEndp, AddrEndpX, BuffStatus, Int, SieCtrl, SieStatus};
 use embassy_rp::pac::usb_dpram::regs::{EpBufferControl, EpControl};
@@ -31,7 +33,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::{Mutex, MutexGuard};
 use embassy_sync::signal::Signal;
 use embassy_sync::waitqueue::AtomicWaker;
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embassy_usb_driver::host::{
     DeviceEvent, HostError, PipeError, SplitInfo, SplitSpeed, TimeoutConfig, UsbHostAllocator, UsbHostController,
     UsbPipe, pipe,
@@ -47,7 +49,8 @@ const EPX_CTRL: usize = DPRAM + 0x100;
 const EPX_DATA_OFFSET: u16 = 0x180;
 /// The isochronous packets' buffer, behind the interrupt slots'.
 const ISO_DATA_OFFSET: u16 = 0x600;
-const ISO_ROOM: usize = 0x100;
+const ISO_ROOM: usize = 0x200;
+const _: () = assert!(kvm_audio::MAX_PACKET <= ISO_ROOM);
 const SLOTS: usize = 15;
 
 static EPX_WAKER: AtomicWaker = AtomicWaker::new();
@@ -65,6 +68,9 @@ static EPX_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 static CONTROL_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 /// EPX was let go: the audio task, which runs above the others, takes it before they do.
 static EPX_FREE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// A sound card gets its packets: control transactions go by [`control_turns`].
+static ISO_RUNS: AtomicBool = AtomicBool::new(false);
 
 struct Epx(Option<MutexGuard<'static, CriticalSectionRawMutex, ()>>);
 
@@ -170,6 +176,7 @@ fn epx_inte() -> Int {
     i.set_error_rx_overflow(true);
     i.set_error_bit_stuff(true);
     i.set_error_crc(true);
+    i.set_epx_stopped_on_nak(true);
     i
 }
 
@@ -197,6 +204,18 @@ pub fn on_interrupt() {
         EPX_EVENTS.fetch_or(st, Ordering::Release);
         EPX_WAKER.wake();
     }
+    if ints.epx_stopped_on_nak() {
+        r.nak_poll().modify(|w| w.set_epx_stopped_on_nak(true));
+        EPX_EVENTS.fetch_or(nak_event(), Ordering::Release);
+        EPX_WAKER.wake();
+    }
+}
+
+/// In [`EPX_EVENTS`]: the device NAKed, and the controller stopped for it. (`SIE_STATUS.NAK_REC` itself isn't used.)
+fn nak_event() -> u32 {
+    let mut s = SieStatus(0);
+    s.set_nak_rec(true);
+    s.0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,6 +244,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Target {
     addr: u8,
     ep: u8,
@@ -242,6 +262,21 @@ async fn epx(
     inbuf: &mut [u8],
     timeout: Duration,
 ) -> Result<usize, PipeError> {
+    // Without `stop_on_nak` it is never None.
+    epx_try(t, stage, data1, out, inbuf, timeout, false).await?.ok_or(PipeError::Timeout)
+}
+
+/// [`epx`]; with `stop_on_nak` the controller stops at the device's first NAK (None): nothing was transferred then, and
+/// the same transaction can be tried again.
+async fn epx_try(
+    t: &Target,
+    stage: Stage,
+    data1: bool,
+    out: &[u8],
+    inbuf: &mut [u8],
+    timeout: Duration,
+    stop_on_nak: bool,
+) -> Result<Option<usize>, PipeError> {
     let r = pac::USB;
     let iso = t.ty == EpType::ISOCHRONOUS;
     let buffer = if iso { ISO_DATA_OFFSET } else { EPX_DATA_OFFSET };
@@ -279,6 +314,11 @@ async fn epx(
         a.set_address(t.addr);
         a.set_endpoint(t.ep);
         a
+    });
+    r.nak_poll().modify(|w| {
+        w.set_stop_epx_on_nak(stop_on_nak);
+        // Written as 1: cleared.
+        w.set_epx_stopped_on_nak(true);
     });
     EPX_EVENTS.store(0, Ordering::Release);
     r.sie_status().write_value(SieStatus(epx_event_mask()));
@@ -331,16 +371,50 @@ async fn epx(
     if st.crc_error() || st.bit_stuff_error() {
         return Err(PipeError::BadResponse);
     }
+    if !st.trans_complete() && st.nak_rec() {
+        return Ok(None);
+    }
     if stage != Stage::In {
-        return Ok(0);
+        return Ok(Some(0));
     }
     let done = EpBufferControl(rd(EPX_BUF_CTRL));
     let n = (done.length(0) as usize).min(inbuf.len());
     copy_from_dpram(buffer, &mut inbuf[..n]);
-    Ok(n)
+    Ok(Some(n))
 }
 
-/// [`epx`] for a control transfer: EPX is free again after each transaction.
+/// The most a control transaction carries.
+const CONTROL_ROOM: usize = 64;
+
+/// A control transaction for [`control_turns`].
+struct Job {
+    id: u32,
+    target: Target,
+    stage: Stage,
+    data1: bool,
+    data: [u8; CONTROL_ROOM],
+    /// Bytes of `data` to send, or the most to receive.
+    len: usize,
+    timeout: Duration,
+}
+
+type JobDone = (u32, Result<([u8; CONTROL_ROOM], usize), PipeError>);
+
+// One at a time, by `CONTROL_LOCK`. The ids tell what is left of an abandoned one.
+static JOB: Signal<CriticalSectionRawMutex, Job> = Signal::new();
+static JOB_DONE: Signal<CriticalSectionRawMutex, JobDone> = Signal::new();
+static JOB_ABANDONED: Signal<CriticalSectionRawMutex, u32> = Signal::new();
+static JOB_ID: AtomicU32 = AtomicU32::new(0);
+
+struct AbandonOnDrop(u32);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        JOB_ABANDONED.signal(self.0);
+    }
+}
+
+/// [`epx`] for a control transfer: EPX is free again after each transaction. With [`CONTROL_LOCK`] held.
 async fn epx_once(
     t: &Target,
     stage: Stage,
@@ -349,8 +423,69 @@ async fn epx_once(
     inbuf: &mut [u8],
     timeout: Duration,
 ) -> Result<usize, PipeError> {
-    let _epx = Epx::lock().await;
-    epx(t, stage, data1, out, inbuf, timeout).await
+    if !ISO_RUNS.load(Ordering::Relaxed) {
+        let _epx = Epx::lock().await;
+        return epx(t, stage, data1, out, inbuf, timeout).await;
+    }
+    let id = JOB_ID.fetch_add(1, Ordering::Relaxed);
+    let mut data = [0; CONTROL_ROOM];
+    let len = if stage == Stage::In { inbuf.len() } else { out.len() }.min(CONTROL_ROOM);
+    if stage != Stage::In {
+        data[..len].copy_from_slice(&out[..len]);
+    }
+    JOB.signal(Job { id, target: *t, stage, data1, data, len, timeout });
+    let abandon = AbandonOnDrop(id);
+    loop {
+        let (of, r) = JOB_DONE.wait().await;
+        if of == id {
+            core::mem::forget(abandon);
+            let (data, n) = r?;
+            if stage == Stage::In {
+                inbuf[..n].copy_from_slice(&data[..n]);
+            }
+            return Ok(n);
+        }
+    }
+}
+
+/// Between two tries of a transaction that the device NAKs.
+const NAK_PAUSE: Duration = Duration::from_micros(250);
+
+/// The control transactions while a sound card plays; on the audio task's executor. EPX has to be let go as soon as a
+/// transaction is over: the tasks that want it may not run for 5 ms and more while the mouse moves, and a switch, which
+/// sends the keyboards their lock LEDs, cost about five sound packets that way, a crackle (until 0.2.0, 2027-01-01).
+/// For the same reason a NAK ends a try: a device may NAK for milliseconds.
+#[embassy_executor::task]
+pub async fn control_turns() -> ! {
+    loop {
+        let mut job = JOB.wait().await;
+        let id = job.id;
+        let abandoned = async { while JOB_ABANDONED.wait().await != id {} };
+        if let Either::Second(r) = select(abandoned, turns(&mut job)).await {
+            JOB_DONE.signal((id, r.map(|n| (job.data, n))));
+        }
+    }
+}
+
+/// Tries `job` until the device takes it.
+async fn turns(job: &mut Job) -> Result<usize, PipeError> {
+    let until = Instant::now() + job.timeout;
+    let sent = job.data;
+    loop {
+        {
+            let _epx = Epx::lock().await;
+            // A SETUP is never NAKed.
+            let stop = job.stage != Stage::Setup;
+            let (out, inbuf) = (&sent[..job.len], &mut job.data[..job.len]);
+            if let Some(n) = epx_try(&job.target, job.stage, job.data1, out, inbuf, job.timeout, stop).await? {
+                return Ok(n);
+            }
+        }
+        if Instant::now() >= until {
+            return Err(PipeError::Timeout);
+        }
+        Timer::after(NAK_PAUSE).await;
+    }
 }
 
 /// An isochronous transaction ends in the frame it is for, or the next.
@@ -360,10 +495,11 @@ fn iso_target(addr: u8, ep: u8, mps: u16) -> Target {
     Target { addr, ep: ep & 0x0F, preamble: false, ty: EpType::ISOCHRONOUS, mps: mps.min(ISO_ROOM as u16) }
 }
 
-/// Sends one isochronous packet (at most 256 bytes) right after the next SOF. Nothing acknowledges it. Only for the
+/// Sends one isochronous packet (at most [`ISO_ROOM`] bytes) right after the next SOF. Nothing acknowledges it. Only for the
 /// audio task.
 pub async fn iso_out(addr: u8, ep: u8, data: &[u8]) -> Result<(), PipeError> {
     let data = &data[..data.len().min(ISO_ROOM)];
+    ISO_RUNS.store(true, Ordering::Relaxed);
     let _epx = Epx::lock_audio().await;
     epx(&iso_target(addr, ep, data.len() as u16), Stage::Out, false, data, &mut [], ISO_TIMEOUT).await.map(|_| ())
 }
@@ -382,7 +518,9 @@ pub fn sound_channels(_n: u8) -> Option<SoundChannels> {
 }
 
 /// The sound card's streams end: nothing was held for them.
-pub fn iso_close() {}
+pub fn iso_close() {
+    ISO_RUNS.store(false, Ordering::Relaxed);
+}
 
 /// Before a device's endpoints take their slots: here nothing else ever has one of those.
 pub struct Opening(());

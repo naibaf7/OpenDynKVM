@@ -9,8 +9,8 @@ use kvm_proto::ctrl::{
     DevicePairing, ErrorCode, FaultKind, FwState, GamepadOut, HOP_CORNER_MAX, HOP_RESISTANCE_MAX, HOP_SPEED, HopState,
     Host, Hotkey, HotkeyAction, HotkeyBinding, HotkeyKind, KeyAction, LearnEnd, LinkState, MAX_ARRANGEMENTS,
     MAX_PROFILES, Mapping, MicRoute, MiddleState, PCS, PROFILE_NAME_MAX, PcInfo, Polling, Port, PortMode, PortState,
-    PowerSource, ProfileName, Rgb, Routing, Screen, SoundVolume, Speed, Status, Supply, SwitchSource, Units, VialMode,
-    class, diag, key,
+    PowerSource, ProfileName, Rgb, Routing, Screen, SoundQuality, SoundVolume, Speed, Status, Supply, SwitchSource, Units,
+    VialMode, class, diag, key,
 };
 use kvm_proto::link::bt::appearance;
 
@@ -922,6 +922,8 @@ pub const CONFIG_NAMES: &[(&str, u16)] = &[
     ("sound-master", key::SOUND_MASTER),
     ("mic-route", key::MIC_ROUTE),
     ("mic-volume", key::MIC_VOLUME),
+    ("sound-quality", key::SOUND_QUALITY),
+    ("mic-quality", key::MIC_QUALITY),
     ("sound-volume-pc1", key::SOUND_VOLUME_BASE),
     ("sound-volume-pc2", key::SOUND_VOLUME_BASE + 1),
     ("sound-volume-pc3", key::SOUND_VOLUME_BASE + 2),
@@ -1137,6 +1139,9 @@ pub fn format_value(v: &ConfigValue) -> String {
         | ConfigValue::AbsSeparate(b)
         | ConfigValue::SoundCard(b) => on_off(*b),
         ConfigValue::MicRoute(r) => MIC_ROUTES.iter().find(|(m, _)| m == r).map_or("?", |(_, n)| n).into(),
+        ConfigValue::SoundQuality(q) | ConfigValue::MicQuality(q) => {
+            QUALITIES.iter().find(|(m, _)| m == q).map_or("?", |(_, n)| n).into()
+        }
         ConfigValue::SoundMaster(v)
         | ConfigValue::MicVolume(v)
         | ConfigValue::SoundVolume(_, v)
@@ -1161,6 +1166,26 @@ const MIC_ROUTES: [(MicRoute, &str); 7] = [
     (MicRoute::Pc3, "pc3"),
     (MicRoute::Pc4, "pc4"),
 ];
+
+const QUALITIES: [(SoundQuality, &str); 3] =
+    [(SoundQuality::Auto, "auto"), (SoundQuality::Bits16, "16"), (SoundQuality::Bits24, "24")];
+
+/// The sound card's format: `auto`, `16` or `24` (bits).
+fn parse_quality(s: &str) -> Result<SoundQuality, String> {
+    let name = s.trim().to_lowercase();
+    let found = QUALITIES.iter().find(|(_, n)| *n == name).map(|(q, _)| *q);
+    found.ok_or_else(|| fl!("parse-one-of", value = s, choices = "auto, 16, 24"))
+}
+
+/// The sound card's format in use, as in "24-bit, 48 kHz"; the microphone's behind it, if it has one.
+pub fn sound_format(s: &kvm_proto::ctrl::SoundInfo) -> Option<String> {
+    let (output, microphone) = (s.output_bits.to_string(), s.microphone_bits.to_string());
+    match (s.output_bits, s.microphone_bits) {
+        (0, _) => None,
+        (_, 0) => Some(fl!("sound-format", output = output)),
+        _ => Some(fl!("sound-format-mic", output = output, microphone = microphone)),
+    }
+}
 
 /// A volume: `0`–`100`, and `muted` behind it to keep it but play nothing.
 fn parse_volume(s: &str) -> Result<SoundVolume, String> {
@@ -1264,6 +1289,8 @@ pub fn parse_value(k: u16, s: &str) -> Result<ConfigValue, String> {
         }
         key::MIC_VOLUME => ConfigValue::MicVolume(parse_volume(s)?),
         key::PHONE_VOLUME => ConfigValue::PhoneVolume(parse_volume(s)?),
+        key::SOUND_QUALITY => ConfigValue::SoundQuality(parse_quality(s)?),
+        key::MIC_QUALITY => ConfigValue::MicQuality(parse_quality(s)?),
         k if let Some(i) = key::in_range(k, key::SOUND_VOLUME_BASE, PCS) => {
             ConfigValue::SoundVolume(i, parse_volume(s)?)
         }

@@ -429,40 +429,54 @@ async fn run_device(index: usize, handle: &Handle, info: &EnumerationInfo) {
     kvm::with(|e| e.port_slots(port, no_slot));
 
     // A sound card: played to while the engine has the port as the sound output (its mode can change meanwhile).
-    let card = kvm_audio::uac1::find(&config).ok();
+    let mut wish = kvm::with(|e| e.sound_wish());
+    let mut card = kvm_audio::uac1::pick(&config, wish).ok();
     let mut sound: Option<audio::Session> = None;
     let mut refused = false;
+    // It refused the format it was first set to: `card` has the other one.
+    let mut second = false;
     // It got no channel of the USB host. Tried again at every look: another device may go.
     let mut no_room = false;
 
     let mut bufs = [[0u8; 64]; 4];
     loop {
-        if let Some(card) = &card {
-            let wanted = kvm::with(|e| e.sound_port()) == Some(port);
-            if (refused || no_room) && !wanted {
+        if let Some(now) = card {
+            let (wanted, asked) = kvm::with(|e| (e.sound_port() == Some(port), e.sound_wish()));
+            let mut next = now;
+            if asked != wish || !wanted && second {
+                (wish, second) = (asked, false);
+                next = kvm_audio::uac1::pick(&config, wish).unwrap_or(now);
+            }
+            card = Some(next);
+            let stop = !wanted || next != now;
+            if (refused || no_room) && stop {
                 (refused, no_room) = (false, false);
                 audio::gone(port);
             }
-            if !wanted && sound.take().is_some() {
+            if stop && sound.take().is_some() {
                 // Its last packet is out before the stream closes.
                 Timer::after_millis(5).await;
-                if let Some(mic) = &card.capture {
-                    let off = kvm_audio::uac1::select(mic, false);
+                for s in now.capture.iter().chain([&now.playback]) {
+                    let off = kvm_audio::uac1::select(s, false);
                     let _ = ctl.control_out(&off.setup, off.data()).await;
                 }
-                let off = kvm_audio::uac1::select(&card.playback, false);
-                let _ = ctl.control_out(&off.setup, off.data()).await;
-            } else if wanted && sound.is_none() && !refused {
+            }
+            if wanted && sound.is_none() && !refused {
                 let claimed = {
                     let _opening = usbh::opening().await;
-                    audio::claim(card)
+                    audio::claim(&next)
                 };
-                if let Some((channels, card)) = claimed {
+                if let Some((channels, used)) = claimed {
                     no_room = false;
-                    match open_card(&mut ctl, &card).await {
-                        Ok(()) => sound = Some(audio::Session::start(port, info.device_address, &card, channels)),
+                    match open_card(&mut ctl, &used).await {
+                        Ok(()) => sound = Some(audio::Session::start(port, info.device_address, &used, channels)),
                         Err(e) => {
                             warn!("port {}: the sound card refused: {}", index, defmt::Debug2Format(&e));
+                            if !second && let Some(other) = other_format(&config, wish, &next) {
+                                uart_log!("port {}: the sound card refused {} bits", index, next.playback.bits);
+                                (card, second) = (Some(other), true);
+                                continue;
+                            }
                             audio::refused(port);
                             refused = true;
                         }
@@ -531,6 +545,17 @@ async fn run_device(index: usize, handle: &Handle, info: &EnumerationInfo) {
             }
         }
     }
+}
+
+/// `card` with an output of the other quality, if it has one.
+fn other_format(
+    config: &[u8],
+    wish: kvm_audio::uac1::Wish,
+    card: &kvm_audio::uac1::Card,
+) -> Option<kvm_audio::uac1::Card> {
+    use kvm_audio::uac1::{Quality, Wish, pick};
+    let output = if card.playback.bits > 16 { Quality::Bits16 } else { Quality::Bits24 };
+    pick(config, Wish { output, ..wish }).ok().filter(|c| c.playback != card.playback)
 }
 
 /// Sets a sound card up to play: its stream and its microphone's, 48 kHz, not muted.

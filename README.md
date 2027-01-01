@@ -193,8 +193,9 @@ Windows needs no drivers.
   port, set it to `normalized`). `odkvmctl config set sound-card on`, or the app's Audio page, then gives every PC a
   sound card that plays there, all PCs at once, each with its own volume. If the DAC has a microphone,
   `odkvmctl config set mic-route every` gives it to every PC that records, `active` to the PC that has the keyboard,
-  `pc1` to `pc4` to one PC for good; it takes one of the 3 endpoints above. Tried on hardware: playing with two PCs, the
-  microphone with one.
+  `pc1` to `pc4` to one PC for good; it takes one of the 3 endpoints above. The KVM uses the best
+  48 kHz format the DAC has, 16 or 24 bits; `sound-quality` and `mic-quality` (`auto`, `16`, `24`) choose another.
+  Tried on hardware: playing with 16 bits (two PCs at once) and with 24, the microphone with one PC.
 
   **Bluetooth hosts can't use DAC Share:** the KVM carries no sound over Bluetooth, neither from laptops, tablets and
   phones paired with it nor to Bluetooth headphones. A paired host keeps playing on its own output; to share the DAC,

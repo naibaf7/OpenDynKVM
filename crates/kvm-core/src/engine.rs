@@ -14,8 +14,8 @@ use kvm_proto::ctrl::{
     self, Advertised, AutoReason, BtPointer, ChainPort, ConfigValue, DEVICES, Device, DevicePairing, ErrorCode, Event,
     FaultKind, FwState, FwTarget, GamepadOut, HOSTS, HopState, Host, Hotkey, HotkeyAction, Info, KeyAction, LearnEnd,
     LinkState, MAX_ARRANGEMENTS, MicRoute, MiddleState, PCS, PORTS, Pc, PcInfo, Port, PortInfo, PortMode, PortState,
-    PowerSource, RebootTarget, Request, Response, Routing, SoundVolume, Speed, StringKind, SwitchSource, Target,
-    VialMode, status_flags,
+    PowerSource, RebootTarget, Request, Response, Routing, SoundQuality, SoundVolume, Speed, StringKind, SwitchSource,
+    Target, VialMode, status_flags,
 };
 use kvm_proto::link::bt::{
     DeviceState, EventKind as BtEventKind, HostState as BtHostState, control as btcontrol, host_flags as bthost,
@@ -3840,6 +3840,17 @@ impl Engine {
         }
     }
 
+    /// The formats the sound card is to be used with, where it has a choice.
+    pub fn sound_wish(&self) -> kvm_audio::uac1::Wish {
+        use kvm_audio::uac1::{Quality, Wish};
+        let quality = |q| match q {
+            SoundQuality::Auto => Quality::Auto,
+            SoundQuality::Bits16 => Quality::Bits16,
+            SoundQuality::Bits24 => Quality::Bits24,
+        };
+        Wish { output: quality(self.config.sound_quality), microphone: quality(self.config.mic_quality) }
+    }
+
     /// The active host, unless it is a Bluetooth host that hasn't the KVM as its sound device.
     fn hearing_host(&self) -> Option<Host> {
         let hears = |n| self.bt.host(n).is_some_and(|h| h.flags & kvm_proto::link::bt::host_flags::SOUND != 0);
@@ -5911,6 +5922,13 @@ mod tests {
         drain(&mut e);
         assert_eq!(ask(&mut e, Request::SoundTest(5)), Response::Ok);
         assert!(drain(&mut e).contains(&Output::SoundTest(5)));
+        use kvm_audio::uac1::{Quality, Wish};
+        assert_eq!(e.sound_wish(), Wish::default());
+        e.set_config(ConfigValue::SoundQuality(SoundQuality::Bits16), Origin::Device).unwrap();
+        e.set_config(ConfigValue::MicQuality(SoundQuality::Bits24), Origin::Device).unwrap();
+        assert_eq!(e.sound_wish(), Wish { output: Quality::Bits16, microphone: Quality::Bits24 });
+        // The PCs notice nothing of it.
+        assert!(!drain(&mut e).iter().any(|o| matches!(o, Output::DescriptorSetChanged | Output::Route { .. })));
         // Off: the KVM leaves it alone.
         e.set_config(ConfigValue::Mode(Device::Aux1, PortMode::Off), Origin::Device).unwrap();
         assert_eq!(e.sound_port(), None);

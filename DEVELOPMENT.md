@@ -177,8 +177,8 @@ Hardware, firmware and host software each carry a `major.minor.patch` version.
 |---|---|---|
 | Hardware | **0.21.0** ordered 2026-12-14 (the second prototype run, with Type B on one panel). **0.12.0** is the one board built so far (ordered as revision 12); the versions between were never built | `HW_VERSION` in `hardware/kvm/board.py` (printed on the board: the design's version) and `kvm_proto::HARDWARE_VERSION` (what the firmware reports: 0.12.0), or `kvm_proto::HARDWARE_VERSION_PCS4` (0.21.0) on a board where the firmware finds four rear PC ports, or `HARDWARE_VERSION_1` / `HARDWARE_VERSION_2` for the boards to come |
 | Extension boxes (Type A and Type B) | **0.2.0**: Type B ordered 2026-12-14 on the KVM's panel, Type A not ordered yet (0.1.0 was designed and never ordered) | `HW_VERSION` in `hardware/extension_base.py` (printed on the board: the design's version) |
-| Firmware, the main chip and both AT32F405s alike | **0.2.0** | `kvm_proto::FIRMWARE_VERSION` |
-| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.2.0** | `version` in the root `Cargo.toml` |
+| Firmware, the main chip and both AT32F405s alike | **0.2.2** | `kvm_proto::FIRMWARE_VERSION` |
+| Host software (`odkvmctl`, `opendyn-kvm`, the installers) | **0.2.2** | `version` in the root `Cargo.toml` |
 
 - **Hardware:** a new major version is a different board: 1.0.0 will be the mass-production board, made from
   0.21.0, and 2.0.0 a new design.
@@ -253,6 +253,10 @@ firmware 0.1.98 at its last check (2026-12-31). Faults of the board itself, with
   the mouse moves. When the G8 plays nothing although the KVM sends, its own state may be stuck: it also takes power
   from its other USB port, so only unplugging both for some seconds resets it.
 - DAC Share with the MacBook Neo, the Lenovo laptop (Windows 11) and the Linux PC, on the same G8.
+- DAC Share across a switch (0.2.1, 2027-01-01): 4 sound packets missed over 5 screen hops, where 0.1.98 missed 5 at one.
+  What the last ones wait for isn't known.
+- DAC Share with 24 bits (0.2.2, 2027-01-02): the G8's USB-1 port, which has 24 bits only and clock feedback: clean, and
+  none of 45,507 packets missed with PC1 playing.
 - DAC Share's microphone (0.1.86, 2026-12-30): the G8's, heard by PC1 on Linux, also after the G8 was detected again.
 - A Mac as a PC (0.1.85, 2026-12-30, macOS on Apple silicon): the software finds the KVM and updates it; moving, clicking
   and dragging work with the absolute pointer on an interface of its own (`abs-separate`).
@@ -263,8 +267,9 @@ firmware 0.1.98 at its last check (2026-12-31). Faults of the board itself, with
 - Windows 11 on a Lenovo P-series laptop: USB, Bluetooth, screen hop, DDC/CI and the app.
 
 **Still to check:**
-- **DAC Share's microphone** on a PC other than PC1 (PC3 and PC4 run at full speed), a card with clock feedback, and
-  more than two PCs at once.
+- **DAC Share with 24 bits** and the microphone on (the G8's USB-1 port has a 24-bit stereo one), or several PCs
+  playing: whether packets are missed (a 24-bit packet takes 0.2 ms of the frame each way).
+- **DAC Share's microphone** on a PC other than PC1 (PC3 and PC4 run at full speed), and more than two PCs at once.
 - **A front device that drops off during a PC switch or a mode change.** A receiver once stayed in probing (yellow
   LED) until it was replugged; 0.1.10 ends the old session, replugs the port on Hub-0 a few times, and no longer
   cycles VBUS. Not seen again so far.

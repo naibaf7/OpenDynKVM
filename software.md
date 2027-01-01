@@ -155,12 +155,26 @@ in host mode (RP2350 datasheet §12.7).
   taken back (`RpPipe::out_within`). Bulk over EPX, one transaction at a time with `NAK_POLL.STOP_EPX_ON_NAK`, was
   tried first: on the first dongle (2026-11-14) control transfers failed after it (the DTR/RTS that restart the chip),
   and writes broke off in the middle of programming.
-- **Isochronous packets** (`iso_out`, `iso_in`; the sound card) go over EPX too, with a buffer of
-  256 bytes at 0x600. Playback uses `SIE_CTRL.SOF_SYNC`: the controller sends the packet right after the next SOF. The
-  card's clock feedback is read straight after, in the same frame. Then EPX is free for about 0.6 ms. A device that NAKs
-  a control transfer holds EPX meanwhile, which can cost sound packets (counted, `odkvmctl sound`). The next packet is mixed
-  right after the last one went out, not after the pause. Tried with a card without clock feedback; the feedback is
-  **unverified on hardware**.
+- **Isochronous packets** (`iso_out`, `iso_in`; the sound card) go over EPX too, with a buffer of 512 bytes at 0x600
+  (the longest packet, 24 or 32 bits in 4 bytes, has 392). Playback uses `SIE_CTRL.SOF_SYNC`: the controller sends the
+  packet right after the next SOF. The card's clock feedback is read straight after, in the same frame. Then EPX is
+  free until 0.65 ms after the SOF (`READY_US`; `FrameClock` finds the SOF from when the packets were out), for the
+  control transfers and for the interrupt slots, which the controller polls only while EPX has nothing to do (RP2350
+  datasheet §12.7.3.9). Until 2027-01-02 it was free for 0.6 ms from the end of the packet, and with 24 bits the next
+  packet then came too late for its SOF about twice a second while the mouse moved. While a card plays, the control
+  transactions are done by a task on the audio task's executor (`usbh::control_turns`), which lets go of EPX the
+  moment one is over: the tasks that ask for them may not run for 5 ms and more while the mouse moves. One that the
+  device NAKs is stopped (`NAK_POLL.STOP_EPX_ON_NAK`) and tried again 0.25 ms later. Until 0.2.0 a switch, which sends
+  the keyboards their lock LEDs, cost about five sound packets (`odkvmctl sound` counts them as missed). The next
+  packet is mixed right after the last one went out, not after the pause, and while the microphone's packet comes in.
+  Tried with a card without clock feedback and with one that has it (a Sound Blaster G8's USB-2 and USB-1 ports).
+- **The sound card's format** (`kvm_audio::uac1::pick`, since 0.2.2): always 48 kHz, which is what the PCs send. Of the
+  card's 48 kHz formats, `sound-quality` and `mic-quality` choose 16 bits or more than 16 (in 3 or 4 bytes). `auto` is
+  more than 16 for playing, and 16 for the microphone if it has that, as the PCs get 16 bits of it anyway and the shorter
+  packet leaves more of the frame. A card without the chosen format is used with what it has, and one that refuses its
+  output's format is tried with the other. The mix has 24 bits inside. A change restarts the card, not the PCs' side.
+  Cards with 24 bits only (a Sound Blaster G8's USB-1 port) couldn't be used before; that one
+  plays cleanly (2027-01-02), its 24-bit microphone is **unverified on hardware**.
 - **Known limitation:** `SIE_STATUS` error flags are global, so an error on a hardware-polled interrupt slot (e.g. a
   device just unplugged) can fail a concurrent EPX transfer. Enumeration retries absorb it; RP2350's per-endpoint
   `EP_RX_ERROR`/`EP_TX_ERROR` registers could separate them if M1 shows it matters.
@@ -1937,7 +1951,7 @@ yet); events use request id 0.
 | 0x37 `GetBox` | entry n of the LINK devices on the KVM's chains (a middle port, a front port): where (port, hop), UID, kind, firmware, hardware revision, whether it speaks this protocol, and a video switch's input, inputs with HPD, monitor and EDID; none past the last |
 | 0x38 `BoxSelect` / 0x39 `BoxIdentify` | a box by its entry: put its video switch on input n now, or on none, retraining as its settings say, until the next switch (`Locked` where switching from software isn't allowed); blink its LED for n seconds |
 | 0x3A `GetBaseLayer` / 0x3B `SetBaseLayer` | a device and its base layer (0: none, 1–7); kept with the device's identity (§4.11), `NoDevice` while nothing is there, `Set` is a configuration change |
-| 0x3C `GetSound` | the sound output: state (no card, starting, playing, failed, Class 2 only, no 48 kHz / 16-bit stereo), port, has a microphone, the card's clock against the KVM's (ppm), packets sent, missed, failed, the PCs playing (bits), pauses and breaks of their sound, pieces of it lost, the hosts that hear the microphone if they record (bits: PC1–PC4, then the Bluetooth host slots); then Bluetooth's part (bits: a phone connected, playing; a headset connected, playing, its microphone in use) |
+| 0x3C `GetSound` | the sound output: state (no card, starting, playing, failed, Class 2 only, no 48 kHz stereo), port, has a microphone, the card's clock against the KVM's (ppm), packets sent, missed, failed, the PCs playing (bits), pauses and breaks of their sound, pieces of it lost, the hosts that hear the microphone if they record (bits: PC1–PC4, then the Bluetooth host slots); then Bluetooth's part (bits: a phone connected, playing; a headset connected, playing, its microphone in use); then the card's format in use, in bits: playing, and its microphone's (0: none; since protocol 26) |
 | 0x3D `SoundTest` | play a 1 kHz tone at −20 dB on the sound card for n seconds (0 stops); `NoDevice` without a card |
 | 0x28 `GetCalibration` / 0x29 `SetCalibration` | a device and its gamepad axis 0–9: minimum, centre, maximum (i16) and deadzone (256ths); kept with the device's identity, `Set` is a configuration change |
 
@@ -2013,6 +2027,8 @@ yet); events use request id 0.
 | 0x0133 | mic-volume: its volume, as sound-master (default 100) |
 | 0x0134–0x0137 | sound-volume-pc1 … pc4: each PC's volume in the mix, the same way (default 100) |
 | 0x0138 | sound-volume-phone: a Bluetooth phone's, the same way (the ESP32-S31 port only, §4.15) |
+| 0x0139 | sound-quality: the sound card's format for playing (0.2.2, protocol 26): 0 auto (default, the best it has), 1 16 bits, 2 24 bits; what it doesn't have is replaced by what it has (§4.2) |
+| 0x013A | mic-quality: its microphone's, the same way; auto is 16 bits if it has them |
 
 0x0030–0x003E are the active profile's modes and routings: the config item (§4.8) doesn't keep them, the profiles'
 are there.
@@ -2128,7 +2144,8 @@ measurement, a PC whose chip doesn't answer) are left out, so a host merges the 
   - `odkvmctl diag`: the diagnostics, graded (§8.4);
   - `odkvmctl sound`, `odkvmctl sound test [<seconds>]`: DAC Share, that is the USB sound card on
     a front port and the PCs playing on it, and a test tone; the mix is `odkvmctl config set sound-card on`,
-    `sound-master 50`, `sound-volume-pc1 "80 muted"`, `sound-volume-phone`, `mic-route off|every|active|pc1|pc2|pc3|pc4`, `mic-volume 80`;
+    `sound-master 50`, `sound-volume-pc1 "80 muted"`, `sound-volume-phone`, `mic-route off|every|active|pc1|pc2|pc3|pc4`, `mic-volume 80`,
+    and the card's format `sound-quality auto|16|24`, `mic-quality auto|16|24`;
   - `odkvmctl identify [<seconds>]`, `odkvmctl update [<file or folder>] [--module]` (default: the firmware shipped
     with the program; over a PC port to the KVM that answers there, the RP2354B's and then, once the KVM is back and
     its module asks for it, the module's; otherwise onto a board in its bootloader on the recovery port, §4.9 "Recovery

@@ -3,8 +3,9 @@
 //! The PC takes a packet per USB frame of its own, whose size is up to us. So the clocks are matched by a sample more or
 //! less in a packet now and then, and no sample is ever changed.
 
+use crate::mix::both;
 use crate::ring::Ring;
-use crate::{FRAMES_PER_MS, Frame, MAX_FRAMES};
+use crate::{FRAMES_PER_MS, Frame, MAX_FRAMES, narrow};
 
 /// Samples kept waiting: 5 ms, enough for the link to be stuck for 2.
 const TARGET: usize = 5 * FRAMES_PER_MS;
@@ -17,12 +18,15 @@ const MOST: usize = 3 * TARGET;
 /// The largest packet to a PC: [`MAX_FRAMES`] samples, mono, 16 bit.
 pub const MAX_BYTES: usize = MAX_FRAMES * 2;
 
-/// A USB packet of `channels` 16-bit channels as mono frames at `gain` ([`crate::mix::Volume::gain`]).
-pub fn mono(packet: &[u8], channels: u8, gain: i32) -> impl Iterator<Item = Frame> + Clone + '_ {
-    let n = channels.max(1) as usize;
-    packet.chunks_exact(2 * n).map(move |c| {
-        let sum: i32 = c.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]]) as i32).sum();
-        let v = ((sum / n as i32 * gain) >> 15) as i16;
+/// A USB packet of `channels` channels, `bytes` (2 to 4) per sample, as mono frames at `gain`
+/// ([`crate::mix::Volume::gain`]).
+pub fn mono(packet: &[u8], channels: u8, bytes: u8, gain: i32) -> impl Iterator<Item = Frame> + Clone + '_ {
+    let (n, size) = (channels.max(1) as usize, bytes.clamp(2, 4) as usize);
+    packet.chunks_exact(size * n).map(move |c| {
+        // The bits are at the top: 24 of them are all we need.
+        let sample = |b: &[u8]| b.iter().fold(0u32, |v, b| v >> 8 | (*b as u32) << 24) as i32 >> 8;
+        let sum: i32 = c.chunks_exact(size).map(sample).sum();
+        let v = narrow(both(sum / n as i32, gain));
         [v, v]
     })
 }
@@ -81,11 +85,20 @@ mod tests {
     fn mono_from_either() {
         let full = Volume::FULL.gain();
         let p: Vec<u8> = [100i16, 300, -32768, -32768].iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert_eq!(mono(&p, 2, full).collect::<Vec<_>>(), [[200, 200], [-32768, -32768]]);
-        assert_eq!(mono(&p, 1, full).count(), 4);
-        assert!(mono(&p, 1, 0).all(|f| f == [0, 0]));
+        assert_eq!(mono(&p, 2, 2, full).collect::<Vec<_>>(), [[200, 200], [-32768, -32768]]);
+        assert_eq!(mono(&p, 1, 2, full).count(), 4);
+        assert!(mono(&p, 1, 2, 0).all(|f| f == [0, 0]));
         // An odd rest is no sample.
-        assert_eq!(mono(&p[..7], 2, full).count(), 1);
+        assert_eq!(mono(&p[..7], 2, 2, full).count(), 1);
+        // The same with 24 bits, in three bytes and in four.
+        for bytes in [3u8, 4] {
+            let p: Vec<u8> = [100i32, 300, -32768, -32768]
+                .iter()
+                .flat_map(|v| (v << 16).to_le_bytes()[4 - bytes as usize..].to_vec())
+                .collect();
+            assert_eq!(mono(&p, 2, bytes, full).collect::<Vec<_>>(), [[200, 200], [-32768, -32768]]);
+            assert_eq!(mono(&p, 1, bytes, full).count(), 4);
+        }
     }
 
     /// A minute with the PC's clock off by `ppm`, samples arriving in lots of 32 and with the link stuck now and then:

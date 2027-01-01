@@ -13,7 +13,7 @@ pub const PAYLOAD_LEN: usize = REPORT_LEN - 2;
 /// The protocol's version. A host and the firmware talk only when theirs are the same: otherwise the host offers the
 /// firmware it came with, and nothing else (`GetInfo` and the `Fw*` requests are all it uses then). Raised with every
 /// change of a message, a config key or a value.
-pub const PROTOCOL_VERSION: u8 = 25;
+pub const PROTOCOL_VERSION: u8 = 26;
 
 /// Vendor usage page and usage of the control interface; hosts discover it by these, not by VID/PID.
 pub const USAGE_PAGE: u16 = 0xFF4B;
@@ -821,7 +821,7 @@ wire_enum! {
         Failed = 3,
         /// It speaks only USB Audio Class 2.
         Class2 = 4,
-        /// It has no 48 kHz, 16-bit, stereo output.
+        /// It has no 48 kHz stereo output of 16 bits or more.
         Format = 5,
         /// The other devices have all channels of the KVM's USB host. It starts once one of them goes.
         NoRoom = 6,
@@ -887,6 +887,16 @@ impl MicRoute {
     }
 }
 
+wire_enum! {
+    /// The format used with the sound card, each way. One it doesn't have is no obstacle: it gets what it has.
+    pub enum SoundQuality {
+        /// The best it has for playing; for its microphone 16 bits if it has them, which is what the PCs get.
+        Auto = 0,
+        Bits16 = 1,
+        Bits24 = 2,
+    }
+}
+
 /// The Bluetooth devices in the KVM's sound (`SoundInfo.wireless`): the ESP32-S31 port only. What a Bluetooth host does
 /// over LE Audio is in its slot's flags (`BtHostInfo.flags`).
 pub mod wireless_sound {
@@ -924,6 +934,9 @@ pub struct SoundInfo {
     pub listeners: u8,
     /// [`wireless_sound`].
     pub wireless: u8,
+    /// The card's format in use, in bits per sample: playing, and its microphone's (0: none in use).
+    pub output_bits: u8,
+    pub microphone_bits: u8,
 }
 
 impl SoundInfo {
@@ -948,6 +961,8 @@ impl SoundInfo {
         lost: 0,
         listeners: 0,
         wireless: 0,
+        output_bits: 0,
+        microphone_bits: 0,
     };
 }
 
@@ -2549,6 +2564,9 @@ pub mod key {
     pub const SOUND_VOLUME_BASE: u16 = 0x0134;
     /// A Bluetooth phone's in the mix (the ESP32-S31 port).
     pub const PHONE_VOLUME: u16 = 0x0138;
+    /// The sound card's format, for playing and for its microphone ([`SoundQuality`](super::SoundQuality)).
+    pub const SOUND_QUALITY: u16 = 0x0139;
+    pub const MIC_QUALITY: u16 = 0x013A;
     /// The keyboard layout of each host ([`Host::index`] order: PC1, PC2, Bluetooth hosts 1–4), `kvm_hid::layouts`:
     /// macro text is typed through it.
     pub const LAYOUT_BASE: u16 = 0x00E8;
@@ -2710,6 +2728,8 @@ pub mod key {
         SOUND_VOLUME_BASE + 2,
         SOUND_VOLUME_BASE + 3,
         PHONE_VOLUME,
+        SOUND_QUALITY,
+        MIC_QUALITY,
     ];
     const _: () = assert!(PCS <= 4 && MAX_BOXES == 8, "the lists above name every PC's and box slot's key");
     /// Each profile's keys, after the profile count and the active profile.
@@ -2858,6 +2878,8 @@ pub enum ConfigValue {
     /// PC1–PC4 as 0–3.
     SoundVolume(u8, SoundVolume),
     PhoneVolume(SoundVolume),
+    SoundQuality(SoundQuality),
+    MicQuality(SoundQuality),
 }
 
 pub use crate::link::bt::Policy as BtPolicy;
@@ -2918,6 +2940,8 @@ impl ConfigValue {
             ConfigValue::MicVolume(_) => key::MIC_VOLUME,
             ConfigValue::SoundVolume(i, _) => key::SOUND_VOLUME_BASE + *i as u16,
             ConfigValue::PhoneVolume(_) => key::PHONE_VOLUME,
+            ConfigValue::SoundQuality(_) => key::SOUND_QUALITY,
+            ConfigValue::MicQuality(_) => key::MIC_QUALITY,
         }
     }
 
@@ -2992,6 +3016,7 @@ impl ConfigValue {
             | ConfigValue::AbsSeparate(b)
             | ConfigValue::SoundCard(b) => w.bool(b),
             ConfigValue::MicRoute(r) => w.u8(r as u8),
+            ConfigValue::SoundQuality(q) | ConfigValue::MicQuality(q) => w.u8(q as u8),
             ConfigValue::SoundMaster(v)
             | ConfigValue::MicVolume(v)
             | ConfigValue::SoundVolume(_, v)
@@ -3098,6 +3123,8 @@ impl ConfigValue {
             key::SOUND_CARD => ConfigValue::SoundCard(r.bool()?),
             key::SOUND_MASTER => ConfigValue::SoundMaster(SoundVolume::from_u8(r.u8()?).ok_or(WireError::Invalid)?),
             key::MIC_ROUTE => ConfigValue::MicRoute(r.u8()?.try_into()?),
+            key::SOUND_QUALITY => ConfigValue::SoundQuality(r.u8()?.try_into()?),
+            key::MIC_QUALITY => ConfigValue::MicQuality(r.u8()?.try_into()?),
             key::MIC_VOLUME => ConfigValue::MicVolume(SoundVolume::from_u8(r.u8()?).ok_or(WireError::Invalid)?),
             key::PHONE_VOLUME => ConfigValue::PhoneVolume(SoundVolume::from_u8(r.u8()?).ok_or(WireError::Invalid)?),
             k if let Some(i) = key::in_range(k, key::SOUND_VOLUME_BASE, PCS) => {
@@ -4191,6 +4218,8 @@ impl Response {
                 w.u32(s.lost)?;
                 w.u8(s.listeners)?;
                 w.u8(s.wireless)?;
+                w.u8(s.output_bits)?;
+                w.u8(s.microphone_bits)?;
             }
             Response::Outputs { host, offered, taken } => {
                 w.u8(*host as u8)?;
@@ -4638,6 +4667,8 @@ impl DeviceMsg {
                 lost: r.u32()?,
                 listeners: r.u8()?,
                 wireless: r.u8()?,
+                output_bits: r.u8()?,
+                microphone_bits: r.u8()?,
             }),
             req::GET_OUTPUTS => Response::Outputs { host: r.u8()?.try_into()?, offered: r.u8()?, taken: r.u8()? },
             req::GET_MODULE_LOG => Response::ModuleLog {
@@ -4848,6 +4879,8 @@ mod tests {
             Request::SetConfig(ConfigValue::SoundVolume(3, SoundVolume::FULL)),
             Request::SetConfig(ConfigValue::MicRoute(MicRoute::Pc4)),
             Request::SetConfig(ConfigValue::MicRoute(MicRoute::Every)),
+            Request::SetConfig(ConfigValue::SoundQuality(SoundQuality::Bits24)),
+            Request::SetConfig(ConfigValue::MicQuality(SoundQuality::Bits16)),
             Request::SetConfig(ConfigValue::MicVolume(SoundVolume::HALF)),
             Request::SetConfig(ConfigValue::PhoneVolume(SoundVolume { percent: 30, muted: true })),
             Request::SetConfig(ConfigValue::HopAccel(Accel::Adaptive)),
@@ -5137,6 +5170,8 @@ mod tests {
                     lost: 2,
                     listeners: 1 << Host::Bt2.index(),
                     wireless: wireless_sound::PHONE | wireless_sound::HEADSET_PLAYS,
+                    output_bits: 24,
+                    microphone_bits: 16,
                 }),
             ),
             (

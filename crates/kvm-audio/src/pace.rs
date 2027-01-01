@@ -55,9 +55,54 @@ impl Pacer {
     }
 }
 
+/// When the USB frames start, in µs of the KVM's clock, from when the packets were out: some are noticed late, none
+/// early.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameClock {
+    start: u64,
+}
+
+impl FrameClock {
+    pub const fn new() -> Self {
+        Self { start: 0 }
+    }
+
+    /// A packet of `len` bytes was out at `now`, `frames` after the last one. Returns when its frame started.
+    pub fn sent(&mut self, now: u64, frames: u16, len: usize) -> u64 {
+        // 12 Mbit/s.
+        let seen = now.saturating_sub(len as u64 * 2 / 3);
+        // A little later than the last one says: a wrong one is forgotten that way.
+        let expected = self.start + frames as u64 * 1000 + 1;
+        self.start = if seen.saturating_sub(expected) < 1000 { seen.min(expected) } else { seen };
+        self.start
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_start_of_a_frame() {
+        let mut c = FrameClock::new();
+        let frame = |n: u64| 5_000_123 + n * 1000;
+        // Noticed up to 0.3 ms late, and every eighth at once.
+        let late = |n: u64| [0, 300, 120, 40, 250, 90, 180, 10][n as usize % 8];
+        for n in 0..1000 {
+            let start = c.sent(frame(n) + 192 + late(n), 1, 288);
+            assert!(start.abs_diff(frame(n)) <= 10, "{n}: {start}");
+        }
+        // Two frames without a packet; the next is right again.
+        assert!(c.sent(frame(1002) + 192 + 200, 3, 288).abs_diff(frame(1002)) <= 10);
+        // Noticed only in the next frame, which the frame number says too: 0.15 ms off, and forgotten again.
+        c.sent(frame(1003) + 192 + 850, 2, 288);
+        for n in 1005..1400 {
+            c.sent(frame(n) + 192 + late(n), 1, 288);
+        }
+        assert!(c.sent(frame(1400) + 192, 1, 288).abs_diff(frame(1400)) <= 10);
+        // After a long break it starts over.
+        assert_eq!(c.sent(frame(90_000) + 192, 5, 288), frame(90_000));
+    }
 
     fn packet(samples: f64) -> [u8; 3] {
         let [a, b, c, _] = ((samples * 16384.0).round() as u32).to_le_bytes();

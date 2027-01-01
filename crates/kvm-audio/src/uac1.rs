@@ -4,7 +4,7 @@
 //! The KVM's USB host runs at full speed. A card that speaks Class 2 at high speed usually shows a Class 1 (or Class 2)
 //! configuration there; Class 2 is not supported ([`Unusable::Class2`]).
 
-use crate::{MAX_PACKET, RATE};
+use crate::{FRAMES_PER_MS, RATE};
 
 const AUDIO: u8 = 1;
 const AUDIOCONTROL: u8 = 1;
@@ -46,7 +46,26 @@ pub struct Feedback {
     pub period_ms: u16,
 }
 
-/// A 48 kHz, 16-bit stream: an alternate setting of an AudioStreaming interface.
+/// The sound quality wanted of a card, each way. One it doesn't have is no obstacle: it gets what it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Quality {
+    /// The best for playing. From the microphone 16 bits if it has them: no PC gets more, and a packet is shorter.
+    #[default]
+    Auto,
+    Bits16,
+    /// 20 bits and more.
+    Bits24,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Wish {
+    pub output: Quality,
+    pub microphone: Quality,
+}
+
+/// A 48 kHz stream of 16 bits or more: an alternate setting of an AudioStreaming interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Stream {
@@ -56,6 +75,9 @@ pub struct Stream {
     pub ep: u8,
     pub max_packet: u16,
     pub channels: u8,
+    /// Bits of a sample, and the bytes they come in (2 to 4).
+    pub bits: u8,
+    pub bytes: u8,
     pub sync: Sync,
     pub feedback: Option<Feedback>,
     /// The rate has to be set ([`set_rate`]).
@@ -93,7 +115,7 @@ pub enum Unusable {
     NoOutput,
     /// It speaks only USB Audio Class 2.
     Class2,
-    /// It has an output, but not at 48 kHz, 16 bit, stereo.
+    /// It has an output, but not at 48 kHz in stereo with 16 bits or more.
     Format,
 }
 
@@ -132,7 +154,8 @@ struct Alt {
     terminal: u8,
     pcm: bool,
     channels: u8,
-    format: bool,
+    /// Bits and bytes of a sample, if it is a format the KVM has.
+    format: Option<(u8, u8)>,
     /// The data endpoint: address, attributes, packet size, synch address.
     data: Option<(u8, u8, u16, u8)>,
     rate_control: bool,
@@ -142,9 +165,7 @@ struct Alt {
 impl Alt {
     fn stream(&self) -> Option<Stream> {
         let (ep, attributes, max_packet, _) = self.data?;
-        if !self.pcm || !self.format {
-            return None;
-        }
+        let (bits, bytes) = self.format.filter(|_| self.pcm)?;
         let sync = match attributes >> 2 & 3 {
             1 => Sync::Asynchronous,
             2 => Sync::Adaptive,
@@ -156,6 +177,8 @@ impl Alt {
             ep,
             max_packet,
             channels: self.channels,
+            bits,
+            bytes,
             sync,
             feedback: self.feedback,
             rate_control: self.rate_control,
@@ -164,10 +187,25 @@ impl Alt {
     }
 }
 
-/// Finds the output (and the microphone) in a configuration descriptor.
+impl Stream {
+    /// The larger, the further from what is wanted. `high`: that is more than 16 bits.
+    fn off(&self, high: bool) -> u8 {
+        // 24 bits in 3 bytes rather than in 4, which say no more and take longer.
+        2 * ((self.bits > 16) != high) as u8 + (self.bytes == 4) as u8
+    }
+}
+
+/// [`pick`] without a particular wish. Whether a card can be used at all doesn't depend on one.
 pub fn find(config: &[u8]) -> Result<Card, Unusable> {
+    pick(config, Wish::default())
+}
+
+/// Finds the output (and the microphone) in a configuration descriptor: of its formats the one closest to `wish`.
+pub fn pick(config: &[u8], wish: Wish) -> Result<Card, Unusable> {
     let mut why = Unusable::NoOutput;
-    let (mut playback, mut capture) = (None, None);
+    let (mut playback, mut capture) = (None::<Stream>, None::<Stream>);
+    // The first of several that are equally good.
+    let better = |s: &Stream, than: &Option<Stream>, high| than.is_none_or(|t| s.off(high) < t.off(high));
     let mut done = |a: &Alt| {
         let Some((ep, _, max_packet, _)) = a.data else { return };
         let out = ep & 0x80 == 0;
@@ -175,11 +213,16 @@ pub fn find(config: &[u8]) -> Result<Card, Unusable> {
             why = Unusable::Format;
         }
         let Some(s) = a.stream() else { return };
-        // Capture packets of a stereo microphone are as large as playback's; none is larger than we have room for.
-        if out && s.channels == 2 && max_packet as usize >= MAX_PACKET - crate::FRAME_BYTES && playback.is_none() {
-            playback = Some(s);
-        } else if !out && (1..=2).contains(&s.channels) && max_packet as usize <= MAX_PACKET && capture.is_none() {
-            capture = Some(s);
+        let room = max_packet as usize >= FRAMES_PER_MS * s.channels as usize * s.bytes as usize;
+        if out && s.channels == 2 && room {
+            if better(&s, &playback, wish.output != Quality::Bits16) {
+                playback = Some(s);
+            }
+        } else if !out && (1..=2).contains(&s.channels) && room {
+            // A packet larger than one of 48 kHz is for a higher rate, which isn't asked for.
+            if better(&s, &capture, wish.microphone == Quality::Bits24) {
+                capture = Some(s);
+            }
         }
     };
     let mut class2 = false;
@@ -198,10 +241,12 @@ pub fn find(config: &[u8]) -> Result<Card, Unusable> {
                 alt.terminal = d[3];
                 alt.pcm = u16_at(d, 5) == PCM;
             }
-            // type I, 16 bit in two bytes
+            // type I, PCM: 16 bits in two bytes, or more in three or four
             CS_INTERFACE if d.len() >= 11 && d[2] == FORMAT_TYPE => {
                 alt.channels = d[4];
-                alt.format = d[3] == 1 && d[5] == 2 && d[6] == 16 && has_rate(d);
+                let (bytes, bits) = (d[5], d[6]);
+                let fits = matches!((bytes, bits), (2, 16) | (3, 17..=24) | (4, 17..=32));
+                alt.format = (d[3] == 1 && fits && has_rate(d)).then_some((bits, bytes));
             }
             // isochronous
             ENDPOINT if d.len() >= 7 && d[3] & 3 == 1 => {
@@ -366,7 +411,6 @@ mod tests {
         let cfg = [
             control(0),
             alt0(1).to_vec(),
-            // 24 bit first, which is passed over
             stream(1, 1, 2, 24, &[48_000], (0x01, 0x05, 294), true),
             stream(1, 2, 2, 16, &[48_000], (0x01, 0x05, 196), true),
             alt0(2).to_vec(),
@@ -374,10 +418,45 @@ mod tests {
         ]
         .concat();
         let c = find(&cfg).unwrap();
-        assert_eq!((c.playback.alt, c.playback.sync), (2, Sync::Asynchronous));
+        assert_eq!((c.playback.alt, c.playback.bits, c.playback.sync), (1, 24, Sync::Asynchronous));
         assert_eq!(c.playback.feedback, Some(Feedback { ep: 0x81, period_ms: 8 }));
         let mic = c.capture.unwrap();
         assert_eq!((mic.iface, mic.ep, mic.channels, mic.sync), (2, 0x82, 1, Sync::Synchronous));
+    }
+
+    #[test]
+    fn the_quality_is_what_was_asked_for_or_what_there_is() {
+        use Quality::*;
+        let card = |play: &[u8], mic: &[u8]| {
+            let mut c = [control(0), alt0(1).to_vec()].concat();
+            for (i, bits) in play.iter().enumerate() {
+                let size = 49 * 2 * (*bits as u16 / 8);
+                c.extend(stream(1, i as u8 + 1, 2, *bits, &[48_000, 96_000], (0x01, 0x05, size), true));
+            }
+            c.extend(alt0(2));
+            for (i, bits) in mic.iter().enumerate() {
+                let size = 49 * 2 * (*bits as u16 / 8);
+                c.extend(stream(2, i as u8 + 1, 2, *bits, &[48_000], (0x82, 0x05, size), false));
+            }
+            c
+        };
+        let got = |c: &[u8], output, microphone| {
+            let c = pick(c, Wish { output, microphone }).unwrap();
+            let (p, m) = (c.playback, c.capture.unwrap());
+            ((p.bits, p.bytes), (m.bits, m.bytes))
+        };
+        let (b16, b24) = ((16, 2), (24, 3));
+        for both in [card(&[16, 24], &[16, 24]), card(&[24, 16], &[24, 16]), card(&[32, 16, 24], &[32, 24, 16])] {
+            assert_eq!(got(&both, Auto, Auto), (b24, b16));
+            assert_eq!(got(&both, Bits16, Bits24), (b16, b24));
+            assert_eq!(got(&both, Bits24, Bits16), (b24, b16));
+        }
+        // The Sound Blaster G8's USB-1 port has nothing but 24 bits, and many dongles nothing but 16.
+        for q in [Auto, Bits16, Bits24] {
+            assert_eq!(got(&card(&[24], &[24]), q, q), (b24, b24));
+            assert_eq!(got(&card(&[16], &[16]), q, q), (b16, b16));
+            assert_eq!(got(&card(&[32], &[32]), q, q), ((32, 4), (32, 4)));
+        }
     }
 
     /// The Sound Blaster G8's USB-2 port: microphone → unit 3 → USB, USB → unit 18 → headphones, a mute in each unit.
@@ -422,7 +501,8 @@ mod tests {
     fn what_cannot_be_used() {
         let with = |s: Vec<u8>| find(&[control(0), alt0(1).to_vec(), s].concat()).unwrap_err();
         assert_eq!(with(stream(1, 1, 2, 16, &[44_100], (1, 9, 180), false)), Unusable::Format);
-        assert_eq!(with(stream(1, 1, 2, 24, &[48_000], (1, 9, 294), false)), Unusable::Format);
+        assert_eq!(with(stream(1, 1, 2, 8, &[48_000], (1, 9, 98), false)), Unusable::Format);
+        assert_eq!(with(stream(1, 1, 2, 24, &[48_000], (1, 9, 196), false)), Unusable::Format, "no room for it");
         assert_eq!(with(stream(1, 1, 1, 16, &[48_000], (1, 9, 96), false)), Unusable::Format);
         assert_eq!(with(stream(1, 1, 1, 16, &[48_000], (0x81, 9, 96), false)), Unusable::NoOutput, "a microphone");
         assert_eq!(find(&[]), Err(Unusable::NoOutput));

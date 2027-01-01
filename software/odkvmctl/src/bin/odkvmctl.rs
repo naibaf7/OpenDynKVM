@@ -1756,6 +1756,9 @@ fn sound(c: &mut Client) -> Result<()> {
         S::Starting => println!("{}", fl!("cli-sound-starting", port = port)),
         S::Playing => {
             println!("{}", fl!("cli-sound-playing", port = port));
+            if let Some(format) = names::sound_format(&s) {
+                println!("{format}");
+            }
             let (packets, missed, errors) = (s.packets.to_string(), s.missed.to_string(), s.errors.to_string());
             println!("{}", fl!("cli-sound-counts", packets = packets, missed = missed, errors = errors));
             println!("{}", fl!("cli-sound-clock", ppm = format!("{:+}", s.ppm)));

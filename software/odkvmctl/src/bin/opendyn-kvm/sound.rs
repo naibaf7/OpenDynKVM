@@ -4,7 +4,9 @@
 //! or microphone.
 
 use eframe::egui::{self, Color32, Ui};
-use kvm_proto::ctrl::{ConfigValue, Host, MicRoute, Pc, SoundInfo, SoundState, SoundVolume, wireless_sound as bt};
+use kvm_proto::ctrl::{
+    ConfigValue, Host, MicRoute, Pc, SoundInfo, SoundQuality, SoundState, SoundVolume, wireless_sound as bt,
+};
 use odkvmctl::client::Snapshot;
 use odkvmctl::{fl, names};
 
@@ -39,6 +41,14 @@ fn route_name(r: MicRoute) -> String {
         MicRoute::Pc2 => "PC2".into(),
         MicRoute::Pc3 => "PC3".into(),
         MicRoute::Pc4 => "PC4".into(),
+    }
+}
+
+fn quality_name(q: SoundQuality) -> String {
+    match q {
+        SoundQuality::Auto => fl!("sound-quality-auto"),
+        SoundQuality::Bits16 => fl!("sound-quality-16"),
+        SoundQuality::Bits24 => fl!("sound-quality-24"),
     }
 }
 
@@ -79,6 +89,9 @@ impl App {
             }
             if let Some(text) = names::headset(s.sound.wireless) {
                 chip(ui, &text, GOOD);
+            }
+            if let Some(text) = names::sound_format(&s.sound) {
+                note(ui, text);
             }
             note(ui, fl!("sound-output-note"));
             if has(bt::HEADSET_TALKS) {
@@ -138,11 +151,47 @@ impl App {
                     }
                 });
             });
+            if s.sound.state != SoundState::NoCard {
+                ui.add_space(8.0);
+                self.quality(ui, s);
+            }
             if s.sound.microphone || route(s) != MicRoute::Off {
                 ui.add_space(8.0);
                 self.microphone(ui, s);
             }
         });
+    }
+
+    /// The formats the sound card is used with.
+    fn quality(&mut self, ui: &mut Ui, s: &Snapshot) {
+        card(ui, &fl!("sound-quality"), |ui| {
+            egui::Grid::new("sound-quality").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                let output = config(s, |v| if let ConfigValue::SoundQuality(q) = v { Some(*q) } else { None });
+                self.quality_of(ui, &fl!("sound-quality-output"), output, ConfigValue::SoundQuality);
+                let mic = config(s, |v| if let ConfigValue::MicQuality(q) = v { Some(*q) } else { None });
+                self.quality_of(ui, &fl!("sound-mic"), mic, ConfigValue::MicQuality);
+            });
+            note(ui, fl!("sound-quality-note"));
+        });
+    }
+
+    fn quality_of(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        now: Option<SoundQuality>,
+        value: impl Fn(SoundQuality) -> ConfigValue,
+    ) {
+        let Some(now) = now else { return };
+        ui.label(name);
+        egui::ComboBox::from_id_salt(("sound-quality", name)).selected_text(quality_name(now)).show_ui(ui, |ui| {
+            for q in SoundQuality::ALL.iter().copied() {
+                if ui.selectable_label(q == now, quality_name(q)).clicked() && q != now {
+                    self.set(value(q));
+                }
+            }
+        });
+        ui.end_row();
     }
 
     fn microphone(&mut self, ui: &mut Ui, s: &Snapshot) {

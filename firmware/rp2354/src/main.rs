@@ -360,7 +360,9 @@ async fn main(spawner: Spawner) {
     interrupt::SIO_IRQ_BELL.set_priority(Priority::P3);
     // SAFETY: its handler only pends `SWI_IRQ_0`.
     unsafe { interrupt::SIO_IRQ_BELL.enable() };
-    EXECUTOR_AUDIO.start(interrupt::SWI_IRQ_0).spawn(unwrap!(audio::run()));
+    let audio_spawner = EXECUTOR_AUDIO.start(interrupt::SWI_IRQ_0);
+    audio_spawner.spawn(unwrap!(audio::run()));
+    audio_spawner.spawn(unwrap!(usbh::control_turns()));
 
     let mut pio = Pio::new(p.PIO0, Irqs);
     let program = PioWs2812Program::new(&mut pio.common);

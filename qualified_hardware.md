@@ -41,12 +41,13 @@ Classic and BLE, the ESP32-C3 module BLE only.
 
 ## Sound cards (DAC Share)
 
-DAC Share takes a USB Audio Class 1 card with a 48 kHz, 16-bit format. The PCs' sound is mixed and played on it, and
+DAC Share takes a USB Audio Class 1 card with a 48 kHz format of 16 or 24 bits. The PCs' sound is mixed and played on it, and
 its microphone goes to the PCs.
 
 | Device | Connection | Playback | Microphone | Notes |
 |---|---|---|---|---|
-| Creative Sound Blaster G8 | USB cable, its **USB-2** port | ✅ 48 kHz, 16-bit stereo (1,536 kbit/s) | ✅ 48 kHz, 16-bit mono (768 kbit/s) | Tried on Aux 2, with macOS, Windows 11 and Linux PCs (see Computers). Its USB-2 port also has 24-bit and 96 kHz formats, which DAC Share doesn't use. Its USB-1 port is untested with DAC Share. If it plays nothing, unplug both of its USB cables for some seconds: it also takes power from the other one |
+| Creative Sound Blaster G8 | USB cable, its **USB-1** port | ✅ 48 kHz, 24-bit stereo (2,304 kbit/s) | ❔ | Since 0.2.2; the port has 24 bits only. If it plays nothing, unplug both of its USB cables for some seconds: it also takes power from USB-1 |
+| Creative Sound Blaster G8 | USB cable, its **USB-2** port | ✅ 48 kHz, 16-bit stereo (1,536 kbit/s) | ✅ 48 kHz, 16-bit mono (768 kbit/s) | Tried on Aux 2, with macOS, Windows 11 and Linux PCs (see Computers). Since 0.2.2 the KVM chooses its 24-bit format by itself; `odkvmctl config set sound-quality 16` goes back to the 16-bit one. Its 96 kHz formats aren't used. If it plays nothing, see USB-1 |
 
 ## Screens
 

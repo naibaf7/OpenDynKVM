@@ -12,8 +12,8 @@ use kvm_proto::ctrl::{
     Accel, BT_HOSTS, BoxSetting, BtPointer, BtPolicy, ConfigValue, DEVICES, Device, ErrorCode, GamepadOut,
     HOP_CORNER_MAX, HOP_RESISTANCE_MAX, HOP_SPEED, HOSTS, Host, Hotkey, HotkeyAction, HotkeyBinding, KEYMAPS,
     KeyAction, MAX_ARRANGEMENTS, MAX_BOXES, MAX_HOTKEYS, MAX_PROFILES, MAX_SCREENS, Mapping, MicRoute, PCS, PORTS,
-    PROFILE_NAME_MAX, Pc, Polling, Port, PortMode, ProfileName, Rgb, Routing, Screen, SoundVolume, Units, VialMode,
-    key,
+    PROFILE_NAME_MAX, Pc, Polling, Port, PortMode, ProfileName, Rgb, Routing, Screen, SoundQuality, SoundVolume, Units,
+    VialMode, key,
 };
 use kvm_proto::wire::{Reader, Writer};
 
@@ -100,6 +100,8 @@ pub struct Config {
     pub mic_route: MicRoute,
     pub mic_volume: SoundVolume,
     pub phone_volume: SoundVolume,
+    pub sound_quality: SoundQuality,
+    pub mic_quality: SoundQuality,
     pub hop: HopConfig,
     /// The screen-hop arrangements; each profile uses one of them or none.
     pub arrangements: [Arrangement; MAX_ARRANGEMENTS],
@@ -246,6 +248,8 @@ impl Config {
         mic_route: MicRoute::Off,
         mic_volume: SoundVolume::FULL,
         phone_volume: SoundVolume::FULL,
+        sound_quality: SoundQuality::Auto,
+        mic_quality: SoundQuality::Auto,
         hop: HopConfig {
             accel: Accel::Precision,
             speed: 0,
@@ -396,6 +400,8 @@ impl Config {
             key::MIC_ROUTE => ConfigValue::MicRoute(self.mic_route),
             key::MIC_VOLUME => ConfigValue::MicVolume(self.mic_volume),
             key::PHONE_VOLUME => ConfigValue::PhoneVolume(self.phone_volume),
+            key::SOUND_QUALITY => ConfigValue::SoundQuality(self.sound_quality),
+            key::MIC_QUALITY => ConfigValue::MicQuality(self.mic_quality),
             k if let Some(i) = key::in_range(k, key::SOUND_VOLUME_BASE, PCS) => {
                 ConfigValue::SoundVolume(i, self.sound_volumes[i as usize])
             }
@@ -583,6 +589,8 @@ impl Config {
             ConfigValue::MicRoute(r) => self.mic_route = r,
             ConfigValue::MicVolume(v) => self.mic_volume = v,
             ConfigValue::PhoneVolume(v) => self.phone_volume = v,
+            ConfigValue::SoundQuality(q) => self.sound_quality = q,
+            ConfigValue::MicQuality(q) => self.mic_quality = q,
             ConfigValue::SoundVolume(i, v) => self.sound_volumes[i as usize] = v,
             ConfigValue::HopAccel(a) => self.hop.accel = a,
             ConfigValue::HopSpeed(v) => self.hop.speed = v,
@@ -763,6 +771,8 @@ mod tests {
         c.set(ConfigValue::MicRoute(MicRoute::Active), Origin::Software).unwrap();
         c.set(ConfigValue::MicVolume(SoundVolume::HALF), Origin::Software).unwrap();
         c.set(ConfigValue::PhoneVolume(SoundVolume::HALF), Origin::Software).unwrap();
+        c.set(ConfigValue::SoundQuality(SoundQuality::Bits24), Origin::Software).unwrap();
+        c.set(ConfigValue::MicQuality(SoundQuality::Bits16), Origin::Software).unwrap();
         c.set(ConfigValue::SoundVolume(1, SoundVolume { percent: 40, muted: true }), Origin::Software).unwrap();
         c.set(ConfigValue::HopAccel(Accel::Adaptive), Origin::Software).unwrap();
         c.set(ConfigValue::HopSpeed(-3), Origin::Software).unwrap();

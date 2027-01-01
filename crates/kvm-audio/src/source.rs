@@ -6,7 +6,7 @@
 //! stream comes at a rate of its own as well ([`Source::set_rate`]).
 
 use crate::ring::Ring;
-use crate::{Frame, RATE};
+use crate::{Frame, RATE, WIDE_MAX};
 
 /// Frames of a PC kept waiting: 8 ms, for packets that arrive late over the SPI link.
 pub const TARGET: usize = 384;
@@ -84,7 +84,7 @@ static FILTER: [[f32; TAPS]; PHASES + 1] = filter();
 /// level counts.
 #[cfg_attr(all(target_arch = "arm", target_os = "none"), allow(unsafe_code), unsafe(link_section = ".data.ram_func"))]
 #[inline(never)]
-fn between(hist: &[[f32; 2]; TAPS], pos: f32) -> Frame {
+fn between(hist: &[[f32; 2]; TAPS], pos: f32) -> [f32; 2] {
     let p = pos * PHASES as f32;
     let i = (p as usize).min(PHASES - 1);
     let t = p - i as f32;
@@ -94,7 +94,7 @@ fn between(hist: &[[f32; 2]; TAPS], pos: f32) -> Frame {
         sum[0] += h[0] * c;
         sum[1] += h[1] * c;
     }
-    [to_i16(sum[0]), to_i16(sum[1])]
+    sum
 }
 
 /// Keeps `T` frames waiting; more than twice as many are too many: the reader has fallen behind (it paused), and the
@@ -119,10 +119,34 @@ impl<const T: usize> Default for Source<T> {
     }
 }
 
+/// What a [`Source`] gives: 16 bits (for Bluetooth's codecs), or 24 (for the mix).
+pub trait Sample: Copy {
+    const ZERO: Self;
+    /// From the scale of 16 bits.
+    fn of(v: f32) -> Self;
+}
+
 #[inline(always)]
-fn to_i16(v: f32) -> i16 {
-    // `as` saturates.
-    (if v < 0.0 { v - 0.5 } else { v + 0.5 }) as i16
+fn round(v: f32) -> f32 {
+    if v < 0.0 { v - 0.5 } else { v + 0.5 }
+}
+
+impl Sample for i16 {
+    const ZERO: i16 = 0;
+    #[inline(always)]
+    fn of(v: f32) -> i16 {
+        // `as` saturates.
+        round(v) as i16
+    }
+}
+
+/// A sample of a [`Wide`](crate::Wide).
+impl Sample for i32 {
+    const ZERO: i32 = 0;
+    #[inline(always)]
+    fn of(v: f32) -> i32 {
+        (round(v * 256.0) as i32).clamp(-WIDE_MAX - 1, WIDE_MAX)
+    }
 }
 
 impl<const T: usize> Source<T> {
@@ -157,9 +181,9 @@ impl<const T: usize> Source<T> {
         unsafe(link_section = ".data.ram_func")
     )]
     #[inline(never)]
-    pub fn read<const N: usize>(&mut self, ring: &Ring<N>, out: &mut [Frame]) -> bool {
+    pub fn read<S: Sample, const N: usize>(&mut self, ring: &Ring<N>, out: &mut [[S; 2]]) -> bool {
         const { assert!(N > 2 * T) };
-        out.fill([0; 2]);
+        out.fill([S::ZERO; 2]);
         let waiting = ring.len();
         if !self.playing {
             if waiting < T {
@@ -177,7 +201,7 @@ impl<const T: usize> Source<T> {
         let step = self.speed * (1.0 + ppm * 1e-6);
         for o in out.iter_mut() {
             if let Some(h) = self.hist[self.at..].first_chunk() {
-                *o = between(h, self.pos);
+                *o = between(h, self.pos).map(S::of);
             }
             self.pos += step;
             while self.pos >= 1.0 {
@@ -286,7 +310,7 @@ mod tests {
                 assert_eq!(ring.push(sine), 640);
                 made += 640;
             }
-            let mut b = [[0; 2]; 48];
+            let mut b = [[0i16; 2]; 48];
             s.read(&ring, &mut b);
             out.extend_from_slice(&b);
         }
@@ -298,6 +322,27 @@ mod tests {
         let rising = tail.windows(2).filter(|w| w[0][0] < 0 && w[1][0] >= 0).count() as f64;
         let hz = rising / (tail.len() as f64 / 48_000.0);
         assert!((hz - 1000.1).abs() < 1.0, "{hz} Hz");
+    }
+
+    #[test]
+    fn both_widths_say_the_same() {
+        let ring = || {
+            let r = Ring::<1024>::new();
+            r.push(
+                (0..900).map(|i| [(i * 397 % 65_536 - 32_768) as i16, if i % 48 < 24 { i16::MAX } else { i16::MIN }]),
+            );
+            r
+        };
+        let (a, b) = (ring(), ring());
+        let (mut s, mut t) = (Source::<TARGET>::new(), Source::<TARGET>::new());
+        for _ in 0..7 {
+            let (mut narrow, mut wide) = ([[0i16; 2]; 48], [[0i32; 2]; 48]);
+            assert!(s.read(&a, &mut narrow) && t.read(&b, &mut wide));
+            for (n, w) in narrow.as_flattened().iter().zip(wide.as_flattened()) {
+                assert!((crate::narrow(*w) as i32 - *n as i32).abs() <= 1, "{n} {w}");
+                assert!((-WIDE_MAX - 1..=WIDE_MAX).contains(w));
+            }
+        }
     }
 
     #[test]

@@ -724,6 +724,8 @@ impl SimTransport {
             packets: 60_000,
             playing: 1,
             wireless: wireless_sound::PHONE,
+            output_bits: 24,
+            microphone_bits: 16,
             ..SoundInfo::NONE
         });
         sim.boot_drain();

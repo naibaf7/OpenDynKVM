@@ -16,21 +16,22 @@
 //! source of the mix, and a headset gets the mix as well, next to the card or instead of it. Its microphone is used
 //! while the card has none. The microphone may go to a Bluetooth host as well as to a PC.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
+use embassy_futures::join::join;
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use kvm_audio::mic::mono;
 use kvm_audio::mix::{Mix, Volume, both, gain_db};
-use kvm_audio::pace::Pacer;
+use kvm_audio::pace::{FrameClock, Pacer};
 use kvm_audio::ring::Ring;
 use kvm_audio::source::{Source, WIRELESS_TARGET};
 use kvm_audio::tone::Tone;
 use kvm_audio::uac1::{Card, Stream};
 use kvm_audio::wireless::{SPEECH_HZ, Wireless};
-use kvm_audio::{FRAMES_PER_MS, Frame, MAX_FRAMES, MAX_PACKET, to_bytes};
+use kvm_audio::{FRAMES_PER_MS, Frame, MAX_FRAMES, MAX_PACKET, Wide, narrow, to_bytes};
 use kvm_core::engine::SoundLevels;
 use kvm_proto::ctrl::{Host, PCS, Pc, Port, SoundInfo, SoundState, SoundVolume, wireless_sound};
 use kvm_proto::link::msg::{AUDIO_CHUNK, Dev};
@@ -56,7 +57,9 @@ static TONE_MS: AtomicU32 = AtomicU32::new(0);
 /// `SoundState`, and the port + 1 (0: none).
 static STATE: AtomicU8 = AtomicU8::new(SoundState::NoCard as u8);
 static PORT: AtomicU8 = AtomicU8::new(0);
-static MICROPHONE: AtomicBool = AtomicBool::new(false);
+/// The card's format in use, in bits: playing, and its microphone's (0: none).
+static OUTPUT_BITS: AtomicU8 = AtomicU8::new(0);
+static MIC_BITS: AtomicU8 = AtomicU8::new(0);
 static PPM: AtomicI32 = AtomicI32::new(0);
 static PACKETS: AtomicU32 = AtomicU32::new(0);
 static MISSED: AtomicU32 = AtomicU32::new(0);
@@ -182,9 +185,10 @@ pub fn set_levels(l: SoundLevels) {
     }
 }
 
-/// After a packet EPX is left to the control transfers for this long; then the next packet waits there for its SOF.
-/// A packet is out about 0.2 ms into its frame, and a microphone's is in at 0.4 ms.
-const PAUSE: Duration = Duration::from_micros(600);
+/// When in its frame the USB controller gets the next packet, in µs; it waits there for its SOF. Before that are the last
+/// packet (out after 0.2 ms with 24 bits), the microphone's (in at 0.5 ms), the control transfers, and the polls of the
+/// mouse and keyboard, which the RP2354B's controller does only while it has no packet (datasheet §12.7.3.9).
+const READY_US: u64 = 650;
 /// The least time between two readings of the card's clock.
 const FEEDBACK_MS: u16 = 4;
 
@@ -210,7 +214,8 @@ impl Session {
             c.store(0, Ordering::Relaxed);
         }
         PPM.store(0, Ordering::Relaxed);
-        MICROPHONE.store(card.capture.is_some(), Ordering::Relaxed);
+        OUTPUT_BITS.store(card.playback.bits, Ordering::Relaxed);
+        MIC_BITS.store(card.capture.map_or(0, |c| c.bits), Ordering::Relaxed);
         PORT.store(port as u8 + 1, Ordering::Relaxed);
         STATE.store(SoundState::Starting as u8, Ordering::Relaxed);
         PLAN.signal(Some(Plan { addr, playback: card.playback, capture: card.capture, channels }));
@@ -221,6 +226,8 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         PLAN.signal(None);
+        OUTPUT_BITS.store(0, Ordering::Relaxed);
+        MIC_BITS.store(0, Ordering::Relaxed);
         PORT.store(0, Ordering::Relaxed);
         STATE.store(SoundState::NoCard as u8, Ordering::Relaxed);
     }
@@ -272,8 +279,7 @@ pub fn info() -> SoundInfo {
         state,
         port,
         wireless,
-        microphone: port.is_some() && MICROPHONE.load(Ordering::Relaxed)
-            || headset().is_some_and(|w| w.has_microphone()),
+        microphone: MIC_BITS.load(Ordering::Relaxed) != 0 || headset().is_some_and(|w| w.has_microphone()),
         ppm: PPM.load(Ordering::Relaxed).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
         packets,
         missed: MISSED.load(Ordering::Relaxed),
@@ -283,6 +289,8 @@ pub fn info() -> SoundInfo {
         lost: LOST.load(Ordering::Relaxed),
         // The engine knows.
         listeners: 0,
+        output_bits: OUTPUT_BITS.load(Ordering::Relaxed),
+        microphone_bits: MIC_BITS.load(Ordering::Relaxed),
     }
 }
 
@@ -338,7 +346,7 @@ impl Sound {
     }
 
     /// The next frames for the output, and the same for a headset.
-    fn read(&mut self, frames: &mut [Frame]) {
+    fn read(&mut self, frames: &mut [Wide]) {
         self.mix.clear();
         let (mut playing, mut stops) = (0, 0);
         for (i, s) in self.sources.iter_mut().enumerate() {
@@ -373,17 +381,19 @@ impl Sound {
         if let Some(w) = wireless {
             // The card's microphone comes first; and a headset's costs it the music's quality, so only while
             // somebody records.
-            let card = PORT.load(Ordering::Relaxed) != 0 && MICROPHONE.load(Ordering::Relaxed);
+            let card = MIC_BITS.load(Ordering::Relaxed) != 0;
             w.ask(sounding, hearing().next().is_some() && !card);
             if w.headset.connected() {
                 // What doesn't fit is lost: the radio is behind.
-                w.output.push(frames.iter().copied());
+                w.output.push(frames.iter().map(|f| f.map(narrow)));
             }
         }
     }
 
-    /// The headset's microphone, as long as `frames`, to everyone who hears it.
-    fn wireless_microphone(&mut self, w: &Wireless, frames: &mut [Frame]) {
+    /// `n` frames of the headset's microphone, to everyone who hears it.
+    fn wireless_microphone(&mut self, w: &Wireless, n: usize) {
+        let mut frames = [[0i16; 2]; MAX_FRAMES];
+        let frames = &mut frames[..n];
         // Read even while nobody hears it, so that it is never old.
         self.speech.set_rate(SPEECH_HZ);
         let speaks = self.speech.read(&w.microphone, frames);
@@ -411,25 +421,29 @@ async fn play_wireless(w: &'static Wireless) -> Option<Plan> {
         }
         let mut frames = [[0; 2]; FRAMES_PER_MS];
         sound.read(&mut frames);
-        sound.wireless_microphone(w, &mut frames);
+        sound.wireless_microphone(w, FRAMES_PER_MS);
         ticker.next().await;
     }
 }
 
 /// Plays until there is another plan, and returns it.
 ///
-/// The next packet is mixed right after the last one went out, before [`PAUSE`] ends: mixed after it, a playing PC's
-/// took longer than what was left of the frame, and every other frame went without a packet (2026-12-30).
+/// The next packet is mixed right after the last one went out, and then waits for [`READY_US`]: one that comes after its
+/// SOF costs a whole frame, a crackle. Mixed after the wait, a playing PC's took longer than what was left of the frame,
+/// and every other frame went without a packet (2026-12-30). The wait used to be 0.6 ms from the end of the last packet:
+/// with 24 bits that was so late that about two packets a second missed their frame while the mouse moved (2027-01-02).
 async fn play(plan: &Plan) -> Option<Plan> {
     let mut pacer = Pacer::new();
+    let mut clock = FrameClock::new();
     let mut sound = Sound::new();
     let mut last: Option<u16> = None;
     let mut since_feedback = 0;
-    let mut frames = [[0i16; 2]; MAX_FRAMES];
+    let mut frames = [[0i32; 2]; MAX_FRAMES];
     let mut packet = [0u8; MAX_PACKET];
+    let bytes = plan.playback.bytes;
     let mut n = pacer.next_frame();
     sound.read(&mut frames[..n]);
-    let mut len = to_bytes(&frames[..n], &mut packet);
+    let mut len = to_bytes(&frames[..n], bytes, &mut packet);
     loop {
         if let Some(next) = PLAN.try_take() {
             PLAYING.store(0, Ordering::Relaxed);
@@ -438,12 +452,13 @@ async fn play(plan: &Plan) -> Option<Plan> {
             }
             return next;
         }
+        let mut gone = 1;
         match usbh::iso_out(plan.addr, plan.playback.ep, &packet[..len]).await {
             Ok(()) => {
                 PACKETS.fetch_add(1, Ordering::Relaxed);
                 let now = usbh::frame();
                 if let Some(last) = last {
-                    let gone = now.wrapping_sub(last) & 0x7FF;
+                    gone = now.wrapping_sub(last) & 0x7FF;
                     MISSED.fetch_add(gone.saturating_sub(1) as u32, Ordering::Relaxed);
                     since_feedback += gone;
                 }
@@ -453,7 +468,7 @@ async fn play(plan: &Plan) -> Option<Plan> {
                 ERRORS.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let sent = Instant::now();
+        let start = clock.sent(Instant::now().as_micros(), gone, len);
         if let Some(f) = plan.playback.feedback
             && since_feedback >= f.period_ms.max(FEEDBACK_MS)
         {
@@ -471,26 +486,29 @@ async fn play(plan: &Plan) -> Option<Plan> {
                 }
             }
         }
-        if let Some(c) = plan.capture.filter(|_| LISTENERS.load(Ordering::Relaxed) != 0) {
+        if plan.capture.is_none()
+            && let Some(w) = chip::wireless()
+        {
+            sound.wireless_microphone(w, n);
+        }
+        let microphone = async {
+            let Some(c) = plan.capture.filter(|_| LISTENERS.load(Ordering::Relaxed) != 0) else { return };
             let mut b = [0u8; MAX_PACKET];
             let room = (c.max_packet as usize).min(MAX_PACKET);
             match usbh::iso_in(plan.addr, c.ep, &mut b[..room]).await {
-                Ok(n) => {
-                    hear(mono(&b[..n], c.channels, MIC_GAIN.load(Ordering::Relaxed)));
-                }
+                Ok(n) => hear(mono(&b[..n], c.channels, c.bytes, MIC_GAIN.load(Ordering::Relaxed))),
                 Err(_) => {
                     ERRORS.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        }
-        if plan.capture.is_none()
-            && let Some(w) = chip::wireless()
-        {
-            sound.wireless_microphone(w, &mut frames[..n]);
-        }
-        n = pacer.next_frame();
-        sound.read(&mut frames[..n]);
-        len = to_bytes(&frames[..n], &mut packet);
-        Timer::at(sent + PAUSE).await;
+        };
+        let next = async {
+            n = pacer.next_frame();
+            sound.read(&mut frames[..n]);
+            len = to_bytes(&frames[..n], bytes, &mut packet);
+        };
+        // In this order: the transfer starts, and runs by itself while the CPU mixes.
+        join(microphone, next).await;
+        Timer::at(Instant::from_micros(start + READY_US)).await;
     }
 }
